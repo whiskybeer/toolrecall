@@ -33,7 +33,7 @@ from toolrecall.cli import _clean_daemon_env
 def _capture_stderr(fn, *args, **kwargs):
     """Run fn() capturing real stderr.
 
-    The release gate runs pytest with ``-p no:capture``, which disables the
+    Explicit caplog handler works regardless of capture mode (``--capture=sys`` or ``-p no:capture``),
     capsys fixture. Patch sys.stderr directly instead.
     """
     buf = io.StringIO()

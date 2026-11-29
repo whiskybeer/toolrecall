@@ -167,14 +167,6 @@ def format_section(section_name: str, data: dict, indent: int = 0) -> str:
     return "\n".join(lines)
 
 
-def _is_inline_compatible(d: dict) -> bool:
-    """Check if a dict can be rendered as an inline table (only simple values)."""
-    for v in d.values():
-        if isinstance(v, (dict, list)):
-            return False
-    return True
-
-
 def dumps(data: dict, comment: str | None = None) -> str:
     """Serialize a dict to TOML string."""
     lines = []
@@ -213,6 +205,10 @@ def dump(data: dict, file, comment: str | None = None):
 
 
 # Starter configuration emitted by `python -m toolrecall.toml_serializer`.
+# NOT the effective default: the packaged toolrecall/config.toml is the base
+# every user config is layered over. Where both define a key they must agree —
+# tests/test_config_defaults_consistent.py enforces it (they had drifted: this
+# file said allowed_paths = ["~/projects", ...] while the base said ["~"]).
 # Module-level so it is importable and testable (tests assert new keys —
 # e.g. forward_proxy.dedup — are present with safe defaults).
 DEFAULT_CONFIG = {
@@ -220,20 +216,20 @@ DEFAULT_CONFIG = {
     "cache": {
         "file_ttl": -1,
         "terminal_default_ttl": 300,
-        "terminal_ttls": {"whoami": 600, "hostname": 3600},
+        "terminal_ttls": {"whoami": 3600, "hostname": 3600},
         # sha256 default (2026-09-19): cache keys portable across
         # implementations (SEP mcp.tool.request_key family); "md5" = legacy
         # opt-out for a zero-rewarm rollback.
         "hash_algorithm": "sha256",
     },
     "mcp": {
-        "allowed_paths": ["~/projects", "~/.hermes/skills"],
+        "allowed_paths": ["~"],
         "allow_terminal": False,
         "allowed_terminal_commands": [],
     },
     "mcp_multiplex": {
         "enabled": True,
-        "servers": ["time", "github", "sequential-thinking"],
+        "servers": ["docs", "fetch", "cache-fs"],
         "default_ttl": 60,
         "idle_minutes": 15,
     },

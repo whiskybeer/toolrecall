@@ -568,7 +568,7 @@ class ContextTracker:
                 mtime = os.path.getmtime(path)
             except OSError:
                 mtime = time.time()
-            abs_path = os.path.abspath(path)
+            abs_path = os.path.abspath(os.path.expanduser(path))
             self._dirty[abs_path] = {
                 "mtime": mtime,
                 "tick": self._checkpoint_counter,

@@ -30,6 +30,7 @@ Architektur:
 """
 
 import atexit
+import collections
 import json
 import weakref
 import logging
@@ -223,6 +224,24 @@ def _default_socket_path():
 
 
 # ─── Security Gates ───────────────────────────────────────
+
+
+def _iter_string_values(obj, prefix: str = ""):
+    """Yield ``(path, value)`` for every string inside nested dicts/lists.
+
+    ``path`` is dotted/indexed (``files[0].content``) so a block message names
+    the offending argument. Shared by the cognitive and AST scans — the two
+    used to carry near-identical private copies that could drift apart.
+    Non-string leaves are skipped.
+    """
+    if isinstance(obj, str):
+        yield prefix or "<arg>", obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _iter_string_values(v, f"{prefix}.{k}" if prefix else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _iter_string_values(v, f"{prefix}[{i}]")
 
 
 class SecurityGate:
@@ -587,21 +606,7 @@ class SecurityGate:
         patterns = self._compile_cognitive_patterns()
         ovrd, role, fish, jail, overf, enc, exf_dom, exf_ip = patterns
 
-        # Recursively extract all string values from nested dicts/lists
-        def _extract_strings(obj, key_path=""):
-            if isinstance(obj, str):
-                yield key_path, obj
-            elif isinstance(obj, dict):
-                for k, v in obj.items():
-                    yield from _extract_strings(v, f"{key_path}.{k}" if key_path else k)
-            elif isinstance(obj, list):
-                for i, v in enumerate(obj):
-                    yield from _extract_strings(v, f"{key_path}[{i}]")
-
-        for key, val in _extract_strings(arguments):
-            if not isinstance(val, str):
-                continue  # Skip non-string values silently
-
+        for key, val in _iter_string_values(arguments):
             # Override instructions
             if ovrd.search(val):
                 print(
@@ -677,10 +682,10 @@ class SecurityGate:
     def check_ast_injection(self, arguments: dict) -> str | None:
         """Check tool arguments for Python code injection using AST parsing.
 
-        Tries to parse every string value >=10 chars as Python code.
-        If it parses as a valid Python AST, it checks for dangerous
-        constructs: exec(), eval(), compile(), __import__(), import
-        statements, and function definitions.
+        Recursively inspects all string values >=10 chars (including nested
+        dicts and lists) as Python code. If a string parses as a valid Python
+        AST, it checks for dangerous constructs: exec(), eval(), compile(),
+        __import__(), import statements, and function definitions.
 
         Non-string values and strings <10 chars are silently skipped.
 
@@ -692,9 +697,7 @@ class SecurityGate:
 
         import ast
 
-        for key, val in arguments.items():
-            if not isinstance(val, str):
-                continue
+        for key, val in _iter_string_values(arguments):
             if len(val) < self._AST_MIN_LENGTH:
                 continue
 
@@ -775,6 +778,29 @@ def shutdown_all_mcp_sessions() -> int:
 atexit.register(shutdown_all_mcp_sessions)
 
 
+_MCP_RESPONSE_TIMEOUT = 30.0  # seconds to wait for one response from an MCP child
+_MCP_MAX_LINE = 16 * 1024 * 1024  # a single JSON-RPC line larger than this is a runaway child
+
+
+def _drain_mcp_stderr(proc: subprocess.Popen, name: str, tail: collections.deque) -> None:
+    """Keep an MCP child's stderr flowing; retain a short tail for error messages.
+
+    Module-level on purpose (see MCPClientSession._start): it must not hold a
+    reference to the session. Lines go to the DEBUG log only — a server's
+    stderr is untrusted free text, not something to put in the operator log.
+    """
+    log = logging.getLogger("toolrecall.mcp." + name)
+    try:
+        assert proc.stderr is not None
+        for raw in iter(proc.stderr.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip()[:500]
+            if line:
+                tail.append(line)
+                log.debug("%s", line)
+    except (OSError, ValueError) as e:
+        log.debug("stderr pipe closed: %s", e)  # normal during shutdown
+
+
 class MCPClientSession:
     """Manages a persistent MCP subprocess over stdio JSON-RPC.
 
@@ -795,6 +821,8 @@ class MCPClientSession:
         self._reconnect_count = 0
         self._max_reconnects = 3
         self._req_id = 0
+        self._rbuf = b""  # bytes read from the child's stdout, not yet split into lines
+        self._stderr_tail: collections.deque = collections.deque(maxlen=20)
 
     @property
     def running(self) -> bool:
@@ -826,18 +854,68 @@ class MCPClientSession:
             arg = arg.replace("$HERMES_HOME", agent_home).replace("${HERMES_HOME}", agent_home)
             arg = os.path.expanduser(arg)
             resolved_args.append(arg)
+        self._rbuf = b""
+        self._stderr_tail = collections.deque(maxlen=20)  # fresh per process: no stale lines
         self._proc = subprocess.Popen(
             [self.command, *resolved_args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            bufsize=0,  # raw pipes: _read_line owns all buffering (select() + a buffered readline() lose data)
             env=full_env,
-            preexec_fn=os.setsid
-            if os.name != "nt"
-            else None,  # POSIX only; new process group for clean killing
+            # POSIX only: own session/process group so shutdown() can kill the
+            # whole tree. start_new_session (not preexec_fn) is the
+            # multithread-safe way — the daemon is heavily threaded.
+            start_new_session=(os.name != "nt"),
         )
+        # Nothing else reads stderr; an undrained pipe blocks the server once
+        # the ~64 KB OS buffer fills, which then looks like a response timeout.
+        # The thread gets the pipe and the tail deque, NOT self: a bound method
+        # would keep an abandoned session alive and defeat the __del__ leak guard.
+        self._stderr_thread = threading.Thread(
+            target=_drain_mcp_stderr,
+            args=(self._proc, self.name, self._stderr_tail),
+            name=f"mcp-stderr-{self.name}",
+            daemon=True,
+        )
+        self._stderr_thread.start()
         with _LIVE_MCP_SESSIONS_LOCK:
             _LIVE_MCP_SESSIONS.add(self)
+
+    def _read_line(self, proc: subprocess.Popen, deadline: float) -> bytes:
+        """Next newline-terminated line from the child's stdout, before *deadline*.
+
+        Reads the raw descriptor into ``self._rbuf`` — mixing select() with a
+        buffered readline() misses lines that are already buffered and then
+        times out for a response that is sitting in memory.
+        """
+        import select
+
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        while True:
+            nl = self._rbuf.find(b"\n")
+            if nl >= 0:
+                line, self._rbuf = self._rbuf[:nl], self._rbuf[nl + 1 :]
+                return line
+            if len(self._rbuf) > _MCP_MAX_LINE:
+                raise ConnectionError("MCP subprocess line exceeds %d bytes" % _MCP_MAX_LINE)
+            remaining = deadline - time.monotonic()
+            readable = select.select([fd], [], [], remaining)[0] if remaining > 0 else []
+            if not readable:
+                raise ConnectionError(
+                    f"MCP subprocess response timeout ({_MCP_RESPONSE_TIMEOUT:g}s)"
+                )
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                t = getattr(self, "_stderr_thread", None)
+                if t is not None:
+                    t.join(timeout=0.5)  # let the last stderr lines land before we quote them
+                tail = " | ".join(self._stderr_tail)
+                raise ConnectionError(
+                    "Empty response from subprocess" + (f" (stderr: {tail})" if tail else "")
+                )
+            self._rbuf += chunk
 
     def __del__(self):
         # Leak guard: a session dropped without an explicit shutdown() would
@@ -861,31 +939,59 @@ class MCPClientSession:
                 assert proc is not None and proc.stdin is not None and proc.stdout is not None
                 proc.stdin.write(line.encode("utf-8"))
                 proc.stdin.flush()
-                # Read response with timeout to prevent indefinite blocking
-                # on hung MCP subprocesses (common with Node.js on startup).
-                # Without this, a single hung server exhausts the thread pool.
-                import select
-
-                stdout_fd = proc.stdout.fileno()
-                readable, _, _ = select.select([stdout_fd], [], [], 30)
-                if not readable:
-                    raise ConnectionError("MCP subprocess response timeout (30s)")
-                resp_line = proc.stdout.readline()
-                if not resp_line:
-                    raise ConnectionError("Empty response from subprocess")
-                return json.loads(resp_line.decode("utf-8"))
+                # Bounded wait: a hung child (common with Node.js on startup)
+                # must not hold a worker thread forever — a handful of hung
+                # servers would otherwise exhaust the pool.
+                deadline = time.monotonic() + _MCP_RESPONSE_TIMEOUT
+                while True:
+                    parsed = json.loads(self._read_line(proc, deadline).decode("utf-8"))
+                    # Only the RESPONSE to this request counts. Notifications
+                    # (log/progress lines) and server->client requests carry a
+                    # "method"; returning one of those as the answer would hand
+                    # the caller somebody else's message.
+                    if (
+                        isinstance(parsed, dict)
+                        and "method" not in parsed
+                        and parsed.get("id") == payload["id"]
+                    ):
+                        break
+                self._reconnect_count = 0
+                return parsed
             except Exception:
-                # Attempt reconnect once
+                # Terminate the broken/hung subprocess before respawning so we
+                # never leak orphan MCP server processes.
+                self.shutdown()
                 if self._reconnect_count < self._max_reconnects:
                     self._reconnect_count += 1
-                    self._proc = None
                     self._start()
+                    if payload.get("method") != "initialize":
+                        self.initialize()
                     return self._send_raw(payload)
                 raise
 
+    def _notify(self, method: str) -> None:
+        """Send a JSON-RPC notification (no id, no reply expected). Best-effort."""
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.stdin is None or proc.poll() is not None:
+                return
+            try:
+                msg = {"jsonrpc": "2.0", "method": method, "params": {}}
+                proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except OSError as e:
+                # dead pipe: the next request sees it and reconnects
+                logging.getLogger("toolrecall.mcp." + self.name).debug(
+                    "could not send %s: %s", method, e
+                )
+
     def initialize(self) -> dict:
-        """Send initialize handshake."""
-        return self._send_raw(
+        """Send initialize handshake, then ``notifications/initialized``.
+
+        MCP requires the client to announce it is ready before any other
+        request; strict servers refuse tools/list and tools/call without it.
+        """
+        resp = self._send_raw(
             {
                 "jsonrpc": "2.0",
                 "method": "initialize",
@@ -896,6 +1002,8 @@ class MCPClientSession:
                 },
             }
         )
+        self._notify("notifications/initialized")
+        return resp
 
     def list_tools(self) -> list:
         """Fetch tools/list from the subprocess."""
@@ -973,6 +1081,7 @@ class MCPMultiplexer:
         # the tool name. Empty for a server that has never started.
         self._annotations: dict[str, dict[str, dict]] = {}
         self._reaper_running = False
+        self._closed = False
         # Gateway discovery data (server → tools) lives outside the process so
         # an MCP tools/list never has to spawn a server; see mcp_catalog.
         self._catalog_path = mcp_catalog.catalog_path(cfg)
@@ -1003,9 +1112,11 @@ class MCPMultiplexer:
     def _ensure_server(self, name_lower: str) -> str | None:
         """Start server if needed. Returns error message or None on success."""
         with self._lock:
+            if self._closed:
+                return f"{name_lower}: multiplexer is shut down"
             if name_lower in self._sessions:
-                session = self._sessions[name_lower]
-                if session.running:
+                existing = self._sessions[name_lower]
+                if existing.running:
                     return None  # Already running
                 # Stale session — restart
                 self._sessions.pop(name_lower, None)
@@ -1014,6 +1125,7 @@ class MCPMultiplexer:
             if not config:
                 return f"MCP server '{name_lower}' not configured"
 
+            session: MCPClientSession | None = None
             try:
                 session = MCPClientSession(
                     name=config["name"],
@@ -1023,6 +1135,7 @@ class MCPMultiplexer:
                 )
                 init_resp = session.initialize()
                 if "error" in init_resp:
+                    session.shutdown()
                     return f"{name_lower}: init failed — {init_resp['error'].get('message', 'unknown')}"
                 # Fetch tools for warmup
                 tools = session.list_tools()
@@ -1039,6 +1152,13 @@ class MCPMultiplexer:
                 mcp_catalog.store(self._catalog_path, config["name"], tools)
                 print(f"  ✓ {name_lower}: {len(tools)} tools started on-demand")
             except Exception as e:
+                if session is not None:
+                    try:
+                        session.shutdown()
+                    except Exception as shutdown_err:
+                        logging.getLogger("toolrecall.daemon").debug(
+                            "cleanup shutdown failed for %s: %s", name_lower, shutdown_err
+                        )
                 return f"{name_lower}: start failed — {e}"
         return None
 
@@ -1084,6 +1204,8 @@ class MCPMultiplexer:
         started: list[str] = []
         failed: dict[str, str] = {}
         for name_lower in list(self._configs):
+            if self._closed:
+                break
             try:
                 err = self._ensure_server(name_lower)
             except Exception as e:  # a warm-up must never kill its thread silently
@@ -1175,6 +1297,7 @@ class MCPMultiplexer:
     def shutdown(self):
         """Shutdown all running servers."""
         with self._lock:
+            self._closed = True
             for name, session in list(self._sessions.items()):
                 try:
                     session.shutdown()
@@ -1523,19 +1646,6 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
         self.cfg = load_config()
         self.security = SecurityGate(self.cfg)
         self.multiplexer = MCPMultiplexer(self.cfg)
-        # Gateway discovery needs one server start before it has anything to
-        # advertise: the catalog persists across restarts, but a fresh
-        # install (or a removed catalog) would otherwise list nothing, never
-        # be called, and therefore never start anything. Background + best
-        # effort, only while the gateway mode is on: startup latency is
-        # untouched and a failure only costs that server's catalog entry.
-        if self.multiplexer.gateway_enabled:
-            threading.Thread(
-                target=_warm_gateway_catalog,
-                args=(self.multiplexer, self.logger),
-                daemon=True,
-                name="tr-mcp-warmup",
-            ).start()
         self._context = ContextTracker(ignore_prefixes=self.cfg.tracker_ignore_read_prefixes)
         # Compaction epoch: a monotone counter bumped when a harness tells us
         # it compacted its transcript (cmd "context_compacted" — e.g. a
@@ -1574,6 +1684,9 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
         self._context.set_checkpoint(name="daemon_start", armed=False)
         self._server = None
         self._running = False
+        # Set by the auto-update refresher: the process was stopped ON PURPOSE
+        # so a supervisor starts the new version (see _exit_if_restart_requested).
+        self.restart_requested = False
         # ⚠ ThreadPoolExecutor is NOT created here — it must be created AFTER
         # fork() to avoid corrupted locks in the child process.
         # See _init_post_fork() which is called from start().
@@ -1738,10 +1851,10 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
         if entry.get("private_writes"):
             return f"m:{token_id}"
         scope = entry.get("allowed_paths", [])
-        import hashlib as _hashlib
+        from toolrecall.keys import digest16
 
         scope_json = json.dumps(sorted(scope), sort_keys=True).encode()
-        return "s:" + _hashlib.sha256(scope_json).hexdigest()[:16]
+        return "s:" + digest16(scope_json)
 
     def _run_tcp_listener(self, host: str, port: int):
         """Accept loop for the TCP listener. Runs in its own thread.
@@ -1843,7 +1956,9 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
         request = None
         try:
             if tls_ctx is not None:
-                conn = tls_ctx.wrap_socket(conn, server_side=True)
+                from toolrecall import network_tls as _nt
+
+                conn = _nt.wrap_server(conn, tls_ctx)
             token_id = na.server_handshake(conn, tokens)
         except Exception:
             # Auth failure / TLS failure / mid-handshake disconnect:
@@ -1967,7 +2082,7 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             print(f"  Transport: {transport_type} at {self.socket_path}")
             print(f"  PID: {os.getpid()}")
             print(
-                f"  Path allowlist: {', '.join(self.security.allowed_paths) if self.security.allowed_paths else 'ALL (DANGEROUS)'}"
+                f"  Path allowlist: {', '.join(self.security.allowed_paths) if self.security.allowed_paths else 'NONE (default-deny)'}"
             )
             print(f"  Terminal: {'ENABLED' if self.security.allow_terminal else 'DISABLED'}")
             print(f"  Invalidate: {'ENABLED' if self.security.allow_invalidate else 'DISABLED'}")
@@ -1976,19 +2091,40 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             if self.cfg.mcp_multiplex_enabled:
                 print("\nMCP Multiplexer:")
                 self.multiplexer.start()
+                # Gateway discovery needs one server start before it has
+                # anything to advertise: the catalog persists across restarts,
+                # but a fresh install (or a removed catalog) would otherwise
+                # list nothing, never be called, and therefore never start
+                # anything. Run here in start() (never in __init__) and skip
+                # for hermetic test daemons so unit/e2e runs never spawn real
+                # user-configured MCP servers (e.g. uvx sqlite against the
+                # live cache DB) and race test teardown.
+                if self.multiplexer.gateway_enabled and _should_manage_pid_file(self.socket_path):
+                    threading.Thread(
+                        target=_warm_gateway_catalog,
+                        args=(self.multiplexer, self.logger),
+                        daemon=True,
+                        name="tr-mcp-warmup",
+                    ).start()
             print("")
 
-            # Start forward proxy (caches API responses) in daemon thread
+            # Start forward proxy (caches API responses) in daemon thread.
+            # Hermetic test daemons bind ephemeral port 0 unless TOOLRECALL_FORWARD_PORT
+            # is explicitly set, so e2e runs never collide with production :8569.
             try:
                 from toolrecall.proxy import run_forward_proxy
 
+                is_hermetic = not _should_manage_pid_file(self.socket_path)
+                fp_port = (
+                    0 if (is_hermetic and "TOOLRECALL_FORWARD_PORT" not in os.environ) else None
+                )
                 fp_thread = threading.Thread(
                     target=run_forward_proxy,
+                    kwargs={"port": fp_port, "keep_retrying": True},
                     daemon=True,
                     name="ForwardProxy",
                 )
                 fp_thread.start()
-                print("  Forward proxy: http://127.0.0.1:8569 (caches API responses)")
             except Exception as e:
                 print(f"  ⚠️  Forward proxy failed to start: {e}")
                 print("     API response caching on :8569 is unavailable.")
@@ -3275,7 +3411,16 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             try:
                 cfg = load_config()
                 if updater._update_enabled(cfg):
-                    updater.check_for_update(cfg)
+                    latest = updater.check_for_update(cfg)
+                    if latest and cfg.update_auto_apply and not updater._is_editable_install():
+                        if updater.apply_update(latest):
+                            logging.getLogger("toolrecall.daemon").info(
+                                "auto-updated to v%s; exiting so the supervisor restarts the daemon",
+                                latest,
+                            )
+                            self.restart_requested = True
+                            self.stop()
+                            return
             except Exception:  # noqa: BLE001 — refresher is best-effort
                 pass
 
@@ -3525,6 +3670,19 @@ def _release_instance_lock() -> None:
     _instance_lock_fh = None
 
 
+# Exit status for "stopped on purpose, please start me again". Non-zero because
+# the shipped systemd units use Restart=on-failure, which does NOT restart a
+# clean exit(0) — an auto-updated daemon would otherwise stay down until the
+# next manual start. 75 is sysexits EX_TEMPFAIL.
+EXIT_RESTART_REQUESTED = 75
+
+
+def _exit_if_restart_requested(server) -> None:
+    """Turn a deliberate restart request (auto-update) into EXIT_RESTART_REQUESTED."""
+    if getattr(server, "restart_requested", False):
+        sys.exit(EXIT_RESTART_REQUESTED)
+
+
 def _signal_handler(signum, frame):
     """Handle SIGTERM/SIGINT for graceful shutdown."""
     if _server_instance:
@@ -3676,9 +3834,10 @@ def run_daemon(socket_path: str | None = None, foreground: bool = False):
     # live socket and steal the path, leaving TWO serving daemons — the exact
     # 3-proc leak seen 2026-09-08 (pipx copy on orphaned socket inode).
     # Defense: if the socket path already has a reachable live listener, do
-    # NOT rebind. Exit cleanly so a systemd `Restart=always` unit settles
-    # instead of crash-looping: whichever copy starts first owns the socket,
-    # later copies attach-detect and stand down (self-heal by converging).
+    # NOT rebind. Exit cleanly (0): the shipped units use Restart=on-failure,
+    # so a clean exit settles instead of crash-looping — whichever copy starts
+    # first owns the socket, later copies attach-detect and stand down
+    # (self-heal by converging).
     if not IS_WINDOWS and os.path.exists(socket_path):
         from toolrecall.client import _probe_socket_alive
 
@@ -3704,10 +3863,16 @@ def run_daemon(socket_path: str | None = None, foreground: bool = False):
     except ImportError:
         pass
 
-    # Enable faulthandler so segfaults/aborts produce tracebacks
+    # Enable faulthandler so segfaults/aborts produce tracebacks.
+    # Use sys.__stderr__ when sys.stderr has no fileno() (e.g. pytest --capture=sys).
     import faulthandler
+    import io as _io
 
-    faulthandler.enable()
+    try:
+        faulthandler.enable()
+    except (_io.UnsupportedOperation, AttributeError, ValueError):
+        if sys.__stderr__ is not None:
+            faulthandler.enable(file=sys.__stderr__)
 
     # Structured startup banner — replaces unstructured print()s; same info
     # (version, socket, PID, policy) now lands in the rotating log as well.
@@ -3807,6 +3972,7 @@ def run_daemon(socket_path: str | None = None, foreground: bool = False):
     # start() returned normally (server shut down without a signal) — still
     # unlink the lock file so no orphan is left behind.
     _release_instance_lock()
+    _exit_if_restart_requested(_server_instance)
 
 
 def stop_daemon():
@@ -3892,44 +4058,23 @@ def daemon_status():
         )
         active = result.stdout.strip()
         if active == "active":
-            try:
-                client = TransportClient(_default_socket_path())
-                resp = client.send({"cmd": "ping"})
-                pid = resp.get("pid", "?")
-                print(f"ToolRecall Daemon: RUNNING (PID {pid})")
-                print(f"  Transport: {_default_socket_path()}")
-                print(f"  Path allowlist: {resp.get('allowed_paths', [])}")
-                print(f"  Terminal enabled: {resp.get('allow_terminal', False)}")
-                print(
-                    f"  MCP Multiplex: {'ENABLED' if resp.get('multiplex_enabled') else 'DISABLED'}"
-                )
-                servers = resp.get("multiplex_servers", [])
-                if servers:
-                    names = [s["name"] if isinstance(s, dict) else s for s in servers]
-                    print(f"  MCP Servers: {', '.join(names)}")
-                ctx = resp.get("context_tracker", {})
-                if ctx:
-                    print(
-                        f"  Context Tracker: checkpoint={ctx.get('checkpoint')}, dirty={ctx.get('dirty')}, clean={ctx.get('clean')}, total_read={ctx.get('total_read')}, ctx_dropped={ctx.get('ctx_dropped_tokens', 0)}"
-                    )
-                status = _sp.run(
-                    [
-                        "systemctl",
-                        "--user",
-                        "show",
-                        "-P",
-                        "ActiveEnterTimestamp",
-                        "toolrecall-daemon",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if status.returncode == 0 and status.stdout.strip():
-                    print(f"  Since: {status.stdout.strip()}")
-            except Exception:
-                print("ToolRecall Daemon: RUNNING (via systemctl)")
-                print(f"  Transport: {_default_socket_path()}")
+            print("ToolRecall Daemon: RUNNING (via systemctl)")
+            print(f"  Transport: {_default_socket_path()}")
+            status = _sp.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    "-P",
+                    "ActiveEnterTimestamp",
+                    "toolrecall-daemon",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if status.returncode == 0 and status.stdout.strip():
+                print(f"  Since: {status.stdout.strip()}")
             return
         elif active == "inactive":
             print("ToolRecall Daemon: NOT RUNNING")

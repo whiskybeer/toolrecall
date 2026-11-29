@@ -98,6 +98,12 @@ class TestASTStructuralValidation(unittest.TestCase):
         self.assertIn("import statement", err)
         _log("  PASS: from import blocked")
 
+    def test_ast_blocks_nested_dict_and_list(self):
+        """AST-005b: Block Python injection inside nested dicts and lists."""
+        security = SecurityGate(self.mock_cfg)
+        self.assertIsNotNone(security.check_ast_injection({"nested": {"code": "eval('1 + 1')"}}))
+        self.assertIsNotNone(security.check_ast_injection({"items": ["safe", "exec('x=1')"]}))
+
     def test_ast_blocks_function_def(self):
         """AST-006: Block function definition in tool arguments."""
         _log("Testing function def blocking")

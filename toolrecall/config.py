@@ -125,12 +125,12 @@ ENV_MAP = {
     # Forward-proxy bypass cache for sampled requests (explicit temperature > 0).
     # Default OFF: cache all byte-identical requests transparently.
     "TOOLRECALL_FORWARD_BYPASS_SAMPLED": ("forward_proxy", "bypass_sampled"),
-    # Opt-in wire prefix stabilization across historical proxy turns (default OFF).
+    # Wire prefix stabilization across historical proxy turns (default ON).
     "TOOLRECALL_STABILIZE_PREFIX": ("forward_proxy", "stabilize_prefix"),
     # Opt-in outbound credential egress guard (off|warn|redact|block, default off).
     "TOOLRECALL_EGRESS_MODE": ("security", "egress_mode"),
     "TOOLRECALL_EGRESS_ALLOW_RULES": ("security", "egress_allow_rules"),
-    # Opt-in incremental / delta reads and cross-agent failure ledger (default OFF).
+    # Incremental / delta reads and cross-agent failure ledger (default ON).
     "TOOLRECALL_INCREMENTAL_READS": ("cache", "incremental_reads"),
     "TOOLRECALL_INCREMENTAL_PATHS": ("cache", "incremental_paths"),
     "TOOLRECALL_INCREMENTAL_MIN_BYTES": ("cache", "incremental_min_bytes"),
@@ -151,7 +151,17 @@ def _apply_env_overrides(config: dict) -> dict:
         {
             "allow_terminal",
             "allow_invalidate",
+            "allow_public",
+            "bypass_sampled",
+            "emit_context_hints",
             "enabled",
+            "fetch_revalidate",
+            "gateway",
+            "log_shell_fallback",
+            "require_validator",
+            "retry",
+            "tag_source",
+            "tls",
             "transparent_cache",
             "cognitive_check_enabled",
             "ast_check_enabled",
@@ -165,7 +175,6 @@ def _apply_env_overrides(config: dict) -> dict:
             "coalescing",
             "circuit_breaker",
             "dedup",
-            "enabled",
             "allow_symlink_escapes",
             "compact",
             "compact_vacuum",
@@ -201,6 +210,8 @@ def _apply_env_overrides(config: dict) -> dict:
             "scan_dirs",
             "allowed_paths",
             "servers",
+            "gateway_exclude",
+            "gateway_exclude_tools",
             "exclude_prefixes",
             "ignore_read_prefixes",
             "incremental_paths",
@@ -384,6 +395,7 @@ class Config:
                 "allow_invalidate",
                 "allowed_terminal_commands",
                 "emit_context_hints",
+                "require_validator",
                 "clients",
                 "tool_access_control",
                 "dangerous_tool_keywords",
@@ -427,7 +439,7 @@ class Config:
                 "turso_api_base",
             }
         ),
-        "recall": frozenset({"enabled", "ttl"}),
+        "recall": frozenset({"enabled", "ttl", "summarizer"}),
         # Shared network daemon (A6). network.clients is a freeform
         # sub-table: its keys are agent names mapped to [mcp.clients]
         # policy entries (A4 machinery), validated there.
@@ -444,14 +456,24 @@ class Config:
                 "clients",
             }
         ),
-        "docs": frozenset({"index_ttl"}),
+        "docs": frozenset(
+            {"index_ttl", "compact", "compact_ratio", "compact_min_fts_mb", "compact_vacuum"}
+        ),
         # "knowledge" is read verbatim by docs.py (_index_config_sources on
         # [[sources.knowledge]], documented in docs/KNOWLEDGE_DB.md) and was
         # missing from this list — so a user following the docs got a FALSE
         # "unknown key (key ignored)", and under -W error that escalated into
         # the whole config being discarded (2026-09-28).
         "sources": frozenset(
-            {"scan_dirs", "scan_extensions", "scan_ignore", "max_file_kb", "memory", "knowledge"}
+            {
+                "scan_dirs",
+                "scan_extensions",
+                "scan_ignore",
+                "max_file_kb",
+                "memory",
+                "knowledge",
+                "remote",
+            }
         ),
         "nginx": frozenset({"domain", "site_name", "ssl", "ssl_cert", "ssl_key", "github"}),
         # Emitted by toml_serializer.DEFAULT_CONFIG; port currently comes from
@@ -753,19 +775,6 @@ class Config:
             return 0.0
 
     @property
-    def docs_index_ttl(self) -> float:
-        """Seconds after which the FTS knowledge index is considered stale.
-
-        Default 86400 (daily). 0 disables stale-triggered auto-refresh.
-        Env override: TOOLRECALL_DOCS_INDEX_TTL
-        """
-        val = self.get("docs", "index_ttl", default=86400)
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            return 86400.0
-
-    @property
     def turso_api_base(self) -> str:
         """Turso Platform API base URL. Customizable for self-hosted/proxy.
         Default: https://api.turso.tech
@@ -910,6 +919,7 @@ class Config:
             return 5.0
         return val
 
+    @property
     def api_cache_max_body_mb(self) -> float:
         """Maximum API response body the forward proxy will store, in MB.
 
@@ -940,14 +950,6 @@ class Config:
     @property
     def terminal_default_ttl(self) -> int:
         return self.get("cache", "terminal_default_ttl", default=300)
-
-    def terminal_ttl(self, command: str) -> int:
-        ttls = self.get("cache", "terminal_ttls", default={})
-        if isinstance(ttls, dict):
-            for cmd, ttl in ttls.items():
-                if command.strip() == cmd.strip():
-                    return ttl
-        return self.terminal_default_ttl
 
     # ─── MCP Security Properties ──────────────────────
 
@@ -1012,43 +1014,9 @@ class Config:
         return raw if isinstance(raw, list) else []
 
     @property
-    def mcp_allowed_terminal_patterns(self) -> list:
-        """Compiled regex patterns from allowed_terminal_commands.
-        Empty list = no terminal commands allowed via MCP.
-        """
-        import re
-
-        raw = self.mcp_allowed_terminal_commands
-        if not raw:
-            return []
-        patterns = []
-        for p in raw:
-            try:
-                patterns.append(re.compile(p))
-            except re.error:
-                pass
-        return patterns
-
-    @property
     def mcp_allow_invalidate(self) -> bool:
         """Allow cache_invalidate tool (default: False)."""
         return self.get("mcp", "allow_invalidate", default=False)
-
-    @property
-    def mcp_require_validator(self) -> bool:
-        """Refuse to serve MCP rows that carry no validator (default: False).
-
-        A row with no ETag can never be revalidated against its origin, so the
-        only remaining freshness policy is the clock. Measured on a mutating
-        origin (Phase C, 240 shared requests): clock-based serving delivered
-        ~29% wrong results including success<->error inversions, while
-        validate-before-serve delivered 0%. Enabling this makes such rows
-        report ``reason="unvalidated"`` instead of being served.
-
-        Off by default so single-agent local caches (where the agent itself
-        caused any change) keep working unchanged; on for shared caches.
-        """
-        return bool(self.get("mcp", "require_validator", default=False))
 
     @property
     def mcp_emit_context_hints(self) -> bool:
@@ -1595,8 +1563,6 @@ class Config:
 
 
 # ─── save_config / load_config ────────────────────────
-
-_CONFIG = None
 
 
 def save_config(path: str, config: Config) -> bool:

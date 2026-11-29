@@ -404,14 +404,6 @@ def _parse_llms_full(text: str, src: dict) -> tuple[list[dict], list[tuple[str, 
     return pages, rejects
 
 
-def _parse_urls(src: dict) -> list[dict]:
-    pages = []
-    for url in src["urls"]:
-        path = url.split("://", 1)[-1].split("/", 1)[-1] or "/"
-        pages.append({"path": path, "title": path.rsplit("/", 1)[-1], "content": "", "url": url})
-    return pages
-
-
 # ── Sync ─────────────────────────────────────────────────────────────────────
 
 

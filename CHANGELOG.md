@@ -1,5 +1,52 @@
 # Changelog
 
+## [Unreleased]
+
+### Security & Fail-Closed
+- **`cached_shell_exec` now fails closed when the daemon is down** (`toolrecall/client.py`), matching `cached_terminal` instead of bypassing `SecurityGate` via local execution; `refresh_file` fallback now enforces `allowed_paths`.
+- **`SecurityGate.check_ast_injection`** (`toolrecall/daemon.py`) now recurses into nested `dict` and `list` arguments instead of checking only top-level string values.
+- **Bounded oversized-frame drain** in `transport.receive_message()` prevents multi-GB RAM allocation on forged 4-byte length prefixes, and returns `None` on partial mid-frame EOF.
+- **The daemon-less `cached_read` / `refresh_file` fallbacks now deny when `mcp.allowed_paths` is empty** (`toolrecall/client.py`), as the daemon does. They previously skipped the allowlist check on an empty list — failing open exactly where the daemon fails closed.
+- **A forged frame length above 16 MB now drops the connection** (`transport.receive_message`) instead of draining only the first 16 MB and leaving the stream out of sync, so the leftover payload could be read as the next frame.
+
+### Fixes
+- **Daemon & MCP multiplexer (`toolrecall/daemon.py`):** `MCPClientSession._send_raw` terminates failed subprocesses before respawning, re-runs `initialize()`, and resets `_reconnect_count` only after `json.loads()` succeeds. `_member_ns()` routes through `keys.digest16`. `daemon_status()` removes the unreachable duplicate ping block, and `run_daemon()` guards `faulthandler.enable()` when `sys.stderr` lacks a `fileno()`.
+- **Auto-updater (`toolrecall/updater.py`, `toolrecall/daemon.py`):** `apply_update()` passes `--pip-args` to `pipx upgrade` instead of invalid `install --upgrade`; `_run_update_refresher()` now honors `[update].auto_apply` by applying the update and cleanly stopping the daemon for systemd restart.
+- **Anthropic SSE & Proxy (`toolrecall/proxy.py`, `toolrecall/dedup.py`):** `_parse_sse_usage_tail()` and `_log_proxy_usage()` now parse Anthropic `message_start`/`message_delta` (`input_tokens`/`output_tokens`), stream HITs parse SSE usage, `STREAM` rows log `request_hash`, 502 error bodies return `bytes`, `tee_settle.register()` runs after connection setup, and `_forward_breakers` are scoped per host. `dedup.maybe_stub_image_data()` now records `_count()`.
+- **Cache, Storage & Shim (`toolrecall/cache.py`, `toolrecall/storage/libsql.py`, `toolrecall/shim_stub.py`, `toolrecall/shim.py`):** Fixed `cached_skill()` `sqlite3.Row.get()` `AttributeError`, `_maybe_revalidate_terminal()` `hit_streak` selection, `_ensure_db_integrity()` DB path lookup, and `invalidate_file()` path normalization; added `keys()` and `executescript()` to `_LibSQLRow`/`_LibSQLConnection`. Fixed `shim_stub.instance()` config resolution on first `maybe_stub()` and `reset_path()` state preservation; `shim._serve_local()` refreshes temp files when `note` changes and resets stub state on non-read `open()`.
+- **Config, Normalizer, TUI, Bridge & Adapters:** Moved `log_shell_fallback` into `[cache]` in `config.toml`; fixed missing `_BOOL_KEYS`, `_LIST_KEYS`, and `Config._KNOWN` entries in `config.py`. Fixed `normalizer.canonical_command()` flag bundling before path args and tilde expansion. Merged the unreachable `view == "context"` block in `tui_top.py`. Fixed JSON-RPC notification handling and `patch`/`cache_refresh_file` stub resets in `mcp_bridge.py`. Eliminated double `cached_mcp_check` miss counting in `google_adk`, `langchain`, and `odysseus` adapters.
+- **DB self-recovery now recovers** (`toolrecall/cache.py`, `toolrecall/_db.py`). The integrity check became live for default installs, which made `_recover_database` reachable; it unlinked the dump before re-importing it, replayed the dump into a DB that already had the schema (its own `CREATE TABLE` failed on line one), replayed a damaged file's `ROLLBACK; -- due to errors` trailer verbatim (discarding every recovered row), and left the daemon's shared connection on the renamed corrupt file. The dump is now replayed into an empty file, the trailer becomes a commit, the schema is applied afterwards, and the singleton connection is reset under the DB lock (`_db.db_reset_connection`). The corrupt original is still kept as `.corrupt-<ts>.bak`.
+- **An auto-updated daemon now comes back up** (`toolrecall/daemon.py`). After a successful `auto_apply` upgrade the daemon exited 0, which the shipped `Restart=on-failure` units do not restart. It now exits 75 (`EX_TEMPFAIL`) when it stopped itself to pick up a new version.
+- **MCP child processes are handled robustly** (`MCPClientSession`): stderr is drained (an unread pipe stalled chatty servers at ~64 KB and surfaced as a 30 s timeout), only the message carrying the request's id and no `method` is taken as the response (a notification sent first used to be returned as the answer), one raw-fd reader replaces `select()` + buffered `readline()` (lines already buffered caused false timeouts), `notifications/initialized` is sent after `initialize`, connection errors quote the child's last stderr lines, and `start_new_session` replaces `preexec_fn` in the multithreaded daemon.
+- **The update notice goes to stderr, and `toolrecall hook …` skips the update check** (`toolrecall/cli.py`), so `toolrecall stats | jq` and the per-tool-call hook JSON stay clean.
+- **`toolrecall hook claude print-config` embeds a resolvable command** (`toolrecall/adapters/claude_code.py`): the `tr-cc-hook` entry point or this interpreter, instead of a bare `python3` that cannot import toolrecall under pipx.
+- **Proxy:** the per-host circuit-breaker map no longer needs a `True` sentinel; an orphaned half-comment from the tee-registration move is gone.
+
+### Performance
+- **The OS-level shim no longer imports `logging` or `difflib` at process start** (`toolrecall/lazylog.py`, `toolrecall/shim*.py`, `toolrecall/stub_core.py`). The `.pth` loads the shim into every Python process. Interleaved timing, 41 runs each: bare Python 19.7 ms, shim import 76.1 → 63.4 ms median. `tests/test_lazylog.py` fails if importing the shim loads `logging` again.
+
+### Removed
+- Unreferenced code (no caller in the package, tests, docs, scripts or bench): `cache.invalidate_browser_url`, `cli._ensure_shim`, `cli._toolrecall_command_for_hook`, `docs._ensure_meta_table`, `docs_sources._parse_urls`, `replay.active_mode`, `storage.backend_supports_sync`, `toml_serializer._is_inline_compatible`, `odysseus._check_cache`, and the `Config` properties `mcp_allowed_terminal_patterns`, `mcp_require_validator`, `docs_index_ttl`, `terminal_ttl` (callers read `config.get` directly).
+
+### Docs
+- **One story for the `allowed_paths` default** (`README.md`, `SECURITY.md` §1.B, `docs/CONFIG_REFERENCE.md`, packaged `config.toml`, `toml_serializer.DEFAULT_CONFIG`): the packaged base is `["~"]`, `toolrecall init` writes `["/tmp", "~/.toolrecall"]`, and a list in your config replaces the base. The README had quoted a value only `DEFAULT_CONFIG` carried. `DEFAULT_CONFIG` is aligned with the base and a test fails if they drift.
+- **`SECURITY.md` §1.G documents the cognitive and AST argument scans** — what they refuse, that they are on by default, the legitimate calls they also block, that there is no per-tool exemption, and what they miss. Also corrected: the shim row claimed `subprocess` is patched (removed in v0.8.19), and a stale test count.
+- **`docs/ARCHITECTURE.md` §2** now states what the Agnostic, Fail-closed, Transparent and Local principles actually cover, including the agent-specific adapters, the read/management fallbacks, the on-by-default behaviours and the update check; the MCP bridge is no longer described as logic-free.
+- **`docs/AGENTS.md`** no longer promises "7.4× longer" sessions or tells the model to edit its own history: it says the harness performs the removal, that ToolRecall emits no content markers, and that real sessions see ~10–15 %.
+- **Environment variables:** `docs/CONFIG_REFERENCE.md` documents the variables the code read but the docs omitted (including `TOOLRECALL_NETWORK_TLS_INSECURE`); `TOOLRECALL_WAF`, `TOOLRECALL_CANONICALIZE` and `TOOLRECALL_FETCH_LOG` were documented but read nowhere — now `TOOLRECALL_AGY_WAF` / `TOOLRECALL_CANONICALIZE_DEFAULT` / removed. `tests/test_env_vars_documented.py` checks both directions.
+- README: the "every command auto-starts the daemon" claim is narrowed to the commands that do; `docs/TESTING.md` no longer lists four test files that do not exist; `toolrecall --help` lists `tool-usage`, `index-remote`, `docs-rejects` and `dedup-stats`.
+
+### Tests
+- The autouse fixture now applies the schema to each per-test DB when `toolrecall.cache` is loaded; before, direct-SQLite paths warned "no such table" (~35 times per run) and the tests silently covered only the in-memory layer.
+- New `.github/workflows/linux-ci.yml`: ruff, mypy, the zero-deps check and the unit suite on Python 3.11 and 3.12 for every push and PR (the only workflow before was `windows-smoke`; `make validate` ran only locally, and `sec` stays a local step). Not yet run on GitHub.
+- New: `test_db_recovery`, `test_daemon_auto_update_restart`, `test_mcp_session_io` (real child processes), `test_review_followups`, `test_lazylog`, `test_cli_help_complete`, `test_env_vars_documented`, `test_config_defaults_consistent`. The `langchain` marker is registered; without `uv` the Makefile uses `.venv/bin/python` when it exists.
+
+### Behavior changes to know
+- Daemon-less `cached_read` / `refresh_file` refuse when `mcp.allowed_paths` is `[]`.
+- The update notice is printed on **stderr**, not stdout.
+- A daemon that auto-updated exits with status **75**; systemd units with `Restart=on-failure` restart it.
+- `toolrecall hook claude print-config` prints an absolute command; re-run it if your hook config still says `python3 -m …`.
+
 ## [0.8.26] — 2026-11-17
 
 ### Security

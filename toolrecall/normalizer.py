@@ -225,9 +225,12 @@ def canonical_command(cmd: str) -> str:
             return tok.lower()
         if tok.startswith("-"):
             return tok
+        if tok == "~":
+            return home
         # Path-like canonicalization (skip bare "-" style tokens)
         if "/" in tok:
-            tok = tok.replace("~", home) if tok.startswith("~") else tok
+            if tok.startswith("~/"):
+                tok = home + tok[1:]
             while "//" in tok:
                 tok = tok.replace("//", "/")
             if len(tok) > 1:
@@ -241,32 +244,12 @@ def canonical_command(cmd: str) -> str:
     # run). Combined short flags split into chars first: '-al' ≡ '-la' ≡
     # '-a -l'. Long flags ('--oneline') and valued flags ('-n', '-5') stay
     # whole — only pure short-flag bundles decompose.
-    def _flag_sort_key(tok: str):
-        if (
-            tok.startswith("--")
-            or not tok.startswith("-")
-            or len(tok) <= 2
-            or not tok[1:].isalnum()
-        ):
-            return (1, tok)  # long flags / valued: sort as whole tokens
-        return (0, "".join(sorted(tok[1:])))  # '-al' → 'al' sorted
-
     def _flag_norm(tok: str) -> str:
         if tok.startswith("--") or len(tok) <= 2 or not tok[1:].isalnum():
             return tok
         return "-" + "".join(sorted(tok[1:]))
 
-    out: list[str] = []
-    cluster: list[str] = []
-    for p in parts:
-        if p.startswith("-") and p != "-":
-            cluster.append(p)
-        else:
-            if cluster:
-                out.extend(sorted((_flag_norm(c) for c in cluster)))
-                cluster = []
-            out.append(p)
-    if cluster:
+    def _flush_cluster(cluster: list[str]) -> list[str]:
         merged: list[str] = []
         for c in sorted(_flag_norm(c) for c in cluster):
             # Merge pure short flags into one bundle: '-a','-l' → '-al'
@@ -283,6 +266,19 @@ def canonical_command(cmd: str) -> str:
                 merged[-1] = "-" + "".join(sorted(merged[-1][1:] + c[1]))
             else:
                 merged.append(c)
-        out.extend(merged)
+        return merged
+
+    out: list[str] = []
+    cluster: list[str] = []
+    for p in parts:
+        if p.startswith("-") and p != "-":
+            cluster.append(p)
+        else:
+            if cluster:
+                out.extend(_flush_cluster(cluster))
+                cluster = []
+            out.append(p)
+    if cluster:
+        out.extend(_flush_cluster(cluster))
 
     return " ".join(out)

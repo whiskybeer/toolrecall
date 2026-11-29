@@ -85,11 +85,6 @@ class _Mode:
 _active = _Mode()
 
 
-def active_mode() -> _Mode:
-    """Return the module-level Replay mode singleton."""
-    return _active
-
-
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 
 

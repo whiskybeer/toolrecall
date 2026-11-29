@@ -259,7 +259,7 @@ class ClientMarkerTest(unittest.TestCase):
         fake_client.send.return_value = {"error": "daemon_timeout"}
         fake_direct = mock.Mock()
         fake_direct.cached_read.return_value = {"cached": False, "content": "x"}
-        cfg = mock.Mock(mcp_allowed_paths=[])
+        cfg = mock.Mock(mcp_allowed_paths=["/tmp"], mcp_allow_symlink_escapes=False)
 
         with (
             mock.patch.object(client_mod, "_get_client", lambda: fake_client),

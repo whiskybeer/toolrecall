@@ -742,7 +742,7 @@ def render_plain(snapshot: dict) -> str:
 
     lines.append("")
     # ── HEADLINE: not sent to the model (2026-09-20: this is where the
-    # saving is — Robin's call). Bill passage and today-footer removed.
+    # saving is — operator's call). Bill passage and today-footer removed.
     _rp = snapshot.get("replay") or {}
     _avoided = _rp.get("avoided_total", _notsent)
     _naive = _rp.get("naive_total", (money or {}).get("prompt", 0) + _notsent)
@@ -986,7 +986,6 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                 y = put(y, " " + line)
         elif view == "context":
             # ── VIEW 1: SAVED — not-sent headline, plain words ──
-            ctx = state["ctx"]
             money = state.get("money")
             _dy = (money or {}).get("dedup_tokens", 0)
             _st = state.get("stubs_today", 0) or 0
@@ -1121,6 +1120,89 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                     "  IO saved (disk reads avoided, not money): %s" % human_tokens(_io_saved),
                     A_DIM,
                 )
+            # ── VIEW 1 (cont.): context tracker hygiene — stale + clean ──
+            ctx = state["ctx"]
+            if max_y - y > 4:
+                y = put(y + 1, "", 0)  # section gap
+                y = put(
+                    y,
+                    " context tracker (requires the daemon — state lives in daemon memory):",
+                    A_BOLD,
+                )
+                if ctx is None:
+                    y = put(y + 1, "  daemon unreachable — context data unavailable", A_DIM)
+                    y = put(y + 1, "  start it:  toolrecall daemon start", A_DIM)
+                else:
+                    y = put(
+                        y,
+                        "  checkpoint %s   dirty %d   clean %d   total read %d"
+                        % (
+                            ctx.get("checkpoint", "-"),
+                            ctx.get("total_dirty", 0),
+                            ctx.get("total_clean", 0),
+                            ctx.get("total_read", 0),
+                        ),
+                    )
+                    # MEASURED tier: wire-verified not-sent tokens (bridge dedup stubs).
+                    _measured = 0
+                    for _cat in (state.get("stats") or {}).values():
+                        if isinstance(_cat, dict) and _cat.get("tokens_not_sent_measured"):
+                            _measured += _cat["tokens_not_sent_measured"]
+                    if _measured:
+                        y = put(
+                            y,
+                            "  measured not-sent: %s tok  (dedup stubs — wire-verified)"
+                            % human_tokens(_measured),
+                        )
+                    stale = ctx.get("stale", [])
+                    y = put(y + 1, "", 0)  # section gap
+                    y = put(
+                        y,
+                        "  stale files (read then overwritten — context copy is"
+                        " WRONG): %d  (~%s tok reclaimable)"
+                        % (len(stale), human_tokens(ctx.get("est_reclaimable_tokens", 0))),
+                        A_BOLD if stale else 0,
+                    )
+                    body_h = max(1, max_y - y - 2)
+                    state["scroll"] = max(0, min(state["scroll"], max(0, len(stale) - body_h)))
+                    state["sel"] = max(0, min(state["sel"], max(0, len(stale) - 1)))
+                    for i, e in enumerate(stale[state["scroll"] : state["scroll"] + body_h]):
+                        idx = state["scroll"] + i
+                        line = "  %s %s (~%s tok, size %s)"
+                        args = (
+                            ">" if idx == state["sel"] else " ",
+                            e["path"],
+                            human_tokens(e["est_tokens"]),
+                            human_tokens(e.get("size", 0)),
+                        )
+                        y = put(
+                            y,
+                            line % args,
+                            A_SEL if idx == state["sel"] else 0,
+                        )
+                    if stale:
+                        y = put(
+                            y + 1,
+                            "  enter: refresh selected   c: set checkpoint",
+                            A_DIM,
+                        )
+                    clean_paths = ctx.get("clean") or []
+                    if clean_paths and max_y - y > 4:
+                        avail = max_y - y - 2
+                        shown = clean_paths[: max(1, avail)]
+                        y = put(y + 1, "", 0)  # section gap
+                        y = put(
+                            y,
+                            "  clean files (safe to drop; %d of %d shown):"
+                            % (len(shown), len(clean_paths)),
+                            A_BOLD,
+                        )
+                        for p in shown:
+                            try:
+                                size_str = human_tokens(os.path.getsize(p))
+                            except OSError:
+                                size_str = "?"
+                            y = put(y, "    %8s  %s" % (size_str, p), A_DIM)
         elif view == "stats":
             # ── VIEW 4: per-cache IO stats (tech view) ──
             narrow = max_x < 88
@@ -1374,120 +1456,6 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                             % (cls, c["reads"], c["share_pct"], c["hit_pct"]),
                             A_MISS if (c["hit_pct"] or 100) < 50 else A_DIM,
                         )
-        elif view == "context":
-            # ── VIEW 1 (cont.): context tracker hygiene — stale + blocked ──
-            ctx = state["ctx"]
-            y = put(
-                y,
-                " context tracker (requires the daemon — state lives in daemon memory):",
-                A_BOLD,
-            )
-            if ctx is None:
-                y = put(y + 1, "  daemon unreachable — context data unavailable", A_DIM)
-                y = put(y + 1, "  start it:  toolrecall daemon start", A_DIM)
-            else:
-                y = put(
-                    y,
-                    "  checkpoint %s   dirty %d   clean %d   total read %d"
-                    % (
-                        ctx.get("checkpoint", "-"),
-                        ctx.get("total_dirty", 0),
-                        ctx.get("total_clean", 0),
-                        ctx.get("total_read", 0),
-                    ),
-                )
-                y = put(y, "", 0)  # section gap
-                # "ctx dropped" ledger intentionally NOT rendered for end
-                # users (2026-09-16): it is an event-driven, bank-once
-                # estimate that reads as stale noise without checkpoint-flow
-                # context. End users get the wire-verified measured line;
-                # the ledger stays available via `toolrecall stats`.
-                # MEASURED tier: wire-verified not-sent tokens (bridge dedup
-                # stubs). The number an end user can take to the bank —
-                # content was REPLACED on the wire, never an estimate.
-                _measured = 0
-                for _cat in (state.get("stats") or {}).values():
-                    if isinstance(_cat, dict) and _cat.get("tokens_not_sent_measured"):
-                        _measured += _cat["tokens_not_sent_measured"]
-                if _measured:
-                    y = put(
-                        y,
-                        "  measured not-sent: %s tok  (dedup stubs — wire-verified)"
-                        % human_tokens(_measured),
-                    )
-                stale = ctx.get("stale", [])
-                y = put(y + 1, "", 0)  # section gap
-                y = put(
-                    y,
-                    "  stale files (read then overwritten — context copy is"
-                    " WRONG): %d  (~%s tok reclaimable)"
-                    % (len(stale), human_tokens(ctx.get("est_reclaimable_tokens", 0))),
-                    A_BOLD if stale else 0,
-                )
-                body_h = max(1, max_y - y - 2)
-                state["scroll"] = max(0, min(state["scroll"], max(0, len(stale) - body_h)))
-                state["sel"] = max(0, min(state["sel"], max(0, len(stale) - 1)))
-                for i, e in enumerate(stale[state["scroll"] : state["scroll"] + body_h]):
-                    idx = state["scroll"] + i
-                    line = "  %s %s (~%s tok, size %s)"
-                    args = (
-                        ">" if idx == state["sel"] else " ",
-                        e["path"],
-                        human_tokens(e["est_tokens"]),
-                        human_tokens(e.get("size", 0)),
-                    )
-                    y = put(
-                        y,
-                        line % args,
-                        A_SEL if idx == state["sel"] else (A_MISS if idx == state["sel"] else 0),
-                    )
-                if stale:
-                    y = put(
-                        y + 1,
-                        "  enter: refresh selected   c: set checkpoint",
-                        A_DIM,
-                    )
-                # Blocked reads FIRST (security info outranks the hygiene list):
-                # sensitive/policy-denied content the security gate refused —
-                # never sent to the LLM. From the daemon log (today, bounded).
-                blocked = blocked_reads_today()
-                if blocked:
-                    n_blocked = sum(b["count"] for b in blocked)
-                    y = put(y + 1, "", 0)  # section gap
-                    y = put(
-                        y,
-                        "  blocked reads (never sent to LLM): %d / %d paths"
-                        % (n_blocked, len(blocked)),
-                        A_BOLD,
-                    )
-                    for b in blocked[:4]:
-                        y = put(
-                            y,
-                            "    %4dx  %8s  %s"
-                            % (b["count"], b["size_str"], b["path"][: max(24, max_x - 40)]),
-                            A_DIM,
-                        )
-                # Clean files with sizes (the drop candidates behind the
-                # ctx-dropped counter — size = what would stop being re-sent).
-                clean_paths = ctx.get("clean") or []
-                if clean_paths and max_y - y > 4:
-                    avail = max_y - y - 2
-                    shown = clean_paths[: max(1, avail)]
-                    y = put(y + 1, "", 0)  # section gap
-                    y = put(
-                        y,
-                        "  clean files (safe to drop; %d of %d shown):"
-                        % (len(shown), len(clean_paths)),
-                        A_BOLD,
-                    )
-                    for p in shown:
-                        try:
-                            size_str = human_tokens(os.path.getsize(p))
-                        except OSError:
-                            size_str = "?"
-                        y = put(y, "    %8s  %s" % (size_str, p), A_DIM)
-        elif view == "stats_footer":
-            pass
 
         # footer: toast or hint
         msg = state["toast"] if time.time() - state["toast_ts"] < 4 else ""

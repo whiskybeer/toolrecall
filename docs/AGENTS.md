@@ -2,8 +2,16 @@
 
 Your session has ToolRecall's daemon running with the context tracker. The daemon
 tracks which files are **dirty** (written/edited by you) vs **clean** (only read).
-You can drop clean file content from your context every turn to keep the session
-alive 7.4× longer.
+Dropping clean file content from the context every turn keeps it bounded.
+
+**Who can use this.** Only a *harness that owns its message loop* — Hermes, Google
+ADK, LangChain/LangGraph, a custom Python loop. A model cannot edit its own history:
+step 5 below is performed by the harness code that built the conversation. Agents that
+manage their own context (Claude Code, OpenCode, Cursor) gain nothing from it.
+
+**How much.** The best case (a few files re-read in a loop, no writes) is ~7×. In real
+mixed sessions clean file content is ~10–15 % of per-turn input — it delays compaction,
+it is not an endurance multiplier (README, "Context Tracker").
 
 ## The Pattern
 
@@ -24,9 +32,11 @@ After every turn (user message → your response cycle):
    {"clean": ["path/to/file.py", ...], "dirty": ["path/to/edited.py", ...]}
    ```
 
-5. **Scan your conversation for blocks matching `=== <path> === ... === end <path> ===`
-   for every file in `clean`.** Remove those blocks. These are file contents the model
-   has already seen — re-sending them wastes context window.
+5. **For every file in `clean`, remove its content from the conversation you send.**
+   ToolRecall returns only the *list* of clean paths; it does not insert content
+   markers. Which block to remove is defined by how your harness embedded the file —
+   for example, wrapped as `=== <path> === ... === end <path> ===`. These are contents
+   the model has already seen; re-sending them wastes context window.
 
 6. Call `context_set_checkpoint` again to start the next turn fresh.
 

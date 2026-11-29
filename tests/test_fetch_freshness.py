@@ -247,7 +247,7 @@ class TestInvalidateCli:
         """Run cmd_invalidate with args + a redirected cache DB.
 
         Returns stdout. Redirects sys.stdout instead of capsys — capsys is
-        unavailable under -p no:capture (make test-unit), same reason the
+        avoiding capsys dependency across capture modes (--capture=sys or -p no:capture), same reason the
         antigravity notice test uses the redirect pattern.
         """
         import io

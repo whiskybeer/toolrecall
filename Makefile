@@ -24,8 +24,15 @@ ifeq ($(HAVE_UV),yes)
     VENV_ACT := . .venv/bin/activate
 else
     $(warning uv not found — falling back to pip. Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh)
-    PY_RUN   := python3
-    PYTHON   := python3
+    # Prefer the project venv when it exists: bare python3 would silently run the
+    # gate against whatever the system happens to have installed.
+    ifneq ($(wildcard .venv/bin/python),)
+        PY_RUN := .venv/bin/python
+        PYTHON := .venv/bin/python
+    else
+        PY_RUN := python3
+        PYTHON := python3
+    endif
     PIP_INST := pip install
     PIP_SYNC := pip install -e ".[dev]"
     VENV_ACT := :
@@ -43,6 +50,7 @@ help:
 	@echo "Testing"
 	@echo "  make test           Run full test suite"
 	@echo "  make test-unit      Release-gate selection (excl. e2e/ADK)"
+	@echo "  make test-unit-fast Fast unit tests (skip e2e, adk, slow)"
 	@echo "  make test-fast      Run unit tests only (skip e2e)"
 	@echo "  make test-e2e       Run end-to-end daemon tests"
 	@echo "  make test-file      Run a single test file (FILE=tests/test_*.py)"
@@ -120,9 +128,15 @@ test: test-dedup
 # fails, instead of freezing the gate silently (2026-09-18 full-suite
 # self-deadlock froze 3 validate runs at #969 before faulthandler caught it —
 # see commit 48d0ea1). Zero-deps: CPython stdlib faulthandler, no pytest-timeout.
+XDIST_FLAGS ?=
+
 .PHONY: test-unit
 test-unit:
-	$(PY_RUN) -m pytest tests/ -q --tb=short -p no:capture -o faulthandler_timeout=120 -k "not test_client_without_daemon and not e2e and not adk and not gemini"
+	$(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) -k "not e2e and not adk"
+
+.PHONY: test-unit-fast
+test-unit-fast:
+	$(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) -k "not e2e and not adk and not slow"
 
 .PHONY: test-fast
 test-fast: test-dedup
@@ -148,11 +162,11 @@ test-kw:
 
 .PHONY: lint
 lint:
-	$(PY_RUN) ruff check toolrecall/ tests/ bench/ scripts/
+	$(PYTHON) -m ruff check toolrecall/ tests/ bench/ scripts/
 
 .PHONY: format
 format:
-	$(PY_RUN) ruff format toolrecall/ tests/ bench/ scripts/
+	$(PYTHON) -m ruff format toolrecall/ tests/ bench/ scripts/
 
 # CI gate. Note: bench/ deliberately excluded from `check` — scratch scripts
 # whose embedded patch strings / long literals ruff reformatting would corrupt;
@@ -160,8 +174,8 @@ format:
 .PHONY: check
 check:
 	set -e   # .ONESHELL: without this, ruff check failures are eaten by format --check
-	$(PY_RUN) ruff check toolrecall/ tests/
-	$(PY_RUN) ruff format --check toolrecall/ tests/
+	$(PYTHON) -m ruff check toolrecall/ tests/
+	$(PYTHON) -m ruff format --check toolrecall/ tests/
 
 # ─── Type Checking ────────────────────────────────────────────
 

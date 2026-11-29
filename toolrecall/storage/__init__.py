@@ -92,11 +92,6 @@ def open_backend(cfg):
     return conn
 
 
-def backend_supports_sync(cfg) -> bool:
-    """Capability check: can the active backend sync at all?"""
-    return bool(getattr(_backend_module(resolve_backend_name(cfg)), "SUPPORTS_SYNC", False))
-
-
 def sync_configured(cfg) -> bool:
     """True iff background sync should run for the active backend.
 

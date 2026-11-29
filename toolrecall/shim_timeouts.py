@@ -15,11 +15,11 @@ are the exception, not the rule.
 from __future__ import annotations
 
 import json
-import logging
+from toolrecall.lazylog import get_logger
 import os
 import time
 
-log = logging.getLogger("toolrecall.shim_timeouts")
+log = get_logger("toolrecall.shim_timeouts")
 
 _MAX_BYTES = 2 * 1024 * 1024  # rotate once past this; `stats` must stay cheap
 _FILENAME = "shim_timeouts.jsonl"

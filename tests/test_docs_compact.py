@@ -107,7 +107,7 @@ def test_compact_reclaims_bloat_and_preserves_content(fresh_db, tmp_path):
 def test_auto_compact_thresholds(tmp_path, fresh_db, monkeypatch):
     """_maybe_compact_index fires only when BOTH thresholds are exceeded."""
 
-    # The gate runs pytest with -p no:capture (capsys unavailable), so we
+    # Avoid capsys dependency so this works under both --capture=sys and -p no:capture, so we
     # patch sys.stdout directly to observe the compaction message.
     stdout_buf = io.StringIO()
     monkeypatch.setattr("sys.stdout", stdout_buf)

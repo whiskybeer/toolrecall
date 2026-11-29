@@ -112,7 +112,7 @@ class TestReplayManager:
         """Replay should hit regardless of key order."""
         self.replay.record_call("test1", "cached_read", {"b": 2, "a": 1}, "sorted resp")
         result = self.replay.find_replay("test1", "cached_read", {"a": 1, "b": 2})
-        assert result is not None
+        assert result == "sorted resp"
 
     # ── Scenario Management ────────────────────────────────────────────
 

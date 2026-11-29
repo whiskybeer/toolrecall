@@ -177,7 +177,7 @@ def _ensure_db_integrity():
     if str(backend or "sqlite").lower() != "sqlite":
         _LAST_INTEGRITY_CHECK = now
         return
-    db_path = config.get("storage", "db_path", default="")
+    db_path = config.get("storage", "db_path", default="") or getattr(config, "cache_db", "")
     if not db_path:
         return
 
@@ -227,13 +227,20 @@ def _recover_database(db_path: str):
 
     Strategy:
       1. Dump recoverable content via ``.dump`` to a temp file.
-      2. Rename corrupt DB to .bak.
-      3. Recreate fresh DB.
-      4. Re-import dump (catches what's recoverable; corrupt pages are
-         silently dropped by .dump).
+      2. Under the shared DB lock: drop the daemon's open connection, rename the
+         corrupt DB to ``.corrupt-<ts>.bak`` (kept, never deleted).
+      3. Replay the dump into an EMPTY file — the dump carries its own
+         ``CREATE TABLE`` statements, so pre-creating ``SCHEMA`` first made the
+         very first statement fail.
+      4. Apply ``SCHEMA`` (``IF NOT EXISTS``) to add whatever the dump lacked.
+
+    ``sqlite3 .dump`` of a damaged file ends in ``ROLLBACK; -- due to errors``;
+    replayed verbatim that discards every row it just emitted, so the trailer is
+    turned into a COMMIT to keep what was readable.
     """
     import subprocess
     import sqlite3 as _sqlite3
+    from toolrecall import _db as _db_mod
 
     backup_path = db_path + f".corrupt-{int(time.time())}.bak"
     # Need the module-level config's db_path — resolve relative paths
@@ -242,54 +249,78 @@ def _recover_database(db_path: str):
         db_path = os.path.join(toolrecall_dir, db_path)
     dump_path = db_path + ".dump"
 
+    dump_ok = False
     try:
         # 1. Dump what's recoverable
-        subprocess.run(
-            ["sqlite3", db_path, ".dump"],
-            stdout=open(dump_path, "w"),
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
+        with open(dump_path, "w") as dump_f:
+            subprocess.run(
+                ["sqlite3", db_path, ".dump"],
+                stdout=dump_f,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        dump_ok = True
     except Exception as e:
         warnings.warn(f"ToolRecall: DB dump during recovery failed: {e}")
         # Continue anyway — we'll create a fresh DB
 
+    def _remove(*paths: str) -> None:
+        for p in paths:
+            if os.path.exists(p):
+                os.remove(p)
+
     try:
-        # 2. Backup corrupt DB
-        if os.path.exists(db_path):
-            os.rename(db_path, backup_path)
-        # Remove WAL/shm sidecars
-        for suf in ("-wal", "-shm", ".dump"):
-            sidecar = db_path + suf
-            if os.path.exists(sidecar):
-                os.remove(sidecar)
+        # Hold the shared lock across the whole swap so no other thread reopens
+        # the corrupt file between the rename and the recreate.
+        with _db_mod._db_lock:
+            # 2. Release the daemon's connection (it would keep writing to the
+            #    renamed inode), then back up the corrupt DB.
+            _db_mod.db_reset_connection()
+            if os.path.exists(db_path):
+                os.rename(db_path, backup_path)
+            _remove(db_path + "-wal", db_path + "-shm")
 
-        # 3. Recreate (SCHEMA lives in this module)
-        conn = _sqlite3.connect(db_path, timeout=30.0)
-        conn.executescript(SCHEMA)
-        conn.commit()
-        conn.close()
-
-        # 4. Re-import dump if available
-        dump_sql = ""
-        if os.path.exists(dump_path):
-            with open(dump_path) as f:
-                dump_sql = f.read()
+            # 3. Re-import the dump into an empty file.
+            dump_sql = ""
+            if dump_ok and os.path.exists(dump_path):
+                with open(dump_path) as f:
+                    dump_sql = f.read().rstrip()
+            trailer = "ROLLBACK; -- due to errors"
+            if dump_sql.endswith(trailer):
+                dump_sql = dump_sql[: -len(trailer)] + "COMMIT;"
+            imported = False
             if dump_sql.strip():
+                conn2 = _sqlite3.connect(db_path, timeout=30.0)
                 try:
-                    conn2 = _sqlite3.connect(db_path, timeout=30.0)
                     conn2.executescript(dump_sql)
                     conn2.commit()
-                    conn2.close()
-                    warnings.warn(
-                        f"ToolRecall: DB recovery complete. Recovered data from {backup_path}"
-                    )
+                    imported = True
                 except Exception as e:
-                    warnings.warn(f"ToolRecall: DB dump re-import failed (partial recovery): {e}")
+                    warnings.warn(f"ToolRecall: DB dump re-import failed (starting clean): {e}")
+                finally:
+                    conn2.close()
+                if not imported:
+                    _remove(db_path, db_path + "-wal", db_path + "-shm")
 
-        _LAST_INTEGRITY_CHECK = time.time()
+            # 4. Make sure every table of the current schema exists.
+            conn = _sqlite3.connect(db_path, timeout=30.0)
+            try:
+                conn.executescript(SCHEMA)
+                conn.commit()
+            finally:
+                conn.close()
+
+        if imported:
+            warnings.warn(f"ToolRecall: DB recovery complete. Original kept at {backup_path}")
+        else:
+            warnings.warn(f"ToolRecall: DB recreated empty. Original kept at {backup_path}")
     except Exception as e:
         warnings.warn(f"ToolRecall: DB recovery failed: {e}")
+    finally:
+        try:
+            _remove(dump_path)
+        except OSError as e:
+            log.debug("could not remove recovery dump %s: %s", dump_path, e)
 
 
 config = load_config()
@@ -299,7 +330,6 @@ config = load_config()
 # _compile_sensitive_patterns, _is_sensitive_path are imported from toolrecall._db.
 # We re-import _is_sensitive_path explicitly below for use within this module.
 from toolrecall._db import _is_sensitive_path as _is_sensitive_path  # noqa: E402
-from toolrecall._db import _compile_sensitive_patterns as _compile_sensitive_patterns  # noqa: E402
 from toolrecall.normalizer import canonical_command, normalize_command  # noqa: E402
 
 # ─── In-memory file cache with LRU ──────────────────────────
@@ -1321,7 +1351,7 @@ def cached_skill(
         warnings.warn(f"ToolRecall: SQLite skill read failed: {e}")
         row = None
 
-    if row and row.get("cached_at", 0) >= max_mtime:
+    if row and (row["cached_at"] or 0) >= max_mtime:
         with _skill_cache_lock:
             _skill_cache[skill_name] = {"content": row["content"], "cached_at": row["cached_at"]}
         _record("skill_cache", hit=True, agent_id=agent_id)
@@ -1468,8 +1498,10 @@ _revalidate_lock = Lock()
 def _max_file_bytes() -> int:
     """File-cache size cap in bytes, from [cache].max_file_mb (default 5).
 
-    Re-read per call so config/env changes and test overrides apply without
-    a process restart. Rationale for the 5MB default lives on the config
+    Reads the module-level ``config`` on every call, so a test that replaces
+    ``cache.config`` takes effect at once — but that object is built once at
+    import: a config-file or environment change needs a process restart.
+    Rationale for the 5MB default lives on the config
     property (Config.max_file_mb): a 5MB text file already exceeds every
     mainstream context window, so caching beyond it would book savings that
     were never real context avoided.
@@ -1541,7 +1573,7 @@ def _maybe_revalidate_terminal(
             try:
                 with _db() as conn:
                     old = conn.execute(
-                        "SELECT output FROM terminal_cache WHERE command_hash = ?",
+                        "SELECT output, hit_streak FROM terminal_cache WHERE command_hash = ?",
                         (cmd_hash,),
                     ).fetchone()
                     changed = old is None or old["output"] != result.stdout
@@ -3268,7 +3300,12 @@ def get_stats() -> dict:
     if not _hints_on:
         for _cat in stats:
             if isinstance(stats[_cat], dict):
-                for _key in ("tokens_not_sent_to_llm", "tokens_saved_to_llm"):
+                for _key in (
+                    "tokens_not_sent_to_llm",
+                    "tokens_saved_to_llm",
+                    "lifetime_tokens_saved_to_llm",
+                    "banked_tokens_saved_to_llm",
+                ):
                     if _key in stats[_cat]:
                         stats[_cat][_key] = 0
 
@@ -3566,7 +3603,7 @@ def invalidate_file(path: str, ns: str = ""):
     (Lever 1): after a write/patch, the next read must deliver FULL
     content (the agent's held copy is stale).
     """
-    path = os.path.expanduser(path)
+    path = os.path.normpath(os.path.expanduser(path))
     if ns:
         _file_cache.remove(f"{ns}\x00{path}")
         h = _hash(f"{ns}\x00{path}")
@@ -3894,15 +3931,6 @@ def cached_browser_store(
         return {"stored": False, "error": str(e)}
 
 
-def invalidate_browser_url(url: str):
-    """Invalidate all cached entries for a specific URL."""
-    try:
-        with _db() as conn:
-            conn.execute("DELETE FROM browser_cache WHERE url = ?", (url,))
-    except Exception as e:
-        warnings.warn(f"ToolRecall: browser_cache invalidate failed: {e}")
-
-
 # ─── API CACHE (forward-proxy responses, keyed by request hash) ─────
 
 API_CACHE_TTL = 300  # 5 minutes default for API responses
@@ -3986,7 +4014,7 @@ def cached_api_check(
         msg = str(e)
         if "malformed" in msg:
             warnings.warn(f"ToolRecall: api_cache check failed — DB corruption detected: {e}")
-            _recover_database(str(config.get("storage", "db_path", default="")))
+            _recover_database(config.cache_db)
         else:
             warnings.warn(f"ToolRecall: api_cache check failed: {e}")
 

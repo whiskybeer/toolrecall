@@ -26,11 +26,15 @@ class TestCanonicalFlags:
     def test_non_flag_args_keep_order(self):
         assert canonical_command("cp a b") != canonical_command("cp b a")
 
+    def test_separate_flags_with_path_equal_clustered(self):
+        # -a -l /tmp and -al /tmp must produce identical keys
+        assert canonical_command("ls -a -l /tmp") == canonical_command("ls -al /tmp")
+
     def test_multiple_clusters(self):
         # Each contiguous flag cluster sorts internally; clusters keep order
         assert canonical_command("git log --oneline -5") == canonical_command(
             "git log -5 --oneline"
-        ) or canonical_command("git log --oneline -5") != canonical_command("git log -5 --oneline")
+        )
 
 
 class TestCanonicalPaths:

@@ -137,9 +137,10 @@ class TestShimCLIArgParsing(unittest.TestCase):
     """
 
     def run_cmd(self, argv):
-        old_argv, old_stdout = sys.argv, sys.stdout
+        old_argv, old_stdout, old_stdin = sys.argv, sys.stdout, sys.stdin
         buf = io.StringIO()
         sys.stdout = buf
+        sys.stdin = io.StringIO("")
         sys.argv = ["toolrecall", "shim"] + argv
         try:
             from toolrecall import cli
@@ -150,7 +151,7 @@ class TestShimCLIArgParsing(unittest.TestCase):
                 buf.write(f"[exit {e.code}]")
             return buf.getvalue()
         finally:
-            sys.argv, sys.stdout = old_argv, old_stdout
+            sys.argv, sys.stdout, sys.stdin = old_argv, old_stdout, old_stdin
 
     @patch.object(venv_mod, "_site_packages_of", return_value="/tmp/fake-sp")
     def test_unknown_flag_fails(self, _mock):

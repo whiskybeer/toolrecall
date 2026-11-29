@@ -62,6 +62,12 @@ terminal_default_ttl = 300  # 5 minutes for unknown commands
 # (zero-rewarm rollback to pre-0.8.22 row keys).
 # hash_algorithm = "sha256"
 
+# When true, log a WARNING when shell=True fallback is used
+# (occurs when shlex.split() fails on a complex command).
+# Default: true — helps detect if the agent is being tricked
+# into using unsafe shell execution paths.
+log_shell_fallback = true
+
 # ─── Recall Tier (opt-in, default OFF) ───────────────
 # Lossless-recoverable eviction: persist non-reproducible content out-of-band,
 # drop it from context, leave a node_id pointer, restore on demand.
@@ -69,12 +75,6 @@ terminal_default_ttl = 300  # 5 minutes for unknown commands
 [recall]
 enabled = false
 # summarizer = ""   # Phase 2: optional external summarize command for enrichment
-
-# When true, log a WARNING when shell=True fallback is used
-# (occurs when shlex.split() fails on a complex command).
-# Default: true — helps detect if the agent is being tricked
-# into using unsafe shell execution paths.
-log_shell_fallback = true
 
 # ─── Shared Network Daemon (opt-in, default OFF) ──────
 # A6: let a whole team share one warm cache over TCP.
@@ -179,9 +179,11 @@ allow_symlink_escapes = false
 # MCP file-caching tools (cached_read, cached_mcp tools).
 # If this list is empty, NO paths are readable at all.
 #
-# Default: nothing but ToolRecall's own data dir. You MUST add your project
-# directories before any files can be cached. This is intentional — you
-# consciously choose what the agent can access.
+# Default in THIS packaged base file: the whole home directory ("~", see the
+# NOTE below). `toolrecall init` / `toolrecall setup` write a narrower list
+# (["/tmp", "~/.toolrecall"], or the directories you enter) into YOUR config,
+# and a list in your config REPLACES this one. Either way, set it to the
+# directories your agent actually needs — that choice is what it is for.
 #
 # Consequences of adding a path:
 #   ✓ Any file under it becomes readable via MCP cache tools

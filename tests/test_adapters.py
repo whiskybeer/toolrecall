@@ -313,6 +313,56 @@ class TestAdapterPackage:
         assert "odysseus" in toolrecall.adapters.__all__
 
 
+class TestOdysseusAdapter:
+    """Functional tests for toolrecall.adapters.odysseus."""
+
+    def test_cached_tool_miss_then_hit_single_check(self):
+        from unittest.mock import patch
+        from toolrecall.adapters import odysseus
+
+        calls = {"fn": 0, "check": 0, "store": 0}
+        stored = {}
+
+        def fake_check(server, tool, args, ttl=None):
+            calls["check"] += 1
+            k = f"{server}:{tool}:{args.get('key')}"
+            if k in stored:
+                return {"cached": True, "data": stored[k]}
+            return {"cached": False, "key": k}
+
+        def fake_store(key, server, tool, args, data, ttl=None):
+            calls["store"] += 1
+            stored[key] = data
+
+        @odysseus.cached_tool(ttl=60)
+        def add(a: int, b: int) -> int:
+            calls["fn"] += 1
+            return a + b
+
+        with (
+            patch.object(odysseus._tr_client, "daemon_running", return_value=True),
+            patch.object(odysseus, "cached_mcp_check", side_effect=fake_check),
+            patch.object(odysseus, "cached_mcp_store", side_effect=fake_store),
+        ):
+            assert add(2, 3) == 5
+            assert add(2, 3) == 5
+        assert calls["fn"] == 1
+        assert calls["store"] == 1
+        # 1 check on miss + 1 check on hit (no double-check on miss)
+        assert calls["check"] == 2
+
+    def test_cached_tool_bypasses_when_daemon_down(self):
+        from unittest.mock import patch
+        from toolrecall.adapters import odysseus
+
+        @odysseus.cached_tool
+        def greet(name: str) -> str:
+            return f"hi {name}"
+
+        with patch.object(odysseus._tr_client, "daemon_running", return_value=False):
+            assert greet("world") == "hi world"
+
+
 # ---- LiteLLM Adapter Tests -----------------------------------
 
 

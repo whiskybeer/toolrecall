@@ -59,28 +59,51 @@ class TestDaemonPIDFallback(unittest.TestCase):
 
     def test_stop_daemon_no_pid_file(self):
         """stop_daemon prints 'not running' when no PID file exists."""
-        with patch("sys.stdout"):
+        import io
+        from types import SimpleNamespace
+
+        buf = io.StringIO()
+        with (
+            patch(
+                "subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")
+            ),
+            patch("sys.stdout", buf),
+        ):
             daemon.stop_daemon()
-            # In no-systemd fallback, should print "not running"
-            # mock_stdout intentionally discarded — we just check no crash
-            # (We can't easily capture output here, but we can check no crash)
+        self.assertIn("not running", buf.getvalue().lower())
 
     def test_stop_daemon_stale_pid(self):
-        """stop_daemon uses systemd if available (Linux), removes stale PID as fallback."""
+        """stop_daemon removes stale PID file in no-systemd fallback."""
+        import io
+        from types import SimpleNamespace
+
         with open(self.pid_file, "w") as f:
             f.write("999999999")
-        daemon.stop_daemon()
-        # On Linux with systemd, stop goes via systemctl --user stop.
-        # On non-systemd systems, it falls back to PID file removal.
-        # Either is acceptable — just verify no crash and PID file is handled.
-        self.assertTrue(True)  # Test that stop_daemon completes without error
+        buf = io.StringIO()
+        with (
+            patch(
+                "subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")
+            ),
+            patch("sys.stdout", buf),
+        ):
+            daemon.stop_daemon()
+        self.assertFalse(os.path.exists(self.pid_file))
+        self.assertIn("not running", buf.getvalue().lower())
 
     def test_daemon_status_no_pid_file(self):
         """daemon_status prints 'not running' when no PID file exists."""
-        with patch("sys.stdout"):
+        import io
+        from types import SimpleNamespace
+
+        buf = io.StringIO()
+        with (
+            patch(
+                "subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")
+            ),
+            patch("sys.stdout", buf),
+        ):
             daemon.daemon_status()
-            # mock_stdout intentionally discarded — we just check no crash
-            # Should not crash
+        self.assertIn("not running", buf.getvalue().lower())
 
     def test_pid_file_constant_exists(self):
         """PID_FILE constant still exists for fallback compatibility."""

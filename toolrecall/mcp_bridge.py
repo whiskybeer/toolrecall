@@ -652,6 +652,7 @@ class MCPBridge:
         if not isinstance(body, dict):
             return resp
         if not self._stub_enabled:
+            body.pop("compaction_epoch", None)
             return resp
         self._sync_epoch(body)
         body.pop("compaction_epoch", None)
@@ -758,6 +759,9 @@ class MCPBridge:
         elif method == "notifications/initialized":
             return None
         elif method == "close":
+            return None
+        elif req_id is None:
+            # JSON-RPC 2.0 §4.1: notifications have no id and MUST NOT receive a reply.
             return None
         else:
             return self._error(req_id, -32601, f"Method not found: {method}")
@@ -966,8 +970,16 @@ class MCPBridge:
                     inc_sess.reset_path(w_path)
             elif tool_name in ("patch", "cached_patch"):
                 p_path = arguments.get("path", "")
-                if p_path and inc_sess is not None:
-                    inc_sess.reset_path(p_path)
+                if p_path:
+                    self._stubs.reset_path(p_path)
+                    if inc_sess is not None:
+                        inc_sess.reset_path(p_path)
+            elif tool_name == "cache_refresh_file":
+                r_path = arguments.get("path", "")
+                if r_path:
+                    self._stubs.reset_path(r_path)
+                    if inc_sess is not None:
+                        inc_sess.reset_path(r_path)
 
             # Opt-in contract: the agent demonstrates the checkpoint pattern
             # once, and only then do we start appending drop-clean hints. This
@@ -1060,6 +1072,8 @@ class MCPBridge:
                     "context_get_stale",
                     "context_get_stats",
                     "context_reset",
+                    "context_compacted",
+                    "context_get_manifest",
                 )
             ):
                 try:
@@ -1124,7 +1138,9 @@ def main():
         multiplexer_only=multiplexer_only,
     )
 
-    print("ToolRecall MCP Bridge v0.2.0", file=sys.stderr)
+    from toolrecall import __version__
+
+    print(f"ToolRecall MCP Bridge v{__version__}", file=sys.stderr)
     print("  Connected to daemon", file=sys.stderr)
     term = ping.get("allow_terminal", False)
     inv = ping.get("allow_invalidate", False)

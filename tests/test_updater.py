@@ -116,6 +116,41 @@ class TestIndexPinning(unittest.TestCase):
             captured["cmd"][captured["cmd"].index("--index-url") + 1], "https://pypi.org/simple"
         )
 
+    def test_apply_update_pipx_uses_pip_args_flag(self):
+        captured = {}
+
+        class FakeCompleted:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return FakeCompleted()
+
+        import toolrecall.config as config_mod
+
+        with _update_check_env("1"):
+            os.environ.pop("TOOLRECALL_UPDATE_INDEX_URL", None)
+            with (
+                patch.object(updater, "_load_state", return_value={}),
+                patch.object(updater, "_save_state"),
+                patch.object(updater, "_is_editable_install", return_value=False),
+                patch.object(
+                    updater, "_pip_cmd", return_value=["/usr/bin/pipx", "upgrade", "toolrecall"]
+                ),
+                patch.object(updater.subprocess, "run", side_effect=fake_run),
+                patch.object(config_mod, "load_config") as lc,
+            ):
+                c = config_mod.Config.__new__(config_mod.Config)
+                c._data = {}
+                lc.return_value = c
+                ok = updater.apply_update("9.9.9")
+        self.assertTrue(ok)
+        self.assertEqual(captured["cmd"][:3], ["/usr/bin/pipx", "upgrade", "toolrecall"])
+        self.assertNotIn("install", captured["cmd"])
+        self.assertIn("--pip-args", captured["cmd"])
+
 
 class TestVersionKey(unittest.TestCase):
     """Dependency-free semver compare (plan Task 1)."""
@@ -277,7 +312,7 @@ class TestCliHook(unittest.TestCase):
 
         buf = io.StringIO()
         argv = patch.object(sys, "argv", ["toolrecall", "--version"])
-        out = patch.object(sys, "stdout", buf)
+        out = patch.object(sys, "stderr", buf)
         with _update_check_env("0"), argv, out, patch.object(updater, "check_for_update") as chk:
             cli.main()
         chk.assert_not_called()
@@ -288,7 +323,7 @@ class TestCliHook(unittest.TestCase):
 
         buf = io.StringIO()
         argv = patch.object(sys, "argv", ["toolrecall", "--version"])
-        out = patch.object(sys, "stdout", buf)
+        out = patch.object(sys, "stderr", buf)
         with (
             _update_check_env(),
             argv,
@@ -304,7 +339,7 @@ class TestCliHook(unittest.TestCase):
 
         buf = io.StringIO()
         argv = patch.object(sys, "argv", ["toolrecall", "daemon", "--status"])
-        out = patch.object(sys, "stdout", buf)
+        out = patch.object(sys, "stderr", buf)
         with _update_check_env(), argv, out, patch.object(updater, "check_for_update") as chk:
             try:
                 cli._maybe_auto_update()
@@ -323,7 +358,7 @@ class TestCliHook(unittest.TestCase):
 
         buf = io.StringIO()
         argv = patch.object(sys, "argv", ["toolrecall", "status"])
-        out = patch.object(sys, "stdout", buf)
+        out = patch.object(sys, "stderr", buf)
         with (
             _update_check_env(),
             argv,
@@ -347,7 +382,7 @@ class TestCliHook(unittest.TestCase):
 
         buf = io.StringIO()
         argv = patch.object(sys, "argv", ["toolrecall", "status"])
-        out = patch.object(sys, "stdout", buf)
+        out = patch.object(sys, "stderr", buf)
         with (
             _update_check_env(),
             argv,
@@ -368,7 +403,7 @@ class TestCliHook(unittest.TestCase):
 
         buf = io.StringIO()
         argv = patch.object(sys, "argv", ["toolrecall", "status"])
-        out = patch.object(sys, "stdout", buf)
+        out = patch.object(sys, "stderr", buf)
         with (
             _update_check_env(),
             argv,

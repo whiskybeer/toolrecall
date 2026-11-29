@@ -78,6 +78,9 @@ class _LibSQLRow:
             return self._row[self._cols[key]]
         return self._row[key]
 
+    def keys(self):
+        return list(self._cols.keys())
+
     def __len__(self):
         return len(self._row)
 
@@ -115,21 +118,23 @@ class _LibSQLConnection:
         # returns -1), so we must skip non-modifying statements.
         try:
             rc = c.rowcount
-            if rc is not None and rc > 0:
-                stmt = sql.lstrip().upper()
-                # Only count actual DML, not reads or pragmas
-                if (
-                    stmt.startswith("INSERT")
-                    or stmt.startswith("UPDATE")
-                    or stmt.startswith("DELETE")
-                    or stmt.startswith("REPLACE")
-                ):
-                    self._changes += rc
-                elif rc == -1 and stmt.startswith("INSERT"):
-                    self._changes += 1
+            stmt = sql.lstrip().upper()
+            is_dml = (
+                stmt.startswith("INSERT")
+                or stmt.startswith("UPDATE")
+                or stmt.startswith("DELETE")
+                or stmt.startswith("REPLACE")
+            )
+            if rc is not None and rc > 0 and is_dml:
+                self._changes += rc
+            elif rc == -1 and stmt.startswith("INSERT"):
+                self._changes += 1
         except Exception:
             pass
         return _LibSQLCursor(c)
+
+    def executescript(self, sql: str):
+        return self._conn.executescript(sql)
 
     def executemany(self, sql, seq):
         c = self._conn.executemany(sql, seq)

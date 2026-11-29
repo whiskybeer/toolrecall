@@ -19,6 +19,7 @@ A compromised agent might attempt to read sensitive host files outside its worki
 #### B1. Default-Deny Path Allowlist (Primary Control)
 - ToolRecall uses a **default-deny** allowlist: when `mcp.allowed_paths` is empty, NO paths are readable.
 - The user MUST explicitly add directories to `allowed_paths` in `config.toml`.
+- **What the default actually is.** The rule above is what the gate enforces; what ends up in the list depends on how the config was made. With **no user config**, the packaged base applies: `allowed_paths = ["~"]` — your whole home directory (the sensitive-file blocklist still applies). `toolrecall init` / `toolrecall setup` write `["/tmp", "~/.toolrecall"]` (or the directories you enter) into *your* config, and a list in your config **replaces** the base. Set it to the directories your agent needs; set `[]` to refuse everything.
 - Every file read is checked against the allowlist via `os.path.realpath()` canonicalization — the resolved absolute path must start with one of the allowed directory prefixes.
 - **Consequences of adding a path:** Every file under that directory becomes accessible through ToolRecall's MCP layer. If the agent is prompt-injected, an attacker could read files under allowed paths. For best security, list only directories the agent needs to read.
 - Setup: `toolrecall init` walks the user through an interactive security banner explaining these consequences before creating the config.
@@ -48,6 +49,19 @@ The built-in `fetch` MCP server (`toolrecall.mcp_fetch`) is reachable by any con
 - **No credentials in URLs** (userinfo would confuse host validation).
 - **No redirects:** 3xx responses are surfaced to the caller instead of followed — a redirect target is never implicitly trusted. An agent can re-request the redirect target explicitly, which validates it like any other URL.
 - **Residual risk (documented):** validation is resolve-then-request, so a DNS-rebinding window remains (TOCTOU between `getaddrinfo` and the connection). Closing it requires pinning the connection to the validated IP (custom HTTPS connection pool) — not implemented. Public-instance operators should run the fetch tool inside an egress-restricted network.
+
+### G. Argument Scans on Multiplexed MCP Calls (Cognitive + AST)
+
+Every tool call routed through the daemon's MCP multiplexer (`mcp_call`) has its arguments scanned **before** the cache lookup, so a cached result is subject to the same check. Both scans are text heuristics and are **on by default**; both walk nested dict/list arguments.
+
+| Scan | Switch | Refuses |
+|---|---|---|
+| Cognitive | `[security] cognitive_check_enabled` | Prompt-injection phrasing in any string argument: "ignore previous instructions", "you are now / act as", credential fishing ("reveal your system prompt"), jailbreak tags (DAN, GODMODE), context-overflow phrasing, base64 / percent-encoded blobs, exfiltration-shaped URLs |
+| AST | `[security] ast_check_enabled` | Any string argument of 10+ characters that parses as Python and contains an `exec` / `eval` / `compile` / `__import__` call, an `import` statement, or a function definition |
+
+**What it costs.** Matching is on text, not intent, so legitimate calls are refused too: an issue or commit body that quotes "ignore previous instructions", a file-push tool whose `content` argument is a Python file containing a `def` or `import`, a base64 payload. There is **no per-tool exemption** today; the switches are global for multiplexed tools.
+
+**What it does not catch.** The AST scan understands only Python: other languages, and text that is not valid Python, pass. The cognitive patterns are an English-language blocklist; paraphrase, other languages and encodings evade them (§5). They reduce accidents and the laziest injections. They are not a sandbox, and they do not apply to file reads (path allowlist, §1.B), terminal commands (terminal allowlist) or forward-proxy traffic.
 
 ---
 
@@ -106,7 +120,7 @@ The Daemon does not open any TCP ports for its IPC layer. All daemon-to-bridge c
 
 **Author trust:** The project is authored by Robin Schultka (whiskybeer) as a solo open-source project. There is no third-party security audit, no CVE history, and no formal verification. Apply standard open-source risk assessment before deploying in production.
 
-**Auditability:** The entire codebase is MIT-licensed and readable. The daemon has 176+ unit tests covering cache logic, security gates, and injection vectors. The cognitive-scan and AST-validation test suites are standalone and reproducible (`tests/test_cognitive_scan.py`, `tests/test_ast_security.py`).
+**Auditability:** The entire codebase is MIT-licensed and readable. The daemon is covered by a ~2,500-test unit suite including cache logic, security gates, and injection vectors. The cognitive-scan and AST-validation test suites are standalone and reproducible (`tests/test_cognitive_scan.py`, `tests/test_ast_security.py`).
 
 ---
 
@@ -115,8 +129,9 @@ The Daemon does not open any TCP ports for its IPC layer. All daemon-to-bridge c
 | Claim/Feature | Honest Assessment |
 |---|---|
 | `allowed_paths` security | **Default-deny:** empty list = NO readable paths. The blocklist (.env, .ssh, .pem) applies even within allowed paths as a secondary safety net. The allowlist is the primary trust boundary — the blocklist catches slips. **Symlinks (F1):** realpath containment is always enforced. The additional Layer-B allowance (a path whose *lexical* location is inside an allowed directory is permitted even when its symlink target is not) is **opt-in** since the 2026-09 review: `[security] allow_symlink_escapes = true` (or `TOOLRECALL_ALLOW_SYMLINK_ESCAPES=1`). Default `false` — strict realpath-only containment on a stock install, the safe direction on Windows where junction attacks against Layer B are easiest. Opt in ONLY for distro/venv layouts that need it (e.g. `/etc/os-release`); with it on, a writer inside an allowed directory can publish a symlink to anywhere readable through the gate — the sensitive-file blocklist still applies within it. |
+| Scope of the security gate | The path allowlist, terminal policy and blocklist bind **agents that reach files and commands through ToolRecall** (MCP bridge, client, HTTP bridge). They cannot stop a process that can run code itself: an agent with a shell or a Python interpreter can call `open()` or `subprocess` directly, and the in-process shim is a cache, not a boundary. For an untrusted agent, add OS-level isolation (separate user, container or sandbox). |
 | `tool_access_control = true` | **Substring match on tool names** — not an OS sandbox. A tool named `post_message` passes through even if it modifies state. The keyword list (`write`, `delete`, `push`, etc.) is a best-effort allowlist. For real OS isolation, pair with Docker/gVisor. |
-| Python shim (`toolrecall.shim`) | **Monkey-patches `open()`, `subprocess.run()`, `subprocess.Popen()`** for transparent caching. Security model: `cwd`/`check`/`timeout` kwargs are safe (execution context, not content). `env`/`input` kwargs are blocked (change command behavior). The shim auto-detects agent shell wrappers and strips them before caching the inner command. Only affects Python processes where the `.pth` is installed. **Blast radius:** once installed in a venv, every Python process using that interpreter gets `open()` patched — a wrong cache hit could silently hand stale bytes to unrelated programs. Don't install on multi-tenant machines or where unrelated Python services run. Node.js agents (Claude Code, Codex, Cursor) are unaffected. |
+| Python shim (`toolrecall.shim`) | **Monkey-patches `builtins.open()` (read mode only)** for transparent caching; writes and other opens pass through and reset any stub state for the path. **`subprocess` is NOT patched** (removed in v0.8.19: routing commands through the daemon ran them in the wrong cwd/env). Only affects Python processes where the `.pth` is installed. **Blast radius:** once installed in a venv, every Python process using that interpreter gets `open()` patched — a wrong cache hit could silently hand stale bytes to unrelated programs. Don't install on multi-tenant machines or where unrelated Python services run. Node.js agents (Claude Code, Codex, Cursor) are unaffected. |
 | Deterministic injection detection | **Regex + AST scan, not ML.** Covers ~86% of patterns in the labeled test corpus (70 injection, 50 legitimate). Remaining 14% are encoding-evasion variants, fabricated URLs, and zero-day patterns. The ONNX classifier (cold path fallback) is optional and unverified. |
 | Outbound egress guard (`[security].egress_mode`) | **Opt-in high-precision regex scanner** (`off | warn | redact | block`, default `off`) covering anchored API keys (`sk-ant-...`, `sk-proj-...`, `sk-or-v1-...`), GitHub/Slack tokens, AWS access key IDs (`AKIA`/`ASIA`), and PEM private key headers (`toolrecall/egress.py`). Scans outbound POST bodies in the forward proxy and multiplexed MCP arguments (`daemon.py`) without logging or persisting secret values; configurable per-rule exemptions via `egress_allow_rules`. |
 | Token reduction | **73-81% fewer input tokens** is measured on a specific workload (13-file project, 3-10x re-reads). At 3× re-read: 73% measured. At 10+ re-reads: ~81%. Real cost savings depend on provider prefix caching and context window management — see docs/BENCHMARK.md for realistic estimates. |

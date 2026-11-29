@@ -64,7 +64,7 @@ pointer compression (`store_pointer`, `@recall_pointer`).
 |---|:---:|---|
 | **Antigravity Desktop (IDE Chat)** | MCP Multiplexer, Hooks & FTS Search | Connects via `~/.gemini/config/mcp_config.json`. Cuts background tool RAM by 70%, adds `.agents/hooks.json` WAF/drift security gates, and enables 0.6ms skills search (`docs_search`). Interactive inference is Google-hosted (no proxy base URL). Do not route file tools through MCP. |
 | **Antigravity CLI (`agy` interactive)** | MCP Multiplexer, Hooks, Audit & `tr` wrapper | Shares global `mcp_config.json`. Fast local skills retrieval, transcript token auditing (`toolrecall audit antigravity`), and repeatable expensive terminal commands via `tr`. |
-| **Antigravity Headless CI / Evals** | Forward Proxy Replay | Use `export TOOLRECALL_CANONICALIZE=antigravity` with the forward proxy. Normalizes volatile `<ADDITIONAL_METADATA>` timestamps, conversation UUIDs, `<USER_SETTINGS_CHANGE>`, and parallel tool-result ordering across OpenAI and Gemini wire formats to replay identical test suites at $0. |
+| **Antigravity Headless CI / Evals** | Forward Proxy Replay | Use `export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity` with the forward proxy. Normalizes volatile `<ADDITIONAL_METADATA>` timestamps, conversation UUIDs, `<USER_SETTINGS_CHANGE>`, and parallel tool-result ordering across OpenAI and Gemini wire formats to replay identical test suites at $0. |
 | **Antigravity Python SDK (`google-antigravity`)** | Custom Tool Caching & Swarm Pooling | Custom agent tools decorated with `@antigravity.cached_tool(ttl=300, freshness=True)` return cached API/DB lookups without re-billing. Shared daemon cache pool deduplicates work across subagents and swarm workers. |
 
 ---
@@ -266,7 +266,7 @@ Add these hooks to `.agents/hooks.json` in your workspace.
 1. **`PreToolUse` (WAF Security Gate):**
    - Blocks attempts to read sensitive secrets: `.env`, `.aws/credentials`, `id_rsa`, `id_ed25519`, `credentials.json`.
    - Blocks dangerous shell commands: `rm -rf /`, `mkfs`, fork bombs (`:(){ :|:& };:`), raw device destruction (`dd if=... of=/dev/...`).
-   - Returns a structured denial error without executing the tool. Can be bypassed per project by setting `TOOLRECALL_WAF=0`.
+   - Returns a structured denial error without executing the tool. Can be bypassed per project by setting `TOOLRECALL_AGY_WAF=0`.
 2. **`PostToolUse` (Out-of-band Disk Drift Detection):**
    - Tracks file paths modified by `write_file`, `edit_file`, and files read by `read_file`.
    - When `run_command` executes build or migration scripts (e.g., `git checkout`, `npm install`, `alembic upgrade`), it detects files modified on disk out-of-band that have already been read into agent memory.
@@ -367,7 +367,7 @@ The `antigravity` canonicalization profile normalizes all of these deterministic
 
 ```bash
 export OPENAI_BASE_URL=http://localhost:8569/v1  # or target provider
-export TOOLRECALL_CANONICALIZE=antigravity
+export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity
 ```
 
 With this profile enabled, repeated identical headless benchmark or CI runs replay at 100% cache hit ($0 billed cost, 0ms model latency).

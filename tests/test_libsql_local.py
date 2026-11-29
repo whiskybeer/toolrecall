@@ -181,7 +181,13 @@ class TestLibSQLLocal(unittest.TestCase):
     def test_09_schema_init(self):
         """Run the full _init() schema creation."""
         from toolrecall.cache import SCHEMA
-        from toolrecall._db import _init
+        from toolrecall._db import _init, db_reset_connection
+
+        # setUp deleted the DB file: a shared connection opened before that
+        # (the autouse fixture applies the schema) still points at the deleted
+        # inode, so _init would create the tables where nobody can see them.
+        db_reset_connection()
+        self.addCleanup(db_reset_connection)
 
         # Need to reload config with our temp path
         _init(schema=SCHEMA)

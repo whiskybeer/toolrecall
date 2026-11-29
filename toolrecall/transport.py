@@ -182,6 +182,7 @@ def connect_socket(sock: socket.socket, path: str):
 # The length-prefix framing itself only changes with a MAJOR version bump.
 
 _MAX_MSG_SIZE = 1024 * 1024  # 1 MB
+_MAX_DRAIN_SIZE = 16 * 1024 * 1024  # larger oversized frames are not drained: connection is dropped
 PROTOCOL_VERSION = 1
 
 
@@ -217,14 +218,22 @@ def receive_message(sock: socket.socket) -> dict | None:
         return None
     msg_len = struct.unpack("!I", raw_len)[0]
     if msg_len > _MAX_MSG_SIZE:
-        # SECURITY: Drain the oversized payload from the socket before returning.
-        # Previously returned an error dict without reading msg_len bytes,
-        # leaving the socket poisoned — the next receive_message would read
-        # the unread payload as a new length prefix, cascading errors.
-        recv_exact(sock, msg_len)
+        if msg_len > _MAX_DRAIN_SIZE:
+            # Too big to skip: stopping short would leave the rest of the
+            # payload to be misread as the next frame's length prefix. Drop the
+            # connection instead (None = closed); a forged length costs nothing.
+            return None
+        # SECURITY: Drain the oversized payload in bounded chunks without
+        # buffering it in memory (prevents OOM DoS on forged 4-byte lengths).
+        remaining = msg_len
+        while remaining > 0:
+            chunk = sock.recv(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
         return {"error": "Message too large"}
     raw_data = recv_exact(sock, msg_len)
-    if not raw_data:
+    if not raw_data or len(raw_data) < msg_len:
         return None
     return json.loads(raw_data.decode("utf-8"))
 
@@ -325,6 +334,9 @@ class TransportClient:
                 sock = nt.wrap_client(sock, ctx, server_hostname=host)
         token = os.environ.get("TOOLRECALL_NETWORK_TOKEN", "")
         na.client_handshake(sock, token.encode())
+        # client_handshake mutates socket timeout (0.25s peek / None / AUTH_WINDOW_S);
+        # restore the caller's request timeout before sending frames.
+        sock.settimeout(timeout)
         return sock
 
     def close(self):

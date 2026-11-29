@@ -311,8 +311,13 @@ def apply_update(latest: str) -> bool:
         return False
 
     try:
+        base_cmd = _pip_cmd()
+        if len(base_cmd) >= 3 and base_cmd[1:3] == ["upgrade", "toolrecall"]:
+            upgrade_cmd = base_cmd + ["--pip-args", " ".join(_pip_index_args())]
+        else:
+            upgrade_cmd = base_cmd + ["install", "--upgrade", "toolrecall"] + _pip_index_args()
         r = subprocess.run(
-            _pip_cmd() + ["install", "--upgrade", "toolrecall"] + _pip_index_args(),
+            upgrade_cmd,
             capture_output=True,
             text=True,
             timeout=_PIP_TIMEOUT_S,

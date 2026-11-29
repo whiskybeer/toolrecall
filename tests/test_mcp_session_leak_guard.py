@@ -91,3 +91,20 @@ def test_no_sessions_left_after_suite_teardown_helper():
     # must be harmless and report zero when nothing is running.
     shutdown_all_mcp_sessions()
     assert len(daemon_mod._LIVE_MCP_SESSIONS) == 0
+
+
+def test_malformed_json_does_not_reset_reconnect_budget():
+    """D1 regression: non-JSON child output must exhaust _max_reconnects and raise."""
+    import json
+    import sys
+    import pytest
+
+    session = daemon_mod.MCPClientSession(
+        "bad-json",
+        sys.executable,
+        ["-c", "import sys; sys.stdin.readline(); print('not-json', flush=True)"],
+    )
+    with pytest.raises(json.JSONDecodeError):
+        session._send_raw({"jsonrpc": "2.0", "method": "initialize", "params": {}})
+    assert session._reconnect_count == session._max_reconnects
+    shutdown_all_mcp_sessions()

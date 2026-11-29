@@ -23,8 +23,6 @@ classifiers = [
 keywords = ["tool-cache", "llm", "agent", "token-savings", "sqlite", "fts5"]
 requires-python = ">=3.11"
 dependencies = []  # Zero runtime deps — pure Python stdlib
-# Note: mcp_server.py has a fallback for optional FastMCP.
-# Enable with: pip install toolrecall[mcp-fastmcp]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -32,6 +30,8 @@ markers = [
     "e2e: End-to-end tests that spawn a real daemon subprocess",
     "adk: Google ADK adapter tests (requires google-adk)",
     "adk_llm: Google ADK full agent tests (requires GEMINI_API_KEY)",
+    "slow: Tests with real sleeps, socket timeouts, or heavy I/O",
+    "langchain: LangChain adapter tests (requires langchain-core)",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +48,7 @@ dev = [
     # Property-based tests (tests/test_keys.py, tests/test_properties.py)
     # degrade gracefully without it, but the release gate runs them.
     "hypothesis >= 6.100",
+    "pytest-xdist >= 3.5",
 ]
 
 [project.urls]

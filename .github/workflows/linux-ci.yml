@@ -1,0 +1,60 @@
+# Linux gate — lint, types, zero-deps and the unit suite on every push and PR.
+#
+# Until now the only workflow was windows-smoke; `make validate` ran only on a
+# developer machine (pre-push hook), so a regression on any other machine or
+# an unpushed-hooks clone went unnoticed. This runs the same checks as the
+# `make validate` gate EXCEPT `sec` (semgrep + gitleaks, which need their own
+# tooling and stay a local pre-push step) and the e2e / ADK selections, which
+# spawn real daemons and need external SDKs (`make test-e2e`).
+
+name: linux-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: this job only reads the repo and uploads nothing.
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package + dev tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Lint and format (ruff)
+        run: |
+          ruff check toolrecall tests
+          ruff format --check toolrecall tests
+
+      - name: Types (mypy)
+        run: mypy toolrecall/ --ignore-missing-imports --strict-optional
+
+      - name: Zero runtime dependencies
+        run: >
+          python -c "import tomllib, sys;
+          deps = tomllib.load(open('pyproject.toml','rb'))['project']['dependencies'];
+          sys.exit(f'dependencies must be [], got {deps}' if deps else 0)"
+
+      - name: Unit tests
+        run: >
+          python -m pytest tests/ -q --tb=short --capture=sys
+          -o faulthandler_timeout=120 -k "not e2e and not adk"

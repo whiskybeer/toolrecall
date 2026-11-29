@@ -341,6 +341,29 @@ def _db():
         _db_lock.release()
 
 
+def db_reset_connection() -> None:
+    """Close the singleton connection so the next ``_db()`` reopens the file on disk.
+
+    For DB recovery, which renames the live file away: a connection kept open
+    across that rename keeps serving (and writing to) the renamed, corrupt
+    inode. RLock, so callers may already hold ``_db_lock`` to keep other
+    threads out for the whole swap.
+    """
+    global _db_real, _db_path_cached
+    with _db_lock:
+        if _db_real is not None:
+            try:
+                _db_real.close()
+            except Exception as e:  # noqa: BLE001 — a corrupt handle may refuse to close cleanly
+                import logging
+
+                logging.getLogger("toolrecall.db").debug(
+                    "closing the shared connection failed: %s", e
+                )
+        _db_real = None
+        _db_path_cached = None
+
+
 def db_checkpoint(truncate: bool = True) -> bool:
     """Checkpoint the WAL into the main DB file (durability on shutdown).
 

@@ -283,9 +283,11 @@ class TestCacheFileIntegration(unittest.TestCase):
     def test_cached_read_hit_and_miss(self):
         """First read = miss, second read = hit (same mtime)."""
         r1 = cached_read(self.test_file)
+        self.assertFalse(r1.get("cached"))
         self.assertIn("version 1", r1.get("content", ""))
 
         r2 = cached_read(self.test_file)
+        self.assertTrue(r2.get("cached"))
         self.assertIn("version 1", r2.get("content", ""))
 
     def test_cached_read_invalidates_on_modify(self):

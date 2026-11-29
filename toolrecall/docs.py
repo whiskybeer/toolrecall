@@ -134,10 +134,6 @@ _INDEX_META_TABLE = """
 """
 
 
-def _ensure_meta_table(conn):
-    conn.execute(_INDEX_META_TABLE)
-
-
 def get_last_index_time() -> float | None:
     """Epoch seconds of the last completed indexing run, or None if never."""
     db_path = _get_db_path()

@@ -124,7 +124,12 @@ def _build_cache_key(tool_name: str, args: tuple, kwargs: dict) -> str:
 
 
 def _store_in_cache(
-    tool_name: str, cache_key: str, data: Any, ttl: Optional[int] | None = None
+    tool_name: str,
+    cache_key: str,
+    data: Any,
+    ttl: Optional[int] | None = None,
+    *,
+    request_key: str = "",
 ) -> None:
     """Serialize and store a tool result in ToolRecall's MCP cache.
 
@@ -135,9 +140,11 @@ def _store_in_cache(
         return
     try:
         serialized = json.dumps(data, default=str, ensure_ascii=False)
-        key_lookup = cached_mcp_check(ADAPTER_SERVER, tool_name, {"key": cache_key}, ttl=ttl)
+        if not request_key:
+            key_lookup = cached_mcp_check(ADAPTER_SERVER, tool_name, {"key": cache_key}, ttl=ttl)
+            request_key = key_lookup.get("key", "")
         cached_mcp_store(
-            key_lookup.get("key", ""),
+            request_key,
             ADAPTER_SERVER,
             tool_name,
             {"key": cache_key},
@@ -149,24 +156,22 @@ def _store_in_cache(
         logger.warning("Cache STORE failed for odysseus/%s: %s", tool_name, e)
 
 
-def _check_cache(tool_name: str, cache_key: str, ttl: Optional[int] | None = None) -> Optional[Any]:
-    """Check ToolRecall's MCP cache for a previous result.
-
-    Returns deserialized data on hit, None on miss. Same pattern as
-    google_adk._cached_call.
-    """
+def _check_cache_with_key(
+    tool_name: str, cache_key: str, ttl: Optional[int] | None = None
+) -> tuple[bool, Any, str]:
+    """Check ToolRecall's MCP cache, returning ``(hit, data, request_key)``."""
     if not _tr_client.daemon_running():
-        return None
+        return False, None, ""
     result = cached_mcp_check(ADAPTER_SERVER, tool_name, {"key": cache_key}, ttl=ttl)
     if result.get("cached"):
         try:
             data = json.loads(result["data"])
             logger.info("Cache HIT  odysseus/%s", tool_name)
-            return data
+            return True, data, ""
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning("Cache deserialize error for odysseus/%s: %s", tool_name, e)
-            return None
-    return None
+            return False, None, str(result.get("key", ""))
+    return False, None, str(result.get("key", ""))
 
 
 # ---------------------------------------------------------------------------
@@ -236,13 +241,13 @@ def _make_cached_wrapper(func: F, *, ttl: Optional[int] | None = None) -> Callab
     @functools.wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         cache_key = _build_cache_key(tool_name, args, kwargs)
-        cached = _check_cache(tool_name, cache_key, ttl=ttl)
-        if cached is not None:
+        hit, cached, req_key = _check_cache_with_key(tool_name, cache_key, ttl=ttl)
+        if hit:
             return cached
 
         logger.info("Cache MISS odysseus/%s  —  executing live", tool_name)
         result = func(*args, **kwargs)
-        _store_in_cache(tool_name, cache_key, result, ttl=ttl)
+        _store_in_cache(tool_name, cache_key, result, ttl=ttl, request_key=req_key)
         return result
 
     return wrapper
@@ -262,13 +267,13 @@ def _make_async_cached_wrapper(
     @functools.wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         cache_key = _build_cache_key(tool_name, args, kwargs)
-        cached = _check_cache(tool_name, cache_key, ttl=ttl)
-        if cached is not None:
+        hit, cached, req_key = _check_cache_with_key(tool_name, cache_key, ttl=ttl)
+        if hit:
             return cached
 
         logger.info("Cache MISS odysseus/%s  —  executing live", tool_name)
         result = await func(*args, **kwargs)
-        _store_in_cache(tool_name, cache_key, result, ttl=ttl)
+        _store_in_cache(tool_name, cache_key, result, ttl=ttl, request_key=req_key)
         return result
 
     return wrapper

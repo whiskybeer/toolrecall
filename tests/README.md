@@ -51,8 +51,8 @@ benchmark scripts under `bench/` are never swept up.
   and assert `__file__` resolves inside the child's site-packages (see
   `test_shim_installed_pkg.py` for the pattern).
 
-Note: tests using the `capsys` fixture cannot run under `-p no:capture`
-(the `make test-unit` flag). Use plain `-q`/`-v` invocations for those files.
+Note: tests using `capsys` work under `--capture=sys` (`make test-unit`),
+while `-p no:capture` (if passed manually) disables `capsys`.
 
 ## Test File Overview
 

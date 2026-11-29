@@ -344,11 +344,12 @@ class TestFramedMessageProtocol(unittest.TestCase):
             bind_socket(server, self.sock_path)
             server.listen(1)
             conn_ref = [None]
+            received = []
 
             def accept_one():
                 conn, _ = server.accept()
                 conn_ref[0] = conn
-                receive_message(conn)
+                received.append(receive_message(conn))
                 conn_ref[0].close()
 
             t = threading.Thread(target=accept_one)
@@ -363,6 +364,7 @@ class TestFramedMessageProtocol(unittest.TestCase):
             time.sleep(0.2)
             client.close()
             t.join()
+            self.assertEqual(received, [{"error": "Message too large"}])
         finally:
             tp._MAX_MSG_SIZE = old_limit
             server.close()

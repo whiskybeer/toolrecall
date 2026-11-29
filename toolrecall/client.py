@@ -74,7 +74,6 @@ def _add_agent_id(payload: dict, agent_id: str | None = None) -> dict:
 # ─── Shared Connection ───────────────────────────────────────
 
 _client: TransportClient | None = None  # Shared transport connection
-_last_check = 0.0
 
 # Pre-bind DEFAULT_PATH as module attribute so _patch_transport in
 # tests can overwrite it by setting client.DEFAULT_PATH.
@@ -195,6 +194,27 @@ def mcp_list_servers() -> dict:
     return resp
 
 
+def _fallback_path_denied(path: str) -> dict | None:
+    """Error dict when the daemon-less fallback may not touch *path*, else None.
+
+    Applies the SecurityGate's rule: ONLY paths under ``mcp.allowed_paths`` are
+    readable, and an empty list means nothing is (default-deny). The old
+    fallback skipped the check when the list was empty, i.e. it failed OPEN
+    exactly where the daemon fails closed.
+    """
+    from toolrecall.config import load_config
+    from toolrecall.path_utils import check_path_allowed
+
+    cfg = load_config()
+    if not check_path_allowed(
+        path,
+        cfg.mcp_allowed_paths,
+        getattr(cfg, "mcp_allow_symlink_escapes", False),
+    ):
+        return {"error": "Path not allowed: access denied (daemon unavailable)"}
+    return None
+
+
 def cached_read(
     path: str,
     source: str = "agent_tool",
@@ -228,19 +248,9 @@ def cached_read(
         return resp  # Success or real error from Daemon
     timed_out = resp.get("error") == "daemon_timeout"
     # Fallback: check allowed_paths ourselves, then read directly
-    from toolrecall.config import load_config
-
-    cfg = load_config()
-    allowed_paths = cfg.mcp_allowed_paths
-    if allowed_paths:
-        from toolrecall.path_utils import check_path_allowed
-
-        if not check_path_allowed(
-            path,
-            allowed_paths,
-            getattr(cfg, "mcp_allow_symlink_escapes", False),
-        ):
-            return {"error": "Path not allowed: access denied (daemon unavailable)"}
+    denied = _fallback_path_denied(path)
+    if denied:
+        return denied
     direct = _get_direct_cache().cached_read(path, source=source, agent_id=agent_id)
     if timed_out and isinstance(direct, dict):
         direct = dict(direct)
@@ -267,10 +277,11 @@ def cached_shell_exec(command: str, agent_id: str | None = None) -> dict:
     resp = client.send(payload)
     if not _is_daemon_down(resp):
         return resp
-    # Fall back to direct wrapper stripping + cached_terminal
-    from toolrecall.cache import cached_shell_exec as _direct_shell_exec
-
-    return _direct_shell_exec(command, cwd=os.getcwd())
+    # SECURITY: fail-closed on daemon unavailable — terminal/shell_exec is a
+    # gated operation that requires the daemon's SecurityGate.
+    return {
+        "error": "daemon_unavailable: cached_shell_exec requires the daemon. Restart with 'toolrecall daemon'."
+    }
 
 
 def cached_terminal(command: str, ttl: int | None = None, agent_id: str | None = None) -> dict:
@@ -482,6 +493,9 @@ def refresh_file(path: str) -> dict:
     resp = client.send({"cmd": "cache_refresh_file", "path": path})
     if not _is_daemon_down(resp):
         return resp
+    denied = _fallback_path_denied(path)
+    if denied:
+        return denied
     return _get_direct_cache().refresh_file(path)
 
 
@@ -544,6 +558,7 @@ def set_socket_path(path: str):
     _tp.DEFAULT_PATH = path
     # Also update the local reference imported at top of client.py
     _reimport_default_path()
+    DEFAULT_PATH = _DEFAULT_PATH
     _client = None  # Force reconnect
 
 

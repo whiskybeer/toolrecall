@@ -35,11 +35,14 @@ Config:
 
 import os
 import builtins
-import logging
 import sys
 import threading
 import time
 from collections import OrderedDict
+
+from toolrecall.lazylog import get_logger as _get_logger
+
+_log = _get_logger("toolrecall.shim")  # `import logging` costs ~35 ms per process; defer it
 
 
 def _marker_path() -> str:
@@ -73,12 +76,10 @@ try:
     from toolrecall.shim_stub import (  # noqa: E402
         maybe_stub as _stub_maybe,
         reset_path as _stub_reset_path,
-        reset_all as _stub_reset_all,
     )
 except Exception:  # noqa: BLE001 — stub is an enhancement, never a gate
     _stub_maybe = None  # type: ignore[assignment]
     _stub_reset_path = None  # type: ignore[assignment]
-    _stub_reset_all = None  # type: ignore[assignment]
 
 # ─── Re-entrancy guard ───
 # Prevents infinite recursion when the shim's own code path (importing
@@ -150,9 +151,7 @@ def _read_timeout_s() -> float:
             if ms > 0:
                 return ms / 1000.0
         except ValueError:
-            logging.getLogger("toolrecall.shim").debug(
-                "TOOLRECALL_SHIM_READ_TIMEOUT_MS=%r is not a number", raw
-            )
+            _log.debug("TOOLRECALL_SHIM_READ_TIMEOUT_MS=%r is not a number", raw)
     return _READ_TIMEOUT_DEFAULT_MS / 1000.0
 
 
@@ -181,15 +180,13 @@ def _note_read_timeout(path: str) -> None:
             _breaker["timeouts"] = 0
             _breaker["recovering"] = False
             _breaker["open_until"] = time.monotonic() + _BREAKER_COOLDOWN_S
-    logging.getLogger("toolrecall.shim").warning(
-        "daemon read timed out; served from disk: %s", path
-    )
+    _log.warning("daemon read timed out; served from disk: %s", path)
     try:
         from toolrecall.shim_timeouts import record as _record_timeout
 
         _record_timeout(path)
     except Exception:  # noqa: BLE001 — accounting must never break the read
-        logging.getLogger("toolrecall.shim").debug("shim timeout accounting failed", exc_info=True)
+        _log.debug("shim timeout accounting failed", exc_info=True)
 
 
 def _note_read_ok() -> None:
@@ -518,9 +515,15 @@ def _serve_local(entry, path_str: str, mode, mode_kind: str, args, kwargs):
             note = None
         if note is not None:
             stub_tmp = entry.get("stub_tmp")
-            if not stub_tmp:
+            if not stub_tmp or entry.get("stub_note") != note:
+                if stub_tmp:
+                    try:
+                        os.unlink(stub_tmp)
+                    except OSError as e:
+                        _log.debug("stub temp unlink skipped: %s", e)
                 stub_tmp = _local_materialise(note)  # bytes must stay str
                 entry["stub_tmp"] = stub_tmp
+                entry["stub_note"] = note
             if stub_tmp:
                 # Open BEFORE counting: the flush can downgrade the cache for
                 # an old daemon, which unlinks the kept temp files — a handle
@@ -1169,11 +1172,18 @@ def _shim_open(path, mode="r", *args, **kwargs):
                 # open() on the box would be wrong); the gateway journal
                 # captures it. Logging calls never raise (logging's own
                 # handler errors go through handleError), so no guard needed.
-                logging.getLogger("toolrecall.shim").warning(
+                _log.warning(
                     "shim cache path failed; falling through to real open: %s",
                     path_str,
                     exc_info=True,
                 )
+        elif _stub_reset_path is not None and not _should_skip(path_str):
+            # Non-read open (w, a, x, r+, etc.): invalidate any in-process stub state
+            # for this path so the next read doesn't serve a pre-write stub.
+            try:
+                _stub_reset_path(path_str)
+            except Exception as e:
+                _log.debug("stub reset failed: %s", e)
         return _original_open(path_str, mode, *args, **kwargs)
     finally:
         _exit_shim(prev)

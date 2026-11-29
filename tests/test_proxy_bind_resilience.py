@@ -131,6 +131,27 @@ class TestBindRetry(unittest.TestCase):
         if srv is not None:
             srv.server_close()
 
+    def test_run_forward_proxy_keep_retrying_recovers_after_bind_exhausted(self):
+        from unittest.mock import MagicMock
+
+        srv = _StubServer(("127.0.0.1", 0), proxy_mod.ForwardProxyHandler)
+        srv.serve_forever = lambda: None
+        calls = {"n": 0}
+
+        def _fake_bind(bind, port, handler_cls):
+            calls["n"] += 1
+            return None if calls["n"] == 1 else srv
+
+        fake_client = MagicMock()
+        fake_client.send.return_value = {"error": "daemon_unavailable"}
+        with (
+            patch.object(proxy_mod, "_bind_proxy_server", side_effect=_fake_bind),
+            patch.object(proxy_mod, "TransportClient", return_value=fake_client),
+            patch("time.sleep"),
+        ):
+            proxy_mod.run_forward_proxy("127.0.0.1", 0, keep_retrying=True)
+        self.assertEqual(calls["n"], 2)
+
 
 class TestHealthcheckProxySignal(unittest.TestCase):
     def test_proxy_listening_false_when_port_dead(self):

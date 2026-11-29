@@ -29,7 +29,7 @@ def _clean_agent_stats():
 
 @pytest.fixture
 def capsys(request, monkeypatch):
-    """Fallback fixture for environments where pytest runs with -p no:capture."""
+    """Fallback fixture for environments where pytest runs with -p no:capture (legacy)."""
     capman = request.config.pluginmanager.getplugin("capturemanager")
     if capman is not None and capman.is_capturing():
         from _pytest.capture import CaptureFixture, SysCapture

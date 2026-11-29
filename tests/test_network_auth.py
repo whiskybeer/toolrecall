@@ -58,7 +58,7 @@ class TestVerification:
         nonce = na.new_nonce()
         resp = na.response_for(token, nonce)
         client_id = na.verify_response(token, nonce, resp, cache)
-        assert client_id is not None
+        assert client_id is True
 
     def test_wrong_token_rejected(self):
         cache = na.NonceCache()

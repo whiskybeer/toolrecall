@@ -103,7 +103,7 @@ conversation IDs, and brain UUIDs) into prompts. To replay headless Antigravity 
 ```bash
 export OPENAI_BASE_URL=http://localhost:8569/v1  # or provider-specific base URL
 # Pass header or set session default:
-export TOOLRECALL_CANONICALIZE=antigravity
+export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity
 # or header: X-ToolRecall-Canonicalize: antigravity
 ```
 
@@ -154,7 +154,7 @@ curl -X POST http://localhost:8569/v1/chat/completions \
 | Together | `api.together.xyz` | Path + key | ✅ |
 | OpenRouter | `openrouter.ai` | Key override + path rewrite | ✅ |
 
-Requests to hosts not in this list are forwarded uncached (no caching).
+Requests to hosts not in this list are blocked with `HTTP 403 Forbidden` (SSRF guard) unless added to `[forward_proxy].extra_hosts` (or `TOOLRECALL_FORWARD_EXTRA_HOSTS`).
 
 ### Content-Length Fix
 
@@ -191,7 +191,7 @@ Compare with file/terminal caching, which only saves input tokens (the output st
 ## Request-Body Dedup (opt-in)
 
 Agents re-paste the same tool results / file reads into every turn's request. With
-`dedup = true`, the proxy rewrites `/v1/chat/completions` POST bodies before
+`dedup = true`, the proxy rewrites `/v1/chat/completions` and `/v1/messages` POST bodies before
 forwarding: duplicate large text blocks (≥ `TOOLRECALL_DEDUP_MIN_CHARS`, default
 800) are replaced with a short stub pointing at the first occurrence. The first
 copy is kept byte-exact, so provider-side prompt caching is unaffected; the
@@ -207,9 +207,7 @@ provider just never bills for the copies after the first.
 - **Never stubs the last N messages** (`TOOLRECALL_DEDUP_PROTECT_LAST`, default 2)
   — the model always sees the freshest context in full.
 - **Fail-open:** any parse/rewrite error forwards the original body untouched.
-- Scope: POST bodies ending in `/chat/completions` (OpenAI format, any host —
-  OpenRouter's `/api/v1/...` included). Bodies that aren't JSON, have no
-  `messages` list, or contain no stubbable duplicate pass through unchanged.
+- Scope: POST bodies ending in `/chat/completions` (OpenAI format) or `/messages` (Anthropic format), any allowlisted host — OpenRouter's `/api/v1/...` included. Bodies that aren't JSON, have no `messages` list, or contain no stubbable duplicate pass through unchanged.
 - Each stub event is logged: `DEDUP: stubbed N duplicate block(s), saved ~X chars`.
 - **Per-tool attribution:** Run `toolrecall dedup-stats` to view which tools'
   outputs are being stubbed and the breakdown of saved tokens per tool. See

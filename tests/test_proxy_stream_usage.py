@@ -334,6 +334,22 @@ class TestStreamBilledTruth(unittest.TestCase):
         self.assertEqual(rows[0][5], "42")
         self.assertEqual(rows[0][6], "1")
 
+    def test_anthropic_sse_usage_parsed(self):
+        _StreamHandler.sse_body = _sse(
+            {
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 120, "cache_read_input_tokens": 80}},
+            },
+            {"type": "message_delta", "usage": {"output_tokens": 35}},
+            "[DONE]",
+        ).encode()
+        self._proxy_port()
+        self._forward()
+        rows = _read_csv_rows(self.csv_path)
+        self.assertEqual(rows[0][5], "120")
+        self.assertEqual(rows[0][6], "35")
+        self.assertEqual(rows[0][7], "80")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -222,14 +222,11 @@ def canonicalize_str(raw: str) -> str:
     """
     import json as _json
 
-    seen: list = []
-
     def _hook(pairs):
         keys = [k for k, _ in pairs]
         if len(set(keys)) != len(keys):
             dupes = sorted({k for k in keys if keys.count(k) > 1})
             raise JCSTypeError(f"duplicate object keys in JSON input: {dupes}")
-        seen.append(True)
         return dict(pairs)
 
     value = _json.loads(raw, object_pairs_hook=_hook)

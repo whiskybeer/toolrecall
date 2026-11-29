@@ -42,13 +42,13 @@ infra reads (excluded by the same gates as serving).
 
 from __future__ import annotations
 
-import logging
+from toolrecall.lazylog import get_logger
 import os
 import threading
 
 from toolrecall.stub_core import FileStubSession, note_agent
 
-log = logging.getLogger("toolrecall.shim_stub")
+log = get_logger("toolrecall.shim_stub")
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -149,39 +149,38 @@ def instance() -> FileStubSession:
     guards only the check-and-set; TTL resolution happens outside it.
     """
     global _instance
+    if _instance is not None:
+        return _instance
     if _reentrancy_active():
         # We are inside our own open() during lazy init: never recurse.
-        # Build the instance from the DEFAULT TTL; the outermost window
-        # REPLACES it with the config-resolved one below (the default
-        # accumulates no state meanwhile — re-entrant reads never arm).
-        if _instance is None:
-            _instance = FileStubSession(
-                ttl_s=0.0 if not _ENABLED else _DEFAULT_TTL_S,
-                max_consecutive=_DEFAULT_MAX_CONSECUTIVE,
-                min_chars=_MIN_CHARS,
-                note_fn=note_agent,
-                counter_fn=_counter,
-            )
-        return _instance
-    # Outermost window: resolve the TTL (may re-enter instance() via the
-    # patched open — that builds a default placeholder, see above), then
-    # UNCONDITIONALLY install the resolved instance. The inner None-check
-    # that used to live here let the placeholder WIN, silently dropping the
-    # configured TTL (caught by test_reentrant_config_load_cannot_deadlock:
-    # 300.0 != 111.0). Last-writer-wins is safe: racing outers resolve the
-    # same config, and the placeholder holds no armed state.
-    resolved = 0.0 if not _ENABLED else _resolve_ttl()
-    resolved_max_consecutive = _resolve_max_consecutive()
-    with _lock:
-        _instance = FileStubSession(
-            # TOOLRECALL_SHIM_STUB=0 → ttl 0 → core no-op (belt);
-            # maybe_stub's call-time check is the braces.
-            ttl_s=resolved,
-            max_consecutive=resolved_max_consecutive,
+        # Return a temporary placeholder without clobbering config resolution
+        # on the outermost call.
+        return FileStubSession(
+            ttl_s=0.0 if not _ENABLED else _DEFAULT_TTL_S,
+            max_consecutive=_DEFAULT_MAX_CONSECUTIVE,
             min_chars=_MIN_CHARS,
             note_fn=note_agent,
             counter_fn=_counter,
         )
+    # Outermost window: set the re-entrancy guard while resolving config so
+    # any open() inside load_config() short-circuits cleanly without deadlocking.
+    _reentrant.active = True
+    try:
+        resolved = 0.0 if not _ENABLED else _resolve_ttl()
+        resolved_max_consecutive = _resolve_max_consecutive()
+    finally:
+        _reentrant.active = False
+    with _lock:
+        if _instance is None:
+            _instance = FileStubSession(
+                # TOOLRECALL_SHIM_STUB=0 → ttl 0 → core no-op (belt);
+                # maybe_stub's call-time check is the braces.
+                ttl_s=resolved,
+                max_consecutive=resolved_max_consecutive,
+                min_chars=_MIN_CHARS,
+                note_fn=note_agent,
+                counter_fn=_counter,
+            )
     return _instance
 
 
@@ -200,9 +199,10 @@ def maybe_stub(path: str, content: str, is_agent: bool, lossless: bool) -> str |
         # serve the content, touch no stub state. The re-entrant read is
         # by definition toolrecall's own infrastructure, never agent traffic.
         return None
+    inst = instance()
     _reentrant.active = True
     try:
-        return instance().maybe_stub(path, content, is_agent=is_agent, lossless=lossless)
+        return inst.maybe_stub(path, content, is_agent=is_agent, lossless=lossless)
     finally:
         _reentrant.active = False
 

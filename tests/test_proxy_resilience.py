@@ -138,7 +138,7 @@ class TestForwardRetry(unittest.TestCase):
         _FlakyHandler.seen = 0
         _FlakyHandler.fail_times = 0
         # Fresh CB per test
-        proxy_mod._forward_breaker = None
+        proxy_mod._forward_breakers.clear()
 
     def _proxy(self):
         return _make_proxy(proxy_mod.ForwardProxyHandler)

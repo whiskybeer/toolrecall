@@ -169,9 +169,20 @@ class TestShimStubWiring(unittest.TestCase):
         stub_mod.reset_path(p)
         self.assertIsNone(stub_mod.maybe_stub(p, self.BODY, True, True))
 
+    def test_maybe_stub_first_call_honors_env_ttl_and_reset_path_is_scoped(self):
+        os.environ["TOOLRECALL_SHIM_STUB_TTL"] = "77"
+        p1 = self._probe()
+        p2 = os.path.join(self.tmpdir, "probe2.py")
+        with open(p2, "w") as f:
+            f.write(self.BODY)
+        self.assertIsNone(stub_mod.maybe_stub(p1, self.BODY, True, True))
+        self.assertEqual(stub_mod.instance().ttl_s, 77.0)
+        self.assertIsNone(stub_mod.maybe_stub(p2, self.BODY, True, True))
+        stub_mod.reset_path(p1)
+        # p2 must still be armed and stub on its 2nd read
+        self.assertIsNotNone(stub_mod.maybe_stub(p2, self.BODY, True, True))
+
     def test_invalidate_file_resets_stub_state(self):
-        _os = os
-        _os.environ["TOOLRECALL_CACHE_DB"] = self.tmpdir + "/t.db"
         from toolrecall.cache import invalidate_file
 
         p = self._probe()

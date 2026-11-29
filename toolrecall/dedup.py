@@ -294,6 +294,7 @@ def dedup_messages(
             return None
         blocks += 1
         chars_saved += len(source["data"]) - len(stub)
+        _count(len(source["data"]) - len(stub))
         return stub
 
     def walk_content(content: Any, msg_index: int, can_stub: bool):

@@ -823,7 +823,7 @@ _FORWARD_STREAM_TIMEOUT = int(os.environ.get("TOOLRECALL_FORWARD_STREAM_TIMEOUT"
 
 # ─── Resilience (retry + circuit breaker) — opt-in, lazy singletons ─────────
 
-_forward_breaker = None  # per-process CircuitBreaker (all allowlisted hosts)
+_forward_breakers: dict = {}  # per-host CircuitBreaker instances (tests clear it)
 
 
 def _resilience_flag(key: str) -> bool:
@@ -1243,27 +1243,46 @@ def _try_parse_usage(body: str) -> dict:
         return {}
 
 
-def _parse_sse_usage_tail(tail: bytes) -> dict:
-    """Extract the usage block from the tail of a relayed SSE stream. Never raises.
+def _parse_sse_usage_tail(tail: bytes | str) -> dict:
+    """Extract the usage block from relayed SSE chunks. Never raises.
 
-    OpenAI-compatible providers that honor stream_options.include_usage emit
-    one final chunk whose data payload carries the real usage object (prompt,
-    completion, cost, cache breakdown). The tail is the last ~8KB of the
-    stream, so the usage chunk is in there whenever the provider sent one.
-    Returns {} when absent (non-SSE bodies, providers without usage) — the
-    caller then falls back to the request-size estimate.
+    Handles both:
+    - OpenAI-compatible final usage chunks (``usage.prompt_tokens`` / ``usage.cost``)
+    - Anthropic ``/v1/messages`` streams (``message_start`` carries
+      ``message.usage.input_tokens`` / ``cache_read_input_tokens``;
+      ``message_delta`` carries ``usage.output_tokens``).
+    Returns {} when absent — the caller then falls back to the request-size estimate.
     """
     try:
-        text = tail.decode("utf-8", "replace")
-        for line in reversed(text.splitlines()):
+        text = (
+            tail.decode("utf-8", "replace") if isinstance(tail, (bytes, bytearray)) else str(tail)
+        )
+        merged: dict = {}
+        for line in text.splitlines():
             line = line.strip()
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
-            obj = json.loads(line[5:].strip())
+            try:
+                obj = json.loads(line[5:].strip())
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            # Anthropic message_start carries usage nested under obj["message"]["usage"]
+            msg = obj.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                merged.update(msg["usage"])
             usage = obj.get("usage")
-            if isinstance(usage, dict) and (usage.get("prompt_tokens") or usage.get("cost")):
-                return usage
-    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError, TypeError):
+            if isinstance(usage, dict):
+                merged.update(usage)
+        if merged and (
+            merged.get("prompt_tokens")
+            or merged.get("input_tokens")
+            or merged.get("output_tokens")
+            or merged.get("cost")
+        ):
+            return merged
+    except (UnicodeDecodeError, AttributeError, TypeError):
         pass
     return {}
 
@@ -1312,9 +1331,9 @@ def _log_proxy_usage(
     pt = (
         prompt_tokens_override
         if prompt_tokens_override > 0
-        else (usage.get("prompt_tokens", 0) or 0)
+        else (usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     )
-    ct = usage.get("completion_tokens", 0) or 0
+    ct = usage.get("completion_tokens") or usage.get("output_tokens") or 0
     # Cache reads/writes: OpenAI/Anthropic flat fields first, then the
     # OpenAI-compatible nesting (OpenRouter reports prompt_tokens_details.
     # cached_tokens; its flat cache_read_* fields stay absent → all rows
@@ -1813,7 +1832,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                         cached, target_host, target_path, request_hash
                     )
                     if n is not None:
-                        usage = _try_parse_usage(cached.get("body", ""))
+                        raw_cached_body = cached.get("body", "")
+                        usage = _try_parse_usage(raw_cached_body) or _parse_sse_usage_tail(
+                            raw_cached_body
+                        )
                         crt = _extract_cache_read_tokens(usage)
                         p_hash, bust_tokens = _evaluate_prefix_bust(
                             body_bytes, profile=canonical_profile, cache_read_tokens=crt
@@ -1844,7 +1866,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                             cached, target_host, target_path, request_hash
                         )
                         if n is not None:
-                            usage = _try_parse_usage(cached.get("body", ""))
+                            raw_cached_body = cached.get("body", "")
+                            usage = _try_parse_usage(raw_cached_body) or _parse_sse_usage_tail(
+                                raw_cached_body
+                            )
                             crt = _extract_cache_read_tokens(usage)
                             p_hash, bust_tokens = _evaluate_prefix_bust(
                                 body_bytes, profile=canonical_profile, cache_read_tokens=crt
@@ -2179,16 +2204,16 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
 
         from toolrecall.resilience import CircuitBreaker, CircuitBreakerOpen
 
-        global _forward_breaker
         breaker = None
         if _resilience_flag("circuit_breaker"):
-            if _forward_breaker is None:
-                _forward_breaker = CircuitBreaker(
+            breaker = _forward_breakers.get(host)
+            if breaker is None:
+                breaker = CircuitBreaker(
                     failure_threshold=int(_resilience_num("cb_failure_threshold", 5)),
                     window=float(_resilience_num("cb_window", 60)),
                     open_seconds=float(_resilience_num("cb_open_seconds", 30)),
                 )
-            breaker = _forward_breaker
+                _forward_breakers[host] = breaker
             log.debug("CB active for %s: state=%s", host, breaker.state)
 
         do_retry = _resilience_flag("retry")
@@ -2323,7 +2348,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     {
                         "error": f"HTTPS connection failed: {e}",
                     }
-                ),
+                ).encode("utf-8"),
             )
 
         # Copy headers, dropping the ones we shouldn't forward
@@ -2356,7 +2381,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     {
                         "error": f"Forward failed: {e}",
                     }
-                ),
+                ).encode("utf-8"),
             )
 
     def _forward_streaming(
@@ -2400,16 +2425,6 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":"Forbidden: non-allowlisted target host"}')
             return
 
-        # Register the tee-store BEFORE streaming: a racing duplicate that
-        # misses the cache waits for this registration to settle (see
-        # tee_settle docstring — the store commits after the relay loop,
-        # and r2 can arrive inside that window). Only when a tee will
-        # actually happen (canonical profile + hash).
-        tee_registered = False
-        if canonical_profile and request_hash:
-            tee_settle.register(request_hash)
-            tee_registered = True
-
         import http.client
 
         is_loopback = host.split(":")[0] in ("localhost", "127.0.0.1", "::1")
@@ -2433,6 +2448,13 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(json.dumps({"error": f"HTTPS connection failed: {e}"}).encode())
             return
 
+        # Register the in-flight tee BEFORE forwarding so concurrent r2 waits
+        # for r1's store rather than launching a duplicate upstream call.
+        tee_registered = False
+        if canonical_profile and request_hash:
+            tee_settle.register(request_hash)
+            tee_registered = True
+
         headers = {}
         # accept-encoding too: the relay drops Content-Encoding below, so a
         # compressed upstream stream would reach the client undecodable.
@@ -2450,6 +2472,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         # Last bytes of the relayed stream, for post-stream usage parsing.
         # Bound before the try so the usage-log block after `except` can
         # always reference it (empty → estimate fallback path).
+        usage_head = b""
         usage_tail = b""
 
         try:
@@ -2489,6 +2512,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 if canonical_profile:
                     tee_buf.append(chunk)
+                if len(usage_head) < 8192:
+                    usage_head = (usage_head + chunk)[:8192]
                 usage_tail = (usage_tail + chunk)[-8192:]
 
             conn.close()
@@ -2520,7 +2545,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         # to the len(body)//4 request-size estimate (completion stays 0).
         stream_body_hash = content_digest(body) if body else ""
         pt_est = max(1, len(body) // 4) if body else 0
-        usage = _parse_sse_usage_tail(usage_tail)
+        usage = _parse_sse_usage_tail(usage_head + b"\n" + usage_tail)
         log.info(
             "STREAM: %s %s%s (body=%d bytes, %s)",
             method,
@@ -2528,7 +2553,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             path,
             len(body or b""),
             (
-                f"billed p={usage.get('prompt_tokens', 0)} c={usage.get('completion_tokens', 0)}"
+                f"billed p={usage.get('prompt_tokens') or usage.get('input_tokens', 0)} c={usage.get('completion_tokens') or usage.get('output_tokens', 0)}"
                 if usage
                 else f"~{pt_est} est prompt tokens, no usage chunk"
             ),
@@ -2541,7 +2566,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             "STREAM",
             host,
             path,
-            request_hash=stream_body_hash,
+            request_hash=request_hash or stream_body_hash,
             usage=usage,
             # Estimate fallback: when the provider sent no usage chunk, keep
             # the historical len(body)//4 prompt approximation so the row
@@ -2813,7 +2838,13 @@ def _bind_proxy_server(bind: str, port: int, handler_cls):
     return None
 
 
-def run_forward_proxy(bind: str = "127.0.0.1", port: int | None = None):
+def run_forward_proxy(
+    bind: str = "127.0.0.1",
+    port: int | None = None,
+    *,
+    keep_retrying: bool = False,
+    stop_event=None,
+):
     """Start the ToolRecall forward proxy (caching API responses).
 
     Port priority:
@@ -2821,15 +2852,28 @@ def run_forward_proxy(bind: str = "127.0.0.1", port: int | None = None):
       2. TOOLRECALL_FORWARD_PORT env var
       3. 8569 (default)
 
+    When ``keep_retrying=True`` (embedded daemon mode), if the port is still
+    held after ``_bind_proxy_server`` exhausts its initial burst, keep
+    retrying every 5s until it binds or ``stop_event`` is set — never silently
+    leave the daemon running permanently without a forward proxy.
+
     Binds to localhost only (safe default). No network exposure.
     On cache hit, returns the cached response directly — no API call, no token cost.
     """
+    import time
     from toolrecall.logging_setup import setup_logging
 
     setup_logging()  # payload-free rotating file log for the log.* calls below
     if port is None:
         port = int(os.environ.get("TOOLRECALL_FORWARD_PORT", "8569"))
     server = _bind_proxy_server(bind, port, ForwardProxyHandler)
+    while server is None and keep_retrying:
+        if stop_event is not None and stop_event.is_set():
+            return
+        time.sleep(5.0)
+        if stop_event is not None and stop_event.is_set():
+            return
+        server = _bind_proxy_server(bind, port, ForwardProxyHandler)
     if server is None:
         return  # already logged loudly by _bind_proxy_server
     actual_port = server.server_port

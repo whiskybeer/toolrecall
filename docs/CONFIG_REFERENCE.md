@@ -69,7 +69,7 @@ The Python configuration loader (`Config` class). Responsibilities:
 | `file_ttl` | File cache TTL (seconds) | `-1` (infinite) |
 | `file_ttls` | Per-path TTL overrides (globs/exact); see [Per-Path File TTLs](#per-path-file-ttls) below | `{}` |
 | `terminal_default_ttl` | Default terminal TTL | `300` (5 min) |
-| `mcp_allowed_paths` | Default-deny read allowlist | `[]` |
+| `mcp_allowed_paths` | Default-deny read allowlist: `[]` reads nothing. Packaged base `["~"]` (whole home) when you have no config; `toolrecall init` writes `["/tmp", "~/.toolrecall"]`, and a list in your config replaces the base | `["~"]` |
 | `mcp_allow_terminal` | Allow shell execution | `true` |
 | `mcp_allow_invalidate` | Allow cache invalidation | `false` |
 | `mcp_emit_context_hints` | Append 🧹 drop-clean hints after tool calls | `true` |
@@ -128,7 +128,6 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_NETWORK_TLS_KEY` | `network.tls_key` | `TOOLRECALL_NETWORK_TLS_KEY=/etc/tr/key.pem` |
 | `TOOLRECALL_FORWARD_PORT` | (not in config.toml) | `TOOLRECALL_FORWARD_PORT=9090` |
 | `TOOLRECALL_FETCH_MAX_BYTES` | (not in config.toml) | `TOOLRECALL_FETCH_MAX_BYTES=1048576` (1MB) |
-| `TOOLRECALL_FETCH_LOG` | (not in config.toml) | `TOOLRECALL_FETCH_LOG=~/.toolrecall/fetch_api.log` |
 | `TOOLRECALL_UDS_PATH` | (not in config.toml) | `TOOLRECALL_UDS_PATH=/tmp/tc.sock` |
 | `TOOLRECALL_TRANSPORT` | (not in config.toml) | `TOOLRECALL_TRANSPORT=tcp` (Windows fallback) |
 | `TOOLRECALL_SHIM_DISABLE` | (not in config.toml) | `TOOLRECALL_SHIM_DISABLE=1` (disable OS-level shim per-process) |
@@ -154,6 +153,44 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_EGRESS_ALLOW_RULES` | `security.egress_allow_rules` | `TOOLRECALL_EGRESS_ALLOW_RULES=slack_token` |
 | `AGENT_HOME` | `paths.agent_home` (resolution) | `AGENT_HOME=~/.hermes` |
 | `TOOLRECALL_AGENT_HOME` | `paths.agent_home` (resolution) | |
+| `TOOLRECALL_MAX_FILE_MB` | `cache.max_file_mb` | Largest file the cache will hold, default `5` |
+| `TOOLRECALL_NORM_SORT_LISTS` / `TOOLRECALL_NORM_STRIP_STRINGS` | `norm.sort_lists` / `norm.strip_strings` | Cache-key normalization toggles |
+| `TOOLRECALL_TRACKER_IGNORE_PREFIXES` / `TOOLRECALL_TRACKER_PERSIST_TTL` | `tracker.ignore_read_prefixes` / `tracker.persist_ttl` | Context-tracker read exclusions / snapshot lifetime |
+| `TOOLRECALL_SHIM_TAG_SOURCE` | `shim.tag_source` | |
+| `TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE` | `mcp_multiplex.gateway_exclude` | Servers hidden from the gateway tool catalog |
+| `TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE_TOOLS` | `mcp_multiplex.gateway_exclude_tools` | Individual tools hidden from the gateway tool catalog |
+
+### Other environment variables
+
+These are read directly by the code and have no `config.toml` key.
+
+| Env Variable | Effect |
+|--------------|--------|
+| `TOOLRECALL_CONFIG` | Extra config file, consulted after the default locations (cwd, `~/.config/toolrecall`, `/etc`) — lowest priority |
+| `TOOLRECALL_LOG_FILE` / `TOOLRECALL_LOG_LEVEL` | Log file path / level. Resolved when logging is set up (daemon, proxy, CLI start) |
+| `TOOLRECALL_LOG_MAX_DAYS` | Log retention in days (default `7`; also `[log] max_days`) |
+| `TOOLRECALL_LOG_TAIL_KB` | How much of the log `healthcheck` reads (default `64` KB) |
+| `TOOLRECALL_UPDATE_STATE` | Path of the updater state file (default `~/.toolrecall/last_update_check.json`) |
+| `TOOLRECALL_AGENT` | Alias for `TOOLRECALL_AGENT_ID`, used when that is unset (per-agent stats attribution) |
+| `TOOLRECALL_NONINTERACTIVE` | Skip confirmation prompts, like `--yes` (any value, even empty, counts as set) |
+| `TOOLRECALL_PORT` | IPC port on Windows, where the daemon listens on `127.0.0.1` (default `8568`) |
+| `TOOLRECALL_NETWORK_TLS_INSECURE` | Client side of the shared network daemon: **disable server certificate verification** (loopback testing only; prints a warning) |
+| `TOOLRECALL_API_TTL` | TTL in seconds stored with forward-proxy API cache rows (default `300`) |
+| `TOOLRECALL_FORWARD_BIND_ATTEMPTS` / `TOOLRECALL_FORWARD_BIND_DELAY` | Forward-proxy bind retries (default `10` attempts, `1.5` s apart) |
+| `TOOLRECALL_PROXY_USAGE_CSV` | Path of the proxy usage CSV that `trend` reads |
+| `TOOLRECALL_PROXY_TARGET` | Agent config file that `toolrecall proxy attach` edits (otherwise `$AGENT_HOME/config.yaml`, then `~/.hermes/config.yaml`) |
+| `TOOLRECALL_BRIDGE_STUB` | `0` turns off unchanged-file stubs in the MCP bridge (default on) |
+| `TOOLRECALL_SHIM_LOCAL` | `0` turns off the shim's in-process local cache (default on) |
+| `TOOLRECALL_SHIM_MARKER` | Path of the shim's persistent disable marker (default `~/.toolrecall/shim.disabled`) |
+| `TOOLRECALL_FETCH_CA_BUNDLE` | CA bundle for the bundled `fetch` MCP server |
+| `TOOLRECALL_AGY_HOOK_DIR` | Antigravity hook state directory (default `~/.toolrecall/antigravity`) |
+| `TOOLRECALL_AGY_WAF` | `0` turns off the Antigravity `PreToolUse` WAF (default on) |
+| `TOOLRECALL_AGY_DAEMON_STALE` | `1` also merges the daemon's stale-file tracker into Antigravity staleness alerts |
+| `TOOLRECALL_DEDUP_DISABLED` | `1` kill switch for the LiteLLM dedup hook |
+| `TOOLRECALL_OPENEVOLVE_MEMO` | Opt-in switch for the OpenEvolve memoization wrapper (otherwise a pass-through) |
+| `TOOLRECALL_PROXY_HOST` / `TOOLRECALL_PROXY_PORT` / `TOOLRECALL_SSE_KEEPALIVE` | Warp edge adapter: upstream proxy address (default `127.0.0.1:8569`) and SSE keep-alive interval in seconds (default `15`) |
+| `TOOLRECALL_EDGE_CAPTURE_DIR` | Warp edge live-test capture: per-request method, path, sha256, length and body. Bodies contain prompts — never web-serve this directory |
+| `TOOLRECALL_HERMETIC` | `1` keeps `trend` off the production usage CSV; set by the test suite |
 
 ## Per-client context hints (`[mcp.clients]`)
 

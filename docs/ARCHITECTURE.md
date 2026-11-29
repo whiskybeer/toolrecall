@@ -1,6 +1,6 @@
 # ToolRecall Daemon Architecture
 
-> Covers v0.8.14+ — One daemon, shared cache across any agent, any language, any framework.
+> Covers v0.8.x — One daemon, shared cache across any agent, any language, any framework. Per-feature versions are in the section headings and the CHANGELOG.
 
 ## 1. Overview
 
@@ -15,7 +15,7 @@ policy — all from a single background process.
 | **Shared warm cache** | One LRU + SQLite store, shared across all processes on a machine |
 | **Persistent MCP sessions** | MCP Multiplexer keeps server processes alive — no cold start per call |
 | **Forward proxy** | Caches API responses by body hash (hit = zero tokens to provider); opt-in request-body dedup stubs duplicate large blocks in `/v1/chat/completions` and `/v1/messages` bodies before billing |
-| **OS-level shim** | `.pth` file patches `open()`, `subprocess.run/Popen` in every Python process |
+| **OS-level shim** | `.pth` file patches `open()` in every Python process |
 | **Context Tracker** | Tracks dirty/clean files, auto-hints agents which files to drop from context |
 | **Security gate** | Path allowlist, terminal policy, sensitive-file blocklist — framework-agnostic |
 | **LiteLLM proxy hook** | `async_pre_call_hook` dedup of repeated content blocks in gateway requests → `toolrecall/adapters/litellm.py`. opt-in, fails open, zero new deps. Experimental image-part dedup (data-URL screenshots and messages-style image blocks) behind `TOOLRECALL_DEDUP_MEDIA`, default off |
@@ -29,15 +29,15 @@ ToolRecall is built on 9 principles that guide every design decision:
 
 | Principle | Meaning | How it's enforced |
 |-----------|---------|------------------|
-| **Local** | Data stays on your machine unless you explicitly opt into sync | No telemetry, no default cloud. Sync requires triple opt-in (backend + sync_enabled + credentials) |
+| **Local** | Data stays on your machine unless you explicitly opt into sync | No telemetry, no default cloud. Sync requires triple opt-in (backend + sync_enabled + credentials). One default network call: the update check does a plain GET of the package index (PyPI, or `[update] index_url`) at most once per `check_interval_hours` and uploads nothing from your machine. Opt out with `[update] enabled = false` or `TOOLRECALL_UPDATE_CHECK=0`; updates are never installed unless `auto_apply = true` |
 | **Secure** | Security gate is independent of any identity layer | Path allowlist, terminal allowlist, sensitive-file blocklist work regardless of who's calling |
-| **Agnostic** | Works with any agent framework — no framework-specific code | UDS transport, env-var config, MCP bridge, HTTP bridge, Go binary — any language, any agent |
+| **Agnostic** | The cache core, keys and security gate know no agent | UDS transport, env-var config, MCP bridge, HTTP bridge, Go client — any language, any agent. Agent-specific *adapters* ship in the package and are the stated exception: forward-proxy canonicalization profiles (`hermes`, `claude-code`, `antigravity`), `toolrecall proxy attach` (edits an agent's `config.yaml`; Hermes is the default target) and the Antigravity / Claude Code hook adapters. Nothing in `keys.py` or the cache layer depends on one |
 | **0-deps** | Pure Python stdlib, no external dependencies | 562 KB wheel, 1.8 MB installed. SQLite, threading, http.server, json — all stdlib. libSQL is an optional extra |
 | **Deterministic** | Same input always produces the same cache result | Cache keys are pure (path hash, content hash, command hash, work-unit artifact digest), derived via the Layer-0 contract (`toolrecall/keys.py`). Agent_id, timestamps, session IDs excluded — a work result's timestamp lives in its ledger row, never in its key |
 | **Replayable** | Recorded sessions can be replayed identically | Replay mode reads by cache key. Same keys in replay as recording. No ambient state leaks |
 | **Zero-trust** | Caller-provided metadata is never treated as authenticated | Agent_id, source labels are stats-only. Not security primitives, not cache key components |
-| **Fail-closed** | If the daemon is unreachable, gated operations are refused | No silent fallback. Terminal, write, and unrestricted reads fail closed |
-| **Transparent** | All caching is opt-in and explicit. Nothing happens implicitly | Every cacheable pattern is declared in code. TTLs are configurable. `ttl=0` bypasses caching entirely |
+| **Fail-closed** | If the daemon is unreachable, gated operations are refused | Terminal, `cached_shell_exec`, write and patch return `daemon_unavailable`. Reads fall back to in-process access **only inside `mcp.allowed_paths`** — an empty list refuses everything, as in the daemon. Cache-management calls (`cache_status`, `cache_invalidate`, `forget_run`, work-unit store) fall back to the caller's own cache file; the `allow_invalidate` switch is enforced by the daemon, so it does not apply to that fallback |
+| **Transparent** | Every cache hit, stub and rewrite is declared and visible in stats; behaviour is configurable | Every cacheable pattern is declared in code, TTLs are configurable, `ttl=0` bypasses caching. Defaults are conservative, not all-off. **On by default:** unchanged-file stubs and incremental reads in the MCP bridge, wire-prefix stabilization in the proxy, the failure ledger, context hints, the cognitive / AST argument scans, the update check, and daemon auto-start by CLI commands that need it. **Off by default:** request-body dedup (it rewrites what the provider receives), the egress guard, the Recall tier, the shared network daemon, auto-installing updates, and the OS-level shim (present only where `toolrecall shim --install` put its `.pth`) |
 
 ### The Layer-0 contract: content-addressable tool I/O
 
@@ -106,7 +106,7 @@ flowchart TB
 | **Forward Proxy** | Intercepts API calls by URL redirection (`localhost:8569`), caches by body hash, logs usage | `proxy.py` |
 | **MCP Multiplexer** | Keeps persistent MCP server sessions — no cold start per tool call | `daemon.py` (class `MCPMultiplexer`) |
 | **Context Tracker** | Tracks dirty/clean files, auto-hints agents via MCP bridge | `context_tracker.py` |
-| **OS-level Shim** | Patches `builtins.open`, `subprocess.run/Popen` in every Python process | `shim.py`, `tr_shim.pth` |
+| **OS-level Shim** | Patches `builtins.open` in every Python process | `shim.py`, `tr_shim.pth` |
 | **Framework Adapters** | Drop-in wrappers for ADK, LangChain, LangGraph, Langfuse, herdr, Odysseus | `adapters/` |
 | **Security Gate** | Path allowlist, terminal policy, sensitive-file blocklist | (embedded in `daemon.py` + config) |
 
@@ -159,7 +159,7 @@ flowchart TB
         C4["Forward Proxy\\ntoolrecall serve\\nlocalhost:8569 -- upstream API"]
     end
 
-    DS["OS-level Shim\ntoolrecall shim --install\n(patches open/subprocess.run/Popen)"]
+    DS["OS-level Shim\ntoolrecall shim --install\n(patches builtins.open)"]
 
     Daemon -- "UDS" --> Bridges
     DS -- "auto-caches every\nPython process" --> Daemon
@@ -182,9 +182,11 @@ flowchart TB
   `cached_shell_exec`, `cached_run`, `cached_exec`, `cached_skill`, `cached_browser_*`, `cached_api_*`
 
 **MCP Bridge** (`toolrecall mcp`):
-- Starts instantly (no Python module loading — only socket + json)
 - Reads stdin (JSON-RPC), translates to UDS call, writes response to stdout
-- **No internal logic** — just protocol translation
+- **Thin, not logic-free**: besides the protocol translation it keeps per-session
+  state for unchanged-file stubs and incremental reads (`stub_core.py`,
+  `incremental.py`), attaches the deterministic request key, and appends context
+  hints. Cache, security and policy decisions still live in the daemon
 - **Auto-hint mode**: after every `tools/call` response, appends a Context Tracker
   hint (`context_get_hint`) so the agent knows which files to drop from context
 
@@ -256,7 +258,7 @@ flowchart TB
 
 ### 4.0 Module Map
 
-All 41 shipped modules, grouped by layer — one line each. The module
+All shipped modules, grouped by layer — one line each. The module
 docstring is the authoritative detail; `tests/test_module_integrity.py`
 guards both this table's precondition (every module has a docstring) and
 that every `toolrecall/*.py` path cited in `docs/` exists.
@@ -296,7 +298,12 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 | `toolrecall/replay.py` | Record/replay of agent tool calls for deterministic testing |
 | `toolrecall/replay_cli.py` | `toolrecall replay` subcommands |
 | `toolrecall/shim.py` | Transparent OS-level file-read cache shim (patches `builtins.open`) |
+| `toolrecall/shim_stub.py` | Unchanged-file stub state machine for the OS-level shim |
+| `toolrecall/shim_timeouts.py` | Client-side shim read-path timeout accounting (`shim_timeouts.jsonl`) |
+| `toolrecall/lazylog.py` | Deferred `logging.getLogger` so modules loaded into every Python process (the shim) skip the ~35 ms `import logging` until a message is emitted |
 | `toolrecall/venvs.py` | Python venv discovery + `.pth` shim helper (agent-agnostic) |
+| `toolrecall/home_dirs.py` | Agent home and ToolRecall data-dir resolution (stdlib-only) |
+| `toolrecall/agent_home.py` | Deprecated thin alias re-exporting `toolrecall.home_dirs` |
 
 **Forward proxy & dedup**
 
@@ -304,7 +311,9 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 |------|---------|
 | `toolrecall/proxy.py` | Forward proxy: cache API responses without touching the provider |
 | `toolrecall/dedup.py` | Request-level duplicate-content dedup (transport-neutral core) |
+| `toolrecall/dedup_stats.py` | Per-tool dedup token savings ledger (`dedup_stats.jsonl`) |
 | `toolrecall/tee_settle.py` | Tee-settle registry: closes the stream-cache store race in-process |
+| `toolrecall/keytrace.py` | Explain why forward-proxy replay missed (`toolrecall keytrace`) |
 | `toolrecall/trend.py` | Daily hit-rate trend from the access log |
 
 **Context Tracker**
@@ -317,12 +326,13 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/mcp_bridge.py` | stdio ↔ UDS protocol adapter |
+| `toolrecall/mcp_bridge.py` | stdio ↔ UDS protocol adapter, plus bridge-side unchanged-file stubs, incremental reads and context hints |
 | `toolrecall/stub_core.py` | Shared unchanged-file stub and delta diff state machine (bridge + shim surfaces) |
 | `toolrecall/incremental.py` | Session-scoped append-only incremental file read suppression (`incremental_reads`) |
 | `toolrecall/failures.py` | Opt-in cross-agent normalized failure signature ledger + FTS5 search |
 | `toolrecall/egress.py` | Opt-in outbound credential and private key egress guard (`off|warn|redact|block`) |
 | `toolrecall/mcp_registry.py` | MCP server-name → command registry |
+| `toolrecall/mcp_catalog.py` | Gateway MCP tool catalog builder and exclusion filter |
 | `toolrecall/mcp_cache_fs.py` | Cached read/write MCP server via ToolRecall SQLite |
 | `toolrecall/mcp_fetch.py` | stdlib-only HTTP fetch MCP server |
 | `toolrecall/mcp_github.py` | stdlib-only GitHub MCP server (no npm) |
@@ -343,6 +353,7 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 | `toolrecall/cli.py` | CLI entrypoint: setup, daemon lifecycle, cache inspection, indexing |
 | `toolrecall/__main__.py` | Enables `python -m toolrecall` |
 | `toolrecall/docs.py` | FTS5 knowledge base |
+| `toolrecall/docs_sources.py` | Remote documentation source fetcher and syncer |
 | `toolrecall/tui_top.py` | `toolrecall top` — zero-dependency curses TUI dashboard |
 | `toolrecall/turso_cli.py` | Turso Cloud integration CLI commands |
 | `toolrecall/updater.py` | Auto-updater — opt-out (default ON) |
@@ -956,7 +967,7 @@ When `Host` is localhost (SDK redirect), the proxy determines the real upstream:
 | **Script/Code cache** | `cached_run`, `cached_exec` output | `ttl=0` disables caching | Same as file cache |
 | **API cache** | Full API responses | Body hash | **Zero tokens consumed** on hit |
 | **Forward proxy** | Upstream API replies | Body hash + method routing | Zero provider tokens on hit |
-| **Context Tracker** | Dirty/clean file state | In-memory (resets on restart) | ~90% reduction -- drop clean files |
+| **Context Tracker** | Dirty/clean file state | SQLite `tracker_state` (TTL `persist_ttl`) | ~90% reduction -- drop clean files |
 
 ### C. Cache API Reference
 
@@ -1000,7 +1011,7 @@ See [Context Tracker](CONTEXT_TRACKER.md) for the full workflow.
 
 | File | Role |
 |------|------|
-| `toolrecall/shim.py` | OS-level patch module (patches `builtins.open`, `subprocess.run/Popen`) |
+| `toolrecall/shim.py` | OS-level patch module (patches `builtins.open`) |
 | `toolrecall/tr_shim.pth` | `.pth` file auto-imported by site-packages |
 | `toolrecall/cache.py` | In-memory LRU + SQLite cache backend (all cache types) |
 | `toolrecall/client.py` | Python client (MCP bridge + direct imports) |

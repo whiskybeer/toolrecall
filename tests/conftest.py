@@ -39,6 +39,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ["TOOLRECALL_TRANSPORT"] = os.path.join(
     tempfile.gettempdir(), "toolrecall-hermetic-no-daemon.sock"
 )
+# If the venv has tr_shim.pth installed, site.py already imported toolrecall.shim
+# (and bound client/transport DEFAULT_PATH to the live socket) before pytest
+# loaded conftest. Unpatch builtins.open and rebind transport to hermetic path.
+if "toolrecall.shim" in sys.modules:
+    import builtins as _builtins
+
+    sys.modules["toolrecall.shim"].remove()
+    if "tokenize" in sys.modules:
+        sys.modules["tokenize"]._builtin_open = _builtins.open  # type: ignore[attr-defined]
+if "toolrecall.transport" in sys.modules:
+    sys.modules["toolrecall.transport"].DEFAULT_PATH = os.environ["TOOLRECALL_TRANSPORT"]
+if "toolrecall.client" in sys.modules:
+    sys.modules["toolrecall.client"].set_socket_path(os.environ["TOOLRECALL_TRANSPORT"])
 # No daemon auto-start from inside pytest: _ensure_daemon() must never spawn
 # a daemon that would bind the hermetic (or worse, the live) socket.
 os.environ["TOOLRECALL_NO_AUTOSTART"] = "1"
@@ -209,6 +222,15 @@ def _isolated_toolrecall_env(monkeypatch, tmp_path, request):
     # the real PyPI API and write real ~/.toolrecall state). Dedicated
     # updater tests opt in via their own env patches.
     monkeypatch.setenv("TOOLRECALL_UPDATE_CHECK", "0")
+    # The DB file above is brand new, but the schema is applied only when
+    # toolrecall.cache is IMPORTED. Without this, any test that reaches the
+    # direct-SQLite path hit "no such table", the code warned and carried on,
+    # and the test silently covered only the in-memory layer (~35 warnings per
+    # run, review 2026-11-18). Skipped when the module isn't loaded yet: its
+    # import-time init will create the schema on the (already pinned) path.
+    cache_mod = sys.modules.get("toolrecall.cache")
+    if cache_mod is not None:
+        cache_mod._init()
     yield
 
 

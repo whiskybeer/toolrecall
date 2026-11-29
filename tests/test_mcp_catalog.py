@@ -275,6 +275,45 @@ class TestGatewayWarmUp(unittest.TestCase):
         self.assertTrue(logged)
         self.assertIn("kaboom", logged[0])
 
+    def test_shutdown_stops_warmup_and_blocks_new_servers(self):
+        """shutdown() must stop an in-progress warm_catalog() from spawning more servers."""
+        mux = self._mux()
+        calls: list[str] = []
+
+        def fake_ensure(name_lower):
+            calls.append(name_lower)
+            mux.shutdown()
+            return None
+
+        mux._ensure_server = fake_ensure  # type: ignore[method-assign]
+        outcome = mux.warm_catalog()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(outcome["started"]), 1)
+
+    def test_ensure_server_shuts_down_session_on_init_failure(self):
+        """A child process whose initialize() fails must be shut down immediately."""
+        from unittest import mock
+
+        mux = self._mux(allow=["fetch"])
+        mux._discover_configs()
+        fake_session = mock.Mock()
+        fake_session.initialize.return_value = {"error": {"message": "bad handshake"}}
+        with mock.patch("toolrecall.daemon.MCPClientSession", return_value=fake_session):
+            err = mux._ensure_server("fetch")
+        self.assertIn("init failed", err or "")
+        fake_session.shutdown.assert_called_once()
+
+    def test_daemon_init_does_not_spawn_warmup_thread(self):
+        """Constructing DaemonServer() must not start background MCP warm-up threads."""
+        from unittest import mock
+
+        from toolrecall.daemon import DaemonServer
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("toolrecall.daemon._warm_gateway_catalog") as mock_warm:
+                DaemonServer(socket_path=os.path.join(td, "t.sock"))
+            mock_warm.assert_not_called()
+
 
 class TestGatewayExclusions(unittest.TestCase):
     """gateway_exclude / gateway_exclude_tools — surface control, not security.

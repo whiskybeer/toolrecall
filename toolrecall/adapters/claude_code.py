@@ -21,8 +21,8 @@ Provides two deterministic enhancements for Claude Code sessions:
    patterns (e.g. `rm -rf /`, unverified remote shell execution).
 
 Configuration in ~/.claude/settings.json or .claude/settings.json:
-  Run `python3 -m toolrecall.adapters.claude_code print-config` to generate
-  the settings snippet.
+  Run `toolrecall hook claude print-config` to generate the settings snippet
+  (the command it embeds is resolved to an absolute interpreter/entry point).
 """
 
 from __future__ import annotations
@@ -270,9 +270,25 @@ def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def hooks_config(command: str = "python3 -m toolrecall.adapters.claude_code") -> Dict[str, Any]:
+def default_hook_command() -> str:
+    """Command line Claude Code should run for the hooks.
+
+    Never a bare ``python3``: under pipx the system interpreter cannot import
+    toolrecall, and the hook would fail on every tool call. Prefer the
+    ``tr-cc-hook`` entry point installed next to this interpreter, else run
+    this interpreter itself.
+    """
+    import shlex
+
+    sibling = Path(sys.executable).parent / ("tr-cc-hook.exe" if os.name == "nt" else "tr-cc-hook")
+    if sibling.is_file():
+        return shlex.quote(str(sibling))
+    return f"{shlex.quote(sys.executable)} -m toolrecall.adapters.claude_code"
+
+
+def hooks_config(command: Optional[str] = None) -> Dict[str, Any]:
     """Generate configuration block for settings.json."""
-    h = [{"type": "command", "command": command, "timeout": 15}]
+    h = [{"type": "command", "command": command or default_hook_command(), "timeout": 15}]
     return {
         "hooks": {
             "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit", "hooks": h}],
@@ -314,8 +330,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(ci_env(port))
         return 0
     if argv[:1] == ["print-config"]:
-        cmd = argv[1] if len(argv) > 1 else "python3 -m toolrecall.adapters.claude_code"
-        print(json.dumps(hooks_config(cmd), indent=2))
+        print(json.dumps(hooks_config(argv[1] if len(argv) > 1 else None), indent=2))
         return 0
 
     try:

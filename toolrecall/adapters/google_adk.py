@@ -109,7 +109,7 @@ def _cached_call(func, tool_name: str, ttl, args, kwargs):
 
     logger.info("Cache MISS adk/%s  —  executing live", tool_name)
     data = func(*args, **kwargs)
-    _store_result(tool_name, arguments, data, ttl)
+    _store_result(tool_name, arguments, data, ttl, request_key=result.get("key", ""))
     return data
 
 
@@ -130,11 +130,11 @@ async def _cached_call_async(func, tool_name: str, ttl, args, kwargs):
 
     logger.info("Cache MISS adk/%s  —  executing live", tool_name)
     data = await func(*args, **kwargs)
-    _store_result(tool_name, arguments, data, ttl)
+    _store_result(tool_name, arguments, data, ttl, request_key=result.get("key", ""))
     return data
 
 
-def _store_result(tool_name: str, arguments: dict, data, ttl):
+def _store_result(tool_name: str, arguments: dict, data, ttl, *, request_key: str = ""):
     """Store the result in ToolRecall cache.
 
     Serializes the result to JSON for storage. The cache stores
@@ -146,9 +146,11 @@ def _store_result(tool_name: str, arguments: dict, data, ttl):
 
     try:
         serialized = json.dumps(data, default=str, ensure_ascii=False)
-        key = cached_mcp_check(ADAPTER_SERVER, tool_name, arguments, ttl=ttl)
+        if not request_key:
+            key = cached_mcp_check(ADAPTER_SERVER, tool_name, arguments, ttl=ttl)
+            request_key = key.get("key", "")
         cached_mcp_store(
-            key.get("key", ""),
+            request_key,
             ADAPTER_SERVER,
             tool_name,
             arguments,

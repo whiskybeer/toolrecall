@@ -24,7 +24,7 @@ Not sure which applies to you? `toolrecall doctor claude`. Details: [Agent Compa
 pipx install toolrecall && toolrecall setup   # One-shot: install + config -> systemd -> daemon start
 ```
 
-> **Zero config mode:** Every `toolrecall` command auto-starts the daemon if it isn't running. You never need to think about it.
+> **Zero config mode:** Commands that need the daemon (`status`, `stats`, `mcp`, `serve`, `index*`, `context`, `invalidate`, `restart`, …) start it if it isn't running. `daemon`, `healthcheck`, `shim`, `update`, `hook` and `replay` don't.
 
 ---
 
@@ -200,7 +200,7 @@ If a high-share class is rewritten every access, pin it to never-cache so it exi
 file_ttls = { "~/.hermes/webui/sessions/*" = 0 }
 ```
 
-`ttl = 0` = serve-through: every read is honest (fresh from disk), and the class stops counting as misses — your headline hit rate reflects only what the cache *can* do. If instead the class has stable files and still misses (low hit% on low-churn content), that is a real cache bug — please [open an issue](https://github.com/nousresearch/toolrecall/issues).
+`ttl = 0` = serve-through: every read is honest (fresh from disk), and the class stops counting as misses — your headline hit rate reflects only what the cache *can* do. If instead the class has stable files and still misses (low hit% on low-churn content), that is a real cache bug — please [open an issue](https://github.com/whiskybeer/toolrecall/issues).
 
 ### Notes
 
@@ -423,7 +423,7 @@ Daemon auto-start fallback: systemd -> os.fork() -> DETACHED_PROCESS (Linux -> D
 |--------|-----|-------------|
 | **MCP Bridge** | `toolrecall mcp` in agent's MCP config | Any MCP-capable agent (recommended) |
 | **Go Client (tr)** | `tr read file.py`, `tr term "hostname"` | Shell scripts, CI, any language |
-| **Python Shim** | `toolrecall shim --install` | Every Python process auto-caches open/subprocess |
+| **Python Shim** | `toolrecall shim --install` | Every Python process auto-caches `open()` |
 | **Python Client** | `from toolrecall.client import cached_read` | Direct embedding in Python code |
 | **HTTP Bridge** | `toolrecall debug` on :8570 (`/read?path=` `/term?cmd=` `/stats` `/health`) | Minimal demo/testing endpoint; for production use the MCP bridge or `tr` |
 | **Forward Proxy** | Set `OPENAI_BASE_URL=http://localhost:8569/v1` | Cache API responses, zero tokens on hit |
@@ -486,7 +486,7 @@ Full reference: [CLI.md](docs/CLI.md)
 ```toml
 # ~/.config/toolrecall/toolrecall.toml
 [mcp]
-allowed_paths = ["~/projects"]  # Default-deny! Shipped default: ["~/projects", "~/.hermes/skills"]
+allowed_paths = ["~/projects"]  # Default-deny: [] reads nothing. `toolrecall init` writes ["/tmp", "~/.toolrecall"]; with no config at all the packaged base allows "~" (see SECURITY.md §1.B)
 allow_terminal = false
 
 [cache]

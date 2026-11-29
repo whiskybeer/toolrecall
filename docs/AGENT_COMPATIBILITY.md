@@ -524,7 +524,7 @@ compression (`@recall_pointer`).
 |---|:---:|---|
 | **Antigravity Desktop (IDE Chat)** | ⚠️ **Selective** | No LLM base-URL override. Do not enable MCP file caching. **Use:** MCP Multiplexing (−70% RAM across windows), lifecycle hooks (`.agents/hooks.json`), and 0.6ms local FTS5 skills search (`docs_search`). |
 | **Antigravity CLI (`agy` interactive)** | ⚠️ **Selective** | Same Google-hosted inference path as IDE chat. Shares `~/.gemini/config/mcp_config.json`. **Use:** MCP Multiplexer, lifecycle hooks (`toolrecall hook antigravity`), token auditor (`toolrecall audit antigravity`), and `tr` terminal tool wrapper. |
-| **Antigravity Headless / Eval Loops** | 🟢 **High** | Uses `export TOOLRECALL_CANONICALIZE=antigravity` to strip volatile timestamps (`<ADDITIONAL_METADATA>`), session UUIDs, settings changes, and normalize parallel tool results across OpenAI and Gemini wire formats for 100% warm replay in CI. |
+| **Antigravity Headless / Eval Loops** | 🟢 **High** | Uses `export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity` to strip volatile timestamps (`<ADDITIONAL_METADATA>`), session UUIDs, settings changes, and normalize parallel tool results across OpenAI and Gemini wire formats for 100% warm replay in CI. |
 | **Antigravity Python SDK (`google-antigravity`)** | 🟢 **High** | Wrap expensive tools with `@antigravity.cached_tool(ttl=300, freshness=True)` and `@antigravity.recall_pointer`. Shared daemon cache pool deduplicates identical calls during subagent handovers. |
 
 **Works:** SDK tool caching (web/GitHub/DB lookups), session replay via the

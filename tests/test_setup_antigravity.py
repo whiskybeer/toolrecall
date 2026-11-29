@@ -240,7 +240,7 @@ class TestSetupIntegration:
     def test_notice_printed_on_success(self, fake_home, no_binaries, monkeypatch):
         (fake_home / ".gemini").mkdir()
         monkeypatch.setattr(cli, "_ensure_daemon", lambda: True)
-        # Spy instead of capsys: capsys is unavailable under -p no:capture
+        # Spy instead of capsys: works regardless of capture mode (--capture=sys or -p no:capture)
         # (full-suite runs); the spy survives any capture configuration.
         called = []
 

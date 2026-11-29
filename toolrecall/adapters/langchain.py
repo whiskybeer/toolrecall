@@ -223,19 +223,21 @@ def _tool_arguments(args: tuple, kwargs: dict) -> Optional[dict]:
     return arguments
 
 
-def _tool_lookup(name: str, arguments: dict, ttl: Optional[int]) -> tuple[bool, Any]:
-    """Return (hit, value). Any cache error is a miss."""
+def _tool_lookup(name: str, arguments: dict, ttl: Optional[int]) -> tuple[bool, Any, str]:
+    """Return (hit, value, request_key). Any cache error is a miss."""
     try:
         result = cached_mcp_check(ADAPTER_SERVER, name, arguments, ttl=ttl)
         if not result.get("cached"):
-            return False, None
-        return True, json.loads(result["data"])
+            return False, None, str(result.get("key", ""))
+        return True, json.loads(result["data"]), ""
     except Exception as e:  # cache must never break the tool
         logger.warning("Tool cache lookup failed for %s: %s", name, e)
-        return False, None
+        return False, None, ""
 
 
-def _tool_store(name: str, arguments: dict, value: Any, ttl: Optional[int]) -> None:
+def _tool_store(
+    name: str, arguments: dict, value: Any, ttl: Optional[int], *, request_key: str = ""
+) -> None:
     """Store a successful tool result. Best-effort, never raises."""
     if ttl is not None and ttl <= 0:
         return  # ttl=0 means bypass: don't write either
@@ -245,9 +247,11 @@ def _tool_store(name: str, arguments: dict, value: Any, ttl: Optional[int]) -> N
         logger.debug("Tool result for %s not JSON-serializable, not cached: %s", name, e)
         return
     try:
-        check_result = cached_mcp_check(ADAPTER_SERVER, name, arguments, ttl=ttl)
+        if not request_key:
+            check_result = cached_mcp_check(ADAPTER_SERVER, name, arguments, ttl=ttl)
+            request_key = check_result.get("key", "")
         cached_mcp_store(
-            check_result.get("key", ""),
+            request_key,
             ADAPTER_SERVER,
             name,
             arguments,
@@ -324,12 +328,12 @@ def cached_tool(tool: Any, ttl: Optional[int] = None) -> Any:
         arguments = _key(args, kwargs, run_injected)
         if arguments is None:
             return orig_run(*args, **kwargs)
-        hit, value = _tool_lookup(name, arguments, ttl)
+        hit, value, req_key = _tool_lookup(name, arguments, ttl)
         if hit:
             logger.info("Cache HIT   langchain/tool:%s", name)
             return _decode(value)
         value = orig_run(*args, **kwargs)
-        _tool_store(name, arguments, value, ttl)
+        _tool_store(name, arguments, value, ttl, request_key=req_key)
         return value
 
     object.__setattr__(wrapped, "_run", _run)
@@ -345,7 +349,7 @@ def cached_tool(tool: Any, ttl: Optional[int] = None) -> Any:
             arguments = _key(args, kwargs, arun_injected)
             if arguments is None:
                 return await orig_arun(*args, **kwargs)
-            hit, value = _tool_lookup(name, arguments, ttl)
+            hit, value, req_key = _tool_lookup(name, arguments, ttl)
             if hit:
                 logger.info("Cache HIT   langchain/tool:%s", name)
                 return _decode(value)
@@ -354,7 +358,7 @@ def cached_tool(tool: Any, ttl: Optional[int] = None) -> Any:
                 value = await orig_arun(*args, **kwargs)
             finally:
                 _IN_CACHED_CALL.reset(token)
-            _tool_store(name, arguments, value, ttl)
+            _tool_store(name, arguments, value, ttl, request_key=req_key)
             return value
 
         object.__setattr__(wrapped, "_arun", _arun)

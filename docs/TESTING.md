@@ -39,7 +39,7 @@ Each test file covers a distinct module or feature:
 
 | File | Module Under Test | What It Tests |
 |------|------------------|---------------|
-| `tests/test_cache.py` | `toolrecall/cache.py` | LRU eviction, SQLite persistence, mtime invalidation, `get_stats()`, `invalidate_all()`, path expansion, hash algorithm switching (MD5 → SHA256) |
+| `tests/test_cache_safety.py`, `tests/test_cache_expiry_accounting.py`, `tests/test_db_recovery.py` | `toolrecall/cache.py`, `toolrecall/_db.py` | Cache safety guards, expiry accounting, and DB self-recovery (damaged file → readable rows kept, shared connection reset). There is no single `test_cache.py`: cache behaviour is spread over `test_*cache*.py`, `test_write_cache.py` and `test_file_ttls.py` |
 | `tests/test_write_cache.py` | `toolrecall/cache.py` (write/patch) | `cached_write` (skip identical content, large file bypass, byte-exact compare so a CRLF file is not mistaken for unchanged), `cached_patch` (apply, skip applied, skip not-found, write-then-patch integration, deletion patches apply, pre-existing new text does not suppress a patch, CRLF endings preserved, non-UTF-8 refused rather than corrupted), relative paths rejected by the cache layer |
 
 ### Daemon & IPC
@@ -56,7 +56,7 @@ Each test file covers a distinct module or feature:
 | File | Module Under Test | What It Tests |
 |------|------------------|---------------|
 | `tests/test_client.py` | `toolrecall/client.py` | Daemon IPC (ping, send, receive), fallback to direct SQLite, error handling, `_abs_path` resolves caller-relative paths before they reach the daemon |
-| `tests/test_proxy.py` | `toolrecall/proxy.py` | HTTP proxy caching by body hash, cache hit/miss responses, header passthrough, error handling |
+| `tests/test_proxy_*.py`, `tests/test_forward_extra_hosts.py` | `toolrecall/proxy.py` | Forward proxy: body-hash caching and usage logging, canonicalization profiles, dedup, SSRF/host allowlist, resilience (retry, per-host circuit breaker), stream usage parsing, bind retries |
 
 ### MCP Layer
 
@@ -65,7 +65,8 @@ Each test file covers a distinct module or feature:
 | `tests/test_mcp_registry.py` | `toolrecall/mcp_registry.py` | Server resolution (`resolve_server`, case-insensitive, unknown server), builtin vs external detection, `list_registered_servers()`, `has_uvx()`, `is_known()`, `is_builtin()` |
 | `tests/test_mcp_config_resolve.py` | `toolrecall/config.py` (auto-resolution) | `mcp_multiplex_servers_config` property with registry resolution, explicit `servers_config` override, unknown server skip, partial override, env var overrides |
 | `tests/test_mcp_fetch.py` | `toolrecall/mcp_fetch.py` | Module imports, TOOLS list, URL validation (valid/invalid schemes, localhost), handler dispatch, `MAX_CONTENT_BYTES` defaults, env var override, negative value handling, registry integration (fetch is builtin) |
-| `tests/test_mcp.py` | `toolrecall/mcp_bridge.py` | MCP JsonRpc protocol (initialize, tools/list, tools/call), error handling, response formatting |
+| `tests/test_mcp_bridge.py` | `toolrecall/mcp_bridge.py` | MCP JSON-RPC ↔ UDS protocol adapter: initialize, tools/list, tools/call, error handling, response formatting |
+| `tests/test_mcp_session_io.py`, `tests/test_mcp_session_leak_guard.py` | `toolrecall/daemon.py` (`MCPClientSession`) | Real child processes: stderr drain, response matched by id, buffered lines, `notifications/initialized`, process-group reaping and GC leak guard |
 | `tests/test_mcp_bridge_compaction_epoch.py` | `toolrecall/mcp_bridge.py` (`_sync_epoch`) | Compaction-epoch consumer contract: first epoch recorded (no reset), same epoch no reset, changed epoch resets stub state, missing epoch / non-dict body ignored, `compaction_epoch` stripped before the agent, and stub → epoch change → full content re-served |
 
 ### Security
@@ -79,7 +80,7 @@ Each test file covers a distinct module or feature:
 
 | File | Module Under Test | What It Tests |
 |------|------------------|---------------|
-| `tests/test_docs.py` | `toolrecall/docs.py` | FTS5 index operations (create, search, delete), memory indexing, `docs_search()` BM25 relevance, multi-source filtering |
+| `tests/test_docs_*.py`, `tests/test_mcp_docs.py` | `toolrecall/docs.py`, `toolrecall/mcp_docs.py` | FTS5 index: freshness/TTL refresh, self-heal rebuild, compaction, remote sources, `docs_search()` / `docs_get_page()` |
 
 ### Context Tracker
 

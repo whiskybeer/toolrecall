@@ -113,6 +113,21 @@ class TestSchemalessFreeformUntouched(unittest.TestCase):
         warns = _warnings_for('[sources]\nmemory = { "proj" = { path = "/tmp" } }\n')
         self.assertFalse(any("unknown" in m for m in warns), warns)
 
+    def test_bool_and_list_env_overrides(self):
+        from unittest.mock import patch
+        from toolrecall.config import Config
+
+        with patch.dict(
+            os.environ,
+            {
+                "TOOLRECALL_MCP_EMIT_CONTEXT_HINTS": "false",
+                "TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE": "github",
+            },
+        ):
+            cfg = Config()
+            self.assertFalse(cfg.mcp_emit_context_hints)
+            self.assertEqual(cfg.get("mcp_multiplex", "gateway_exclude"), ["github"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1455,52 +1455,6 @@ def _ensure_daemon():
     return False
 
 
-def _ensure_shim():
-    """Install OS-level shim if not present, then load it into the current process.
-
-    Why this is needed: the tr_shim.pth file auto-imports toolrecall.shim
-    on every Python process startup. The .pth file uses a bare
-    'import toolrecall.shim' which relies on Python's normal import
-    resolution — this works with both editable and regular installs.
-    """
-    import os
-    import shutil
-    import sys
-
-    try:
-        installed = False
-        # Check if shim is already in site-packages
-        for p in sys.path:
-            if p.endswith("site-packages"):
-                pth = os.path.join(p, "tr_shim.pth")
-                if os.path.exists(pth):
-                    installed = True
-                    break
-
-        if not installed:
-            # Install the .pth file from the package's bundled copy
-            for p in sys.path:
-                if p.endswith("site-packages") and os.path.isdir(p):
-                    pth_src = os.path.join(os.path.dirname(__file__), "tr_shim.pth")
-                    pth_dst = os.path.join(p, "tr_shim.pth")
-                    if os.path.exists(pth_src):
-                        shutil.copy2(pth_src, pth_dst)
-                        print("  ℹ️  Shim auto-installed (tr_shim.pth)")
-                        installed = True
-                    break
-
-        # Load the shim into the CURRENT process so existing agents benefit immediately
-        if installed:
-            try:
-                import toolrecall.shim
-
-                toolrecall.shim.apply()  # Force apply patches (idempotent)
-            except (ImportError, AttributeError):
-                pass
-    except Exception:
-        pass  # Silently ignore — shim is optional
-
-
 def cmd_daemon():
     """Manage the ToolRecall Cache Daemon.
 
@@ -2912,26 +2866,6 @@ def _toolrecall_command_for_mcp() -> list[str]:
     return ["toolrecall", "mcp"]
 
 
-def _toolrecall_command_for_hook(target: str = "antigravity") -> str:
-    """Executable command string to invoke a ToolRecall lifecycle hook.
-
-    Resolves the absolute path to the `toolrecall` executable, falling back
-    to `~/.local/bin/toolrecall` or `python -m toolrecall.cli hook <target>`.
-    Crucial for non-login subshells (e.g. Antigravity `/bin/sh` or Claude Code hooks)
-    whose default PATH excludes `~/.local/bin`.
-    """
-    cmd = _toolrecall_command_for_mcp()
-    bin_path = cmd[0]
-    if bin_path == "toolrecall":
-        # If bare 'toolrecall' didn't resolve to a file, fallback to sys.executable module call
-        # so hooks never fail with /bin/sh: toolrecall: not found.
-        import shutil as _shutil
-
-        if not _shutil.which("toolrecall"):
-            return f"{sys.executable} -m toolrecall.cli hook {target}"
-    return f"{bin_path} hook {target}"
-
-
 def _strip_jsonc(text: str) -> str:
     """Strip // and /* */ comments and trailing commas without touching string literals."""
     import re
@@ -3793,7 +3727,8 @@ def _maybe_auto_update():
     explicit `toolrecall update`.
     """
     # Never in these paths: they are long-lived processes or latency-critical.
-    if sys.argv[1:2] in (["daemon"], ["serve"], ["mcp"], ["debug"], ["replay"]):
+    # `hook` runs on every agent tool call and its stdout is machine-parsed JSON.
+    if sys.argv[1:2] in (["daemon"], ["serve"], ["mcp"], ["debug"], ["replay"], ["hook"]):
         return
     # Explicit update/healthcheck commands handle their own state.
     if sys.argv[1:2] in (["update"], ["healthcheck"]):
@@ -3809,18 +3744,27 @@ def _maybe_auto_update():
         latest = updater.check_for_update(cfg)
         if latest:
             if cfg.update_auto_apply:
+                # stderr, not stdout: `toolrecall stats | jq` must stay valid JSON.
                 print(
                     f"  ⬆️  ToolRecall {latest} available — updating "
-                    f"(disable: [update] auto_apply = false)"
+                    f"(disable: [update] auto_apply = false)",
+                    file=sys.stderr,
                 )
                 if updater.apply_update(latest):
-                    print("  ✅ Updated — run `toolrecall restart` to refresh the daemon.")
+                    print(
+                        "  ✅ Updated — run `toolrecall restart` to refresh the daemon.",
+                        file=sys.stderr,
+                    )
                 else:
-                    print("  ⚠️  Auto-update failed — run `toolrecall update` for details.")
+                    print(
+                        "  ⚠️  Auto-update failed — run `toolrecall update` for details.",
+                        file=sys.stderr,
+                    )
             else:
                 print(
                     f"  ⬆️  ToolRecall {latest} available — run `toolrecall update` to install "
-                    f"(auto-apply is off: [update] auto_apply = true to change)."
+                    f"(auto-apply is off: [update] auto_apply = true to change).",
+                    file=sys.stderr,
                 )
     except Exception as e:  # noqa: BLE001 — updater must never break the command
         # Recorded degradation, not a silent swallow: state file + stderr note.
@@ -4384,6 +4328,12 @@ def main():
         print("  index-memory    Index agent memory stores (MEMORY.md, USER.md)")
         print("  index-compact   Rebuild FTS index + VACUUM knowledge DB (reclaim bloat)")
         print("  index-dir       Index a directory into knowledge DB (e.g. Obsidian vault)")
+        print(
+            "  index-remote    Sync remote doc sources ([[sources.remote]]) into the knowledge DB"
+        )
+        print("  docs-rejects    Remote doc pages skipped or flagged most, and why")
+        print("  tool-usage      Which agent-facing tools are actually called, and how often")
+        print("  dedup-stats     Per-tool breakdown of what request dedup stubbed")
         print("  config-set      Set a config value (section.key = value)")
         print("  serve           Start forward proxy (cache API responses)")
         print("  debug           Start debug/demo server (test cached_read via curl)")

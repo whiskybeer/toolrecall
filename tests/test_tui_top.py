@@ -193,7 +193,7 @@ def test_human_tokens_and_age():
 
 
 def test_main_once_prints_snapshot(seeded_db, monkeypatch):
-    # NOTE: no capsys here — `make test-unit` runs with -p no:capture, which
+    # NOTE: no capsys here — works regardless of capture mode (`--capture=sys` or `-p no:capture`), which
     # disables the capture plugin that provides capsys/capfd.
     import io
     from contextlib import redirect_stdout
@@ -247,6 +247,6 @@ def test_render_plain_shows_context_when_daemon_up(seeded_db, monkeypatch):
 def test_action_error_paths_are_soft(seeded_db, monkeypatch):
     # Daemon unreachable -> (False, msg), never raises
     ok, msg = tui_top.action_refresh_file("/tmp/nope.txt")
-    assert ok is False and "unavailable" in msg or "fail" in msg.lower()
+    assert ok is False and ("unavailable" in msg or "fail" in msg.lower())
     ok2, msg2 = tui_top.action_set_checkpoint()
     assert ok2 is False and msg2

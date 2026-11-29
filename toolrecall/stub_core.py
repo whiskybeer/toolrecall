@@ -73,15 +73,14 @@ Per-instance state, thread-safe (lock). stdlib only.
 
 from __future__ import annotations
 
-import difflib
-import logging
+from toolrecall.lazylog import get_logger
 import os
 import threading
 import time
 
 from toolrecall.keys import content_digest
 
-log = logging.getLogger("toolrecall.stub_core")
+log = get_logger("toolrecall.stub_core")
 
 # Session-budget defaults, same evidence as the bridge's TTL: measured over
 # 396 conversation-growth runs in the billed usage CSV, a live conversation
@@ -134,6 +133,8 @@ def note_mcp(full_sent_at: float) -> str:
 
 def _unified_diff(base: str, current: str) -> str:
     """Unified diff of ``base`` → ``current`` (empty when identical)."""
+    import difflib  # deferred: ~9 ms, only paid when a delta is actually computed
+
     return "".join(
         difflib.unified_diff(
             base.splitlines(keepends=True),
