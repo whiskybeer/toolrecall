@@ -105,6 +105,7 @@ def _clear_ws_env():
 class TestProxyWorkingSetUnit(unittest.TestCase):
     def setUp(self):
         _clear_ws_env()
+        ws_policy._LAST_PRUNE.clear()
         self.tmp = Path(tempfile.mkdtemp(prefix="tr_ws_proxy_unit_"))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
         self.addCleanup(_clear_ws_env)
@@ -131,12 +132,29 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
         os.environ["TOOLRECALL_WORKING_SET_DECISIONS"] = str(self.tmp / "decisions.jsonl")
         os.environ["TOOLRECALL_WORKING_SET_STATE"] = str(self.tmp / "state.json")
 
-    def test_disabled_by_default_is_passthrough(self):
-        os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "false"
-        raw = json.dumps(_anthropic_payload()).encode("utf-8")
-        out, stats = proxy_mod._maybe_working_set_body(raw)
-        self.assertIsNone(stats)
-        self.assertEqual(out, raw)
+    def test_enabled_by_default_and_explicit_opt_out(self):
+        from unittest.mock import patch
+        import toolrecall.config as tr_cfg
+
+        os.environ.pop("TOOLRECALL_FORWARD_WORKING_SET", None)
+        with patch.object(tr_cfg, "DEFAULT_PATHS", []):
+            self.assertTrue(ws_policy._working_set_enabled())
+            raw = json.dumps(_anthropic_payload()).encode("utf-8")
+            out_on, st_on = proxy_mod._maybe_working_set_body(raw)
+            self.assertIsNotNone(st_on)
+            self.assertLess(len(out_on), len(raw))
+
+            os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "0"
+            self.assertFalse(ws_policy._working_set_enabled())
+            out_off, st_off = proxy_mod._maybe_working_set_body(raw)
+            self.assertIsNone(st_off)
+            self.assertEqual(out_off, raw)
+
+            os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "false"
+            self.assertFalse(ws_policy._working_set_enabled())
+            out_false, st_false = proxy_mod._maybe_working_set_body(raw)
+            self.assertIsNone(st_false)
+            self.assertEqual(out_false, raw)
 
     def test_json_enabled_false_is_respected(self):
         os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "true"
@@ -195,6 +213,133 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
         ]
         self.assertEqual(sum(1 for d in dec_lines if d.get("allowed") is True), 1)
 
+    def test_anthropic_1h_ttl_uses_higher_default_thresholds_than_5m(self):
+        from unittest.mock import patch
+        import toolrecall.config as tr_cfg
+
+        os.environ["TOOLRECALL_WORKING_SET_CONFIG"] = str(self.tmp / "missing_ws.json")
+        cfg_5m = ws_policy._load_ws_config(is_anthropic=True, is_1h_ttl=False)
+        cfg_1h = ws_policy._load_ws_config(is_anthropic=True, is_1h_ttl=True)
+        self.assertEqual(
+            (cfg_5m["trigger_tokens"], cfg_5m["target_tokens"], cfg_5m["min_batch_tokens"]),
+            (30_000, 10_000, 15_000),
+        )
+        self.assertEqual(
+            (cfg_1h["trigger_tokens"], cfg_1h["target_tokens"], cfg_1h["min_batch_tokens"]),
+            (60_000, 20_000, 25_000),
+        )
+
+        # ~40k tokens (> 30k 5m trigger, < 60k 1h trigger) across multiple completed turns + 6-msg tail
+        def _mid_payload(cc: dict) -> dict:
+            msgs: list[dict] = [{"role": "user", "content": "Investigate module."}]
+            for idx in range(10):
+                msgs.append(
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": f"tu_{idx}",
+                                "name": "Bash",
+                                "input": {"command": f"pytest test_{idx}.py"},
+                            }
+                        ],
+                    }
+                )
+                msgs.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": f"tu_{idx}",
+                                "content": f"log_{idx}:" + ("x" * 16_000),
+                            }
+                        ],
+                    }
+                )
+            for idx in range(3):
+                msgs.append(
+                    {"role": "assistant", "content": [{"type": "text", "text": f"Ack {idx}"}]}
+                )
+                msgs.append({"role": "user", "content": [{"type": "text", "text": f"Next {idx}"}]})
+            msgs[-1]["content"][0]["cache_control"] = dict(cc)
+            return {
+                "model": "claude-sonnet-4-5",
+                "system": [{"type": "text", "text": "Sys", "cache_control": dict(cc)}],
+                "messages": msgs,
+            }
+
+        with patch.object(tr_cfg, "DEFAULT_PATHS", []):
+            raw_1h = json.dumps(_mid_payload({"type": "ephemeral", "ttl": "1h"})).encode("utf-8")
+            out_1h, st_1h = proxy_mod._maybe_working_set_body(raw_1h)
+            self.assertIsNone(st_1h)
+            self.assertEqual(out_1h, raw_1h)
+
+            raw_5m = json.dumps(_mid_payload({"type": "ephemeral"})).encode("utf-8")
+            out_5m, st_5m = proxy_mod._maybe_working_set_body(raw_5m)
+            self.assertIsNotNone(st_5m)
+            assert st_5m is not None
+            self.assertEqual(st_5m["cache_ttl"], "5m")
+            self.assertGreater(st_5m["evicted_messages"], 0)
+            self.assertLess(len(out_5m), len(raw_5m))
+
+            # Explicit working_set.json overrides must still take precedence over 1h defaults
+            self.cfg_path.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "trigger_tokens": 12_000,
+                        "target_tokens": 4_000,
+                        "min_batch_tokens": 5_000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.environ["TOOLRECALL_WORKING_SET_CONFIG"] = str(self.cfg_path)
+            cfg_override = ws_policy._load_ws_config(is_anthropic=True, is_1h_ttl=True)
+            self.assertEqual(cfg_override["trigger_tokens"], 12_000)
+
+    def test_default_evict_dir_and_auto_pruning_on_wave(self):
+        import time as _time
+        from unittest.mock import patch
+        import toolrecall.config as tr_cfg
+
+        os.environ.pop("TOOLRECALL_DATA_DIR", None)
+        # state.json sits inside self.tmp -> default evict_dir resolves to self.tmp / "ws_evicted"
+        evict_dir = self.tmp / "ws_evicted"
+        evict_dir.mkdir(parents=True, exist_ok=True)
+        expired_blob = evict_dir / "0123456789abcdef.txt"
+        expired_blob.write_text("stale archived payload", encoding="utf-8")
+        old_ts = _time.time() - 10 * 86400
+        os.utime(expired_blob, (old_ts, old_ts))
+        unrelated = evict_dir / "readme.txt"
+        unrelated.write_text("keep unrelated", encoding="utf-8")
+
+        with patch.object(tr_cfg, "DEFAULT_PATHS", []):
+            raw = json.dumps(_anthropic_payload()).encode("utf-8")
+            _, stats = proxy_mod._maybe_working_set_body(raw)
+        self.assertIsNotNone(stats)
+        self.assertFalse(expired_blob.exists())
+        self.assertTrue(unrelated.exists())
+        blobs = [p for p in evict_dir.iterdir() if ws._BLOB_FILENAME_RE.match(p.name)]
+        self.assertGreaterEqual(len(blobs), 1)
+
+    def test_decisions_log_rotation_caps_file_size(self):
+        from unittest.mock import patch
+
+        dec_path = Path(os.environ["TOOLRECALL_WORKING_SET_DECISIONS"])
+        with (
+            patch.object(ws_policy, "_DECISIONS_MAX_BYTES", 180),
+            patch.object(ws_policy, "_DECISIONS_KEEP_LINES", 3),
+        ):
+            for i in range(10):
+                ws_policy._log_decision(None, f"refusal_{i}_" + ("z" * 40))
+        lines = [ln for ln in dec_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertLessEqual(len(lines), 3)
+        parsed = [json.loads(ln) for ln in lines]
+        self.assertIn("refusal_9_", parsed[-1]["reason"])
+
 
 class _AnthropicUpstream(http.server.BaseHTTPRequestHandler):
     last_body: bytes | None = None
@@ -232,7 +377,14 @@ class TestProxyWorkingSetHTTP(unittest.TestCase):
         cls._usage_dir = tempfile.mkdtemp(prefix="tr_proxy_ws_usage_")
         proxy_mod._USAGE_LOG_PATH = os.path.join(cls._usage_dir, "proxy_usage.csv")
         cls._orig_allowed = proxy_mod._host_allowed
-        proxy_mod._host_allowed = lambda h: h.startswith("api.anthropic.com")
+        proxy_mod._host_allowed = lambda h: (
+            h.split(":", 1)[0]
+            in (
+                "api.anthropic.com",
+                "api.openai.com",
+                "openrouter.ai",
+            )
+        )
         cls.upstream = http.server.HTTPServer(("127.0.0.1", 0), _AnthropicUpstream)
         threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
         cls._orig_connect = http.client.HTTPSConnection.connect
@@ -626,6 +778,145 @@ class TestProxyWorkingSetHTTP(unittest.TestCase):
         self.assertEqual([m for m, _ in mb], [4, 6])
         self.assertIn("Boundary alpha", env_a2["messages"][4]["content"][0]["text"])
         self.assertIn("Boundary beta", env_b2["messages"][4]["content"][0]["text"])
+
+    def test_openai_openrouter_hermes_roundtrip_and_auto_provider_defaults(self):
+        cfg_file = Path(os.environ["TOOLRECALL_WORKING_SET_CONFIG"])
+        cfg_file.unlink(missing_ok=True)
+        oai_defaults = ws_policy._load_ws_config(is_anthropic=False)
+        self.assertEqual(
+            (
+                oai_defaults["trigger_tokens"],
+                oai_defaults["target_tokens"],
+                oai_defaults["min_batch_tokens"],
+            ),
+            (60_000, 20_000, 25_000),
+        )
+        anth_defaults = ws_policy._load_ws_config(is_anthropic=True)
+        self.assertEqual(
+            (
+                anth_defaults["trigger_tokens"],
+                anth_defaults["target_tokens"],
+                anth_defaults["min_batch_tokens"],
+            ),
+            (30_000, 10_000, 15_000),
+        )
+
+        # Minimal JSON inherits provider defaults; explicit overrides win
+        cfg_file.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        self.assertEqual(ws_policy._load_ws_config(is_anthropic=True)["trigger_tokens"], 30_000)
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "trigger_tokens": 1_200,
+                    "target_tokens": 300,
+                    "min_batch_tokens": 400,
+                    "cache_ratio": 0.10,
+                    "protect_last": 2,
+                    "expected_turns": 20,
+                    "evict_ephemeral": True,
+                    "evict_superseded_files": True,
+                    "evict_tool_inputs": True,
+                    "min_ephemeral_chars": 384,
+                    "min_tool_input_chars": 384,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "true"
+        srv = self._start_proxy()
+        big_file = "def hermes_clean():\n    return " + ("h" * 3_200)
+        big_term = "PASSED hermes_test\n" * 160
+        big_cmd = "python3 - << 'EOF'\n" + ("print('hermes')\n" * 60) + "EOF"
+        oai_p1 = {
+            "model": "deepseek/deepseek-v4.1-flash-1017",
+            "messages": [
+                {"role": "system", "content": "You are Hermes."},
+                {"role": "user", "content": "Fix bug."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_r1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": "/repo/h.py"}),
+                            },
+                        },
+                        {
+                            "id": "call_t1",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": json.dumps({"command": big_cmd}),
+                            },
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_r1",
+                    "tool_name": "read_file",
+                    "content": json.dumps({"content": big_file}),
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_t1",
+                    "tool_name": "terminal",
+                    "content": json.dumps({"output": big_term}),
+                },
+                {"role": "assistant", "content": "Done."},
+                {"role": "user", "content": "Next ticket."},
+            ],
+        }
+        headers = {
+            "Host": "openrouter.ai",
+            "Authorization": "Bearer sk-or-test-key",
+        }
+        resp1, _ = self._post(
+            srv.server_port,
+            "/v1/chat/completions",
+            json.dumps(oai_p1).encode("utf-8"),
+            extra_headers=headers,
+        )
+        self.assertEqual(resp1.status, 200)
+        self.assertEqual(_AnthropicUpstream.last_path, "/api/v1/chat/completions")
+        sent1 = json.loads((_AnthropicUpstream.last_body or b"{}").decode("utf-8"))
+        self.assertNotIn("cache_control", sent1)
+        tc_args = json.loads(sent1["messages"][2]["tool_calls"][1]["function"]["arguments"])
+        self.assertIn(ws.POINTER_MARKER, tc_args["command"])
+        self.assertIn(ws.POINTER_MARKER, sent1["messages"][3]["content"])
+        self.assertIn(ws.POINTER_MARKER, sent1["messages"][4]["content"])
+
+        dec = [
+            json.loads(ln)
+            for ln in Path(os.environ["TOOLRECALL_WORKING_SET_DECISIONS"])
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if ln.strip() and '"allowed": true' in ln
+        ]
+        self.assertEqual(dec[-1]["cache_write_ratio"], 1.0)
+        self.assertNotIn("pinned_breakpoint_idx", dec[-1])
+
+        # Resumed unmutated Turn 2 replays identically
+        oai_p2 = copy.deepcopy(oai_p1)
+        oai_p2["messages"].extend(
+            [
+                {"role": "assistant", "content": "Looking."},
+                {"role": "user", "content": "Go on."},
+            ]
+        )
+        self._post(
+            srv.server_port,
+            "/v1/chat/completions",
+            json.dumps(oai_p2).encode("utf-8"),
+            extra_headers=headers,
+        )
+        sent2 = json.loads((_AnthropicUpstream.last_body or b"{}").decode("utf-8"))
+        self.assertEqual(sent2["messages"][: len(oai_p1["messages"])], sent1["messages"])
 
 
 if __name__ == "__main__":

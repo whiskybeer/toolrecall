@@ -28,7 +28,7 @@ The package-default config shipped with ToolRecall. Located at `toolrecall/confi
 | `[sources.memory]` | Agent memory indexing | `enabled` |
 | `[docs]` | Knowledge DB (FTS) index freshness + compaction | `index_ttl` (seconds, default `86400`, `0` = never auto-refresh; env `TOOLRECALL_DOCS_INDEX_TTL`); auto-compact: `compact` (default `true`), `compact_ratio` (default `5.0` — FTS must exceed content × 5), `compact_min_fts_mb` (default `50` — and exceed 50 MB absolute), `compact_vacuum` (default `true`; `false` = rebuild FTS only, file shrinks at the next VACUUM). Env: `TOOLRECALL_DOCS_COMPACT`, `TOOLRECALL_DOCS_COMPACT_RATIO`, `TOOLRECALL_DOCS_COMPACT_MIN_FTS_MB`, `TOOLRECALL_DOCS_COMPACT_VACUUM` |
 | `[recall]` | Recall Tier (lossless-recoverable eviction) | `enabled` (opt-in, default `false`), `summarizer` (Phase 2) |
-| `[forward_proxy]` | Forward proxy port, request-body dedup + sampling policy | `port` via `TOOLRECALL_FORWARD_PORT` env; `dedup` (default `false`) = stub duplicate large text blocks in message-carrying POST bodies before billing (env `TOOLRECALL_FORWARD_DEDUP`); `bypass_sampled` (default `false`) = bypass cache for requests with explicit `temperature > 0` (env `TOOLRECALL_FORWARD_BYPASS_SAMPLED`, per-request headers `X-ToolRecall-Bypass-Sampled` / `X-ToolRecall-Cache-Sampled`). Off by default: the proxy caches byte-identical requests transparently unless you opt in. |
+| `[forward_proxy]` | Forward proxy port, working-set eviction, request-body dedup + sampling policy | `port` via `TOOLRECALL_FORWARD_PORT` env; `working_set` (default `true`) = lossless batched eviction of old tool results & bulky tool-call inputs once long sessions cross provider/TTL thresholds (`TOOLRECALL_FORWARD_WORKING_SET`, opt-out via `false` or header `X-ToolRecall-No-Working-Set: 1`); `dedup` (default `false`) = stub duplicate large text blocks in message-carrying POST bodies before billing (env `TOOLRECALL_FORWARD_DEDUP`); `bypass_sampled` (default `false`) = bypass cache for requests with explicit `temperature > 0` (env `TOOLRECALL_FORWARD_BYPASS_SAMPLED`, per-request headers `X-ToolRecall-Bypass-Sampled` / `X-ToolRecall-Cache-Sampled`). Request dedup and sampled-bypass stay off by default; only `working_set` and `stabilize_prefix` run by default. |
 
 ### Config Loading Priority
 
@@ -148,6 +148,7 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_DELTA_MIN_SAVING_RATIO` | `cache.delta_min_saving_ratio` | `TOOLRECALL_DELTA_MIN_SAVING_RATIO=0.5` |
 | `TOOLRECALL_FAILURE_LEDGER` | `cache.failure_ledger` | `TOOLRECALL_FAILURE_LEDGER=1` (cross-agent failure ledger, default `true`) |
 | `TOOLRECALL_POST_COMPACTION_WINDOW` | `tracker.post_compaction_window` | `TOOLRECALL_POST_COMPACTION_WINDOW=10` |
+| `TOOLRECALL_FORWARD_WORKING_SET` | `forward_proxy.working_set` | `TOOLRECALL_FORWARD_WORKING_SET=0` (batched lossless proxy eviction, **default `true`**; opt out via `0`/`false`) |
 | `TOOLRECALL_STABILIZE_PREFIX` | `forward_proxy.stabilize_prefix` | `TOOLRECALL_STABILIZE_PREFIX=1` (wire prefix stabilization, default `true`) |
 | `TOOLRECALL_EGRESS_MODE` | `security.egress_mode` | `TOOLRECALL_EGRESS_MODE=block` (`off|warn|redact|block`, default `off`) |
 | `TOOLRECALL_EGRESS_ALLOW_RULES` | `security.egress_allow_rules` | `TOOLRECALL_EGRESS_ALLOW_RULES=slack_token` |
@@ -178,6 +179,9 @@ These are read directly by the code and have no `config.toml` key.
 | `TOOLRECALL_NETWORK_TLS_INSECURE` | Client side of the shared network daemon: **disable server certificate verification** (loopback testing only; prints a warning) |
 | `TOOLRECALL_API_TTL` | TTL in seconds stored with forward-proxy API cache rows (default `300`) |
 | `TOOLRECALL_FORWARD_BIND_ATTEMPTS` / `TOOLRECALL_FORWARD_BIND_DELAY` | Forward-proxy bind retries (default `10` attempts, `1.5` s apart) |
+| `TOOLRECALL_WORKING_SET_CONFIG` | Optional JSON overrides file for forward-proxy Working Set thresholds (default `~/.toolrecall/working_set.json`, or under `TOOLRECALL_DATA_DIR`) |
+| `TOOLRECALL_WORKING_SET_DECISIONS` | Working Set per-turn allow/refusal audit JSONL (default `~/.toolrecall/working_set_decisions.jsonl`, or under `TOOLRECALL_DATA_DIR`) |
+| `TOOLRECALL_WORKING_SET_STATE` | Sticky Working Set evicted keys and per-conversation Anthropic pin state JSON (default `~/.toolrecall/working_set_state.json`, or under `TOOLRECALL_DATA_DIR`) |
 | `TOOLRECALL_PROXY_USAGE_CSV` | Path of the proxy usage CSV that `trend` reads |
 | `TOOLRECALL_PROXY_TARGET` | Agent config file that `toolrecall proxy attach` edits (otherwise `$AGENT_HOME/config.yaml`, then `~/.hermes/config.yaml`) |
 | `TOOLRECALL_BRIDGE_STUB` | `0` turns off unchanged-file stubs in the MCP bridge (default on) |

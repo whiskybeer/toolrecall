@@ -6,7 +6,7 @@ Arms evaluated in one isolated, non-double-measuring harness:
   - ``isolation``     : Exploration Isolation rule (delegate_task >=5-8 non-edit bursts)
   - ``spill``         : Write-time head+tail spill (>4 KB) + lossless recall_get
   - ``compact_spill`` : Write-time semantic/AST compact (toolrecall.compact) + spill fallback
-  - ``working_set``   : Retroactive clean file/skill eviction (hermes-working-set plugin)
+  - ``working_set``   : Lossless proxy working-set eviction (``[forward_proxy] working_set = true``)
   - ``combined``      : Exploration Isolation + Compact->Spill
   - ``all_stacked``   : Optional full stack (Exploration Isolation + Compact->Spill + Working-Set)
 
@@ -180,12 +180,7 @@ def prepare_factorial_arm_env(
 
     resolved_model = model or os.environ.get("TOOLRECALL_AB_MODEL") or base_ab.DEFAULT_LIVE_MODEL
     proxy_base_url = f"http://127.0.0.1:{port}/v1"
-    engine_name = "hermes-working-set" if spec["working_set"] else "compressor"
-    enabled_plugins: list[str] = []
-    if spec["spill_enabled"]:
-        enabled_plugins.append("toolrecall-spill")
-    if spec["working_set"]:
-        enabled_plugins.append("hermes-working-set")
+    enabled_plugins: list[str] = ["toolrecall-spill"] if spec["spill_enabled"] else []
 
     hermes_cfg_path = agent_home / "config.yaml"
     cfg_lines = [
@@ -199,7 +194,7 @@ def prepare_factorial_arm_env(
         "agent:",
         "  max_turns: 100",
         "context:",
-        f"  engine: {json.dumps(engine_name)}",
+        '  engine: "compressor"',
         "plugins:",
         "  enabled:" + ("" if enabled_plugins else " []"),
     ]
@@ -214,6 +209,8 @@ def prepare_factorial_arm_env(
     state_db = agent_home / "state.db"
     ws_cfg_path = tr_data / "working_set.json"
     ws_decisions_path = tr_data / "working_set_decisions.jsonl"
+    ws_state_path = tr_data / "working_set_state.json"
+    ws_evict_dir = tr_data / "ws_evicted"
     toml_path = tr_cfg_dir / "toolrecall.toml"
 
     if spec["spill_enabled"]:
@@ -246,16 +243,6 @@ def prepare_factorial_arm_env(
         )
         spill_plugin_staged = True
 
-    ws_plugin_src = REPO_ROOT / "plugins" / "hermes-working-set"
-    ws_plugin_staged = False
-    if spec["working_set"] and ws_plugin_src.is_dir():
-        shutil.copytree(
-            ws_plugin_src,
-            agent_home / "plugins" / "hermes-working-set",
-            dirs_exist_ok=True,
-        )
-        ws_plugin_staged = True
-
     base_ab._write_text(
         ws_cfg_path,
         json.dumps(
@@ -266,6 +253,7 @@ def prepare_factorial_arm_env(
                 "cache_ratio": 0.36,
                 "protect_last": 2,
                 "expected_turns": 1,
+                "evict_dir": str(ws_evict_dir),
             },
             indent=2,
         )
@@ -285,6 +273,7 @@ def prepare_factorial_arm_env(
                 "",
                 "[forward_proxy]",
                 f"port = {port}",
+                f"working_set = {'true' if spec['working_set'] else 'false'}",
                 "dedup = false",
                 "",
                 "[update]",
@@ -316,6 +305,7 @@ def prepare_factorial_arm_env(
         "TOOLRECALL_SPILL_COMPACT": "true" if spec["spill_compact"] else "false",
         "TOOLRECALL_WORKING_SET_CONFIG": str(ws_cfg_path),
         "TOOLRECALL_WORKING_SET_DECISIONS": str(ws_decisions_path),
+        "TOOLRECALL_WORKING_SET_STATE": str(ws_state_path),
         "TOOLRECALL_NO_AUTOSTART": "1",
         "TOOLRECALL_UPDATE_CHECK": "0",
         "TOOLRECALL_HERMETIC": "1",
@@ -325,6 +315,7 @@ def prepare_factorial_arm_env(
         **env,
         "HOME": str(tr_home),
         "PYTHONPATH": str(REPO_ROOT),
+        "TOOLRECALL_FORWARD_WORKING_SET": "true" if spec["working_set"] else "false",
     }
     assert_factorial_hermetic_isolation(env, port)
     assert_factorial_hermetic_isolation(daemon_env, port)
@@ -346,9 +337,9 @@ def prepare_factorial_arm_env(
         "state_db": state_db,
         "model": resolved_model,
         "spill_plugin_staged": spill_plugin_staged,
-        "ws_plugin_staged": ws_plugin_staged,
         "ws_cfg_path": ws_cfg_path,
         "ws_decisions_path": ws_decisions_path,
+        "ws_state_path": ws_state_path,
         "env": env,
         "daemon_env": daemon_env,
     }
@@ -494,8 +485,6 @@ def _run_live_hermes_factorial(
     spec = arm_ctx["spec"]
     if spec["spill_enabled"] and not arm_ctx.get("spill_plugin_staged"):
         raise RuntimeError(f"Arm {arm_ctx['arm']} requires plugins/hermes-toolrecall-spill")
-    if spec["working_set"] and not arm_ctx.get("ws_plugin_staged"):
-        raise RuntimeError(f"Arm {arm_ctx['arm']} requires plugins/hermes-working-set")
 
     assert_factorial_hermetic_isolation(arm_ctx["env"], int(arm_ctx["proxy_port"]))
     resolved_model = str(arm_ctx.get("model") or base_ab.DEFAULT_LIVE_MODEL)

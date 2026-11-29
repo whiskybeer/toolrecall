@@ -549,6 +549,7 @@ def prepare_commit0_arm_env(
                     "",
                     "[forward_proxy]",
                     f"port = {port}",
+                    f"working_set = {'true' if tr_enabled else 'false'}",
                     f"dedup = {'true' if tr_enabled else 'false'}",
                     'canonicalize_default = "hermes"'
                     if tr_enabled
@@ -594,6 +595,7 @@ def prepare_commit0_arm_env(
             **common_env,
             "HOME": str(tr_home),
             "PYTHONPATH": str(REPO_ROOT),
+            "TOOLRECALL_FORWARD_WORKING_SET": "true" if tr_enabled else "false",
             "TOOLRECALL_FORWARD_DEDUP": "true" if tr_enabled else "false",
             "TOOLRECALL_DEDUP_PROTECT_LAST": "0",
             "TOOLRECALL_DEDUP_MIN_CHARS": "800",

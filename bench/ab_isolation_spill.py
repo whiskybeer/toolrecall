@@ -444,6 +444,7 @@ def prepare_arm_env(
                 "",
                 "[forward_proxy]",
                 f"port = {port}",
+                "working_set = false",
                 "dedup = false",
                 "",
                 "[update]",
@@ -480,6 +481,7 @@ def prepare_arm_env(
         **env,
         "HOME": str(tr_home),
         "PYTHONPATH": str(REPO_ROOT),
+        "TOOLRECALL_FORWARD_WORKING_SET": "false",
     }
     assert_hermetic_isolation(env, port)
     assert_hermetic_isolation(daemon_env, port)

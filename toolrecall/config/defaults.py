@@ -106,7 +106,7 @@ ENV_MAP = {
     # Forward-proxy request-body dedup (opt-in — proxy.py _maybe_dedup_body).
     # Default OFF: the proxy never rewrites request bodies silently.
     "TOOLRECALL_FORWARD_DEDUP": ("forward_proxy", "dedup"),
-    # Forward-proxy lossless working-set eviction (opt-in — default OFF).
+    # Forward-proxy lossless working-set eviction (default ON; opt-out via working_set = false).
     "TOOLRECALL_FORWARD_WORKING_SET": ("forward_proxy", "working_set"),
     # Forward-proxy default canonicalization profile (proxy.py
     # _canonicalize_default). '' = header opt-in only; e.g. "hermes" applies
@@ -166,6 +166,7 @@ def _apply_env_overrides(config: dict) -> dict:
             "coalescing",
             "circuit_breaker",
             "dedup",
+            "working_set",
             "allow_symlink_escapes",
             "compact",
             "compact_vacuum",

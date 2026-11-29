@@ -2,28 +2,15 @@
 
 from __future__ import annotations
 
-import copy
-import importlib.util
 import json
 import sqlite3
 import sys
-import types
 from pathlib import Path
-
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bench import replay_working_set_db as replay  # noqa: E402
 from toolrecall import dedup, working_set as ws  # noqa: E402
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def test_working_set_vendor_core_byte_identical():
-    src = (REPO_ROOT / "toolrecall" / "working_set.py").read_bytes()
-    vendored = (REPO_ROOT / "plugins" / "hermes-working-set" / "_working_set_core.py").read_bytes()
-    assert src == vendored
 
 
 def test_native_hermes_read_file_resolution_and_ephemeral_eviction(tmp_path: Path):
@@ -141,102 +128,6 @@ def test_native_hermes_read_file_resolution_and_ephemeral_eviction(tmp_path: Pat
     # Idempotency: re-running find_file_bodies finds zero evictable bodies on already-evicted msgs
     cands_after = ws.find_file_bodies(new_msgs, clean_paths={"/repo/a.py"}, evict_ephemeral=True)
     assert [c for c in cands_after if c.clean] == []
-
-
-def test_working_set_plugin_in_process_read_write_tracking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    fake_agent = types.ModuleType("agent")
-    fake_cc = types.ModuleType("agent.context_compressor")
-    fake_ce = types.ModuleType("agent.context_engine")
-
-    class _DummyCompressor:
-        def __init__(self, model: str = "") -> None:
-            self.model = model
-
-    fake_cc.ContextCompressor = _DummyCompressor  # type: ignore[attr-defined]
-    fake_ce.ContextEngine = object  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "agent", fake_agent)
-    monkeypatch.setitem(sys.modules, "agent.context_compressor", fake_cc)
-    monkeypatch.setitem(sys.modules, "agent.context_engine", fake_ce)
-
-    cfg_path = tmp_path / "ws.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "enabled": True,
-                "trigger_tokens": 3_000,
-                "target_tokens": 1_000,
-                "min_batch_tokens": 2_000,
-                "cache_ratio": 0.10,
-                "expected_turns": 10,
-                "protect_last": 1,
-                "evict_ephemeral": True,
-                "evict_dir": str(tmp_path / "evict_out"),
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("TOOLRECALL_WORKING_SET_CONFIG", str(cfg_path))
-    monkeypatch.setenv("TOOLRECALL_WORKING_SET_DECISIONS", str(tmp_path / "decisions.jsonl"))
-    monkeypatch.setenv("TOOLRECALL_TRANSPORT", str(tmp_path / "nonexistent.sock"))
-
-    plugin_dir = REPO_ROOT / "plugins" / "hermes-working-set"
-    spec = importlib.util.spec_from_file_location(
-        "hermes_ws_ext_test",
-        plugin_dir / "__init__.py",
-        submodule_search_locations=[str(plugin_dir)],
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_ws_ext_test"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        hooks: list[tuple[str, object]] = []
-
-        class _Ctx:
-            def register_context_engine(self, eng: object) -> None:
-                self.eng = eng
-
-            def register_hook(self, name: str, fn: object) -> None:
-                hooks.append((name, fn))
-
-        ctx = _Ctx()
-        mod.register(ctx)
-        assert any(name == "transform_tool_result" for name, _ in hooks)
-        eng = ctx.eng
-        assert isinstance(eng, _DummyCompressor)
-
-        eng.on_tool_result("read_file", {"path": "/repo/clean.py"}, "ok")
-        eng.on_tool_result("read_file", {"path": "/repo/edited.py"}, "ok")
-        eng.on_tool_result("patch", {"path": "/repo/edited.py"}, "ok")
-        assert "/repo/clean.py" in eng._clean
-        assert "/repo/edited.py" not in eng._clean
-
-        req = [
-            {"role": "system", "content": "sys"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "c1",
-                        "function": {"name": "read_file", "arguments": '{"path":"/repo/clean.py"}'},
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "c1",
-                "content": json.dumps({"content": "a" * 16_000}),
-            },
-            {"role": "user", "content": "hi"},
-        ]
-        out = eng.select_context(req)
-        assert out is not None
-        assert ws.POINTER_MARKER in out[2]["content"]
-    finally:
-        sys.modules.pop("hermes_ws_ext_test", None)
 
 
 def test_chunk_dedup_on_hermes_line_numbered_json():
@@ -536,108 +427,6 @@ def test_superseded_files_patch_results_and_tool_calls_accounting(tmp_path: Path
     assert "/repo/mod.py [ok]" in out[4]["content"]
     assert json.loads(out[6]["content"])["content"] == post_edit
     assert any(p.read_text(encoding="utf-8") == "+added line\n" * 60 for p in evict_dir.glob("*"))
-
-
-def test_working_set_sticky_persistence_across_turns_and_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    fake_agent = types.ModuleType("agent")
-    fake_cc = types.ModuleType("agent.context_compressor")
-    fake_ce = types.ModuleType("agent.context_engine")
-
-    class _DummyCompressor:
-        def __init__(self, model: str = "") -> None:
-            self.model = model
-
-    fake_cc.ContextCompressor = _DummyCompressor  # type: ignore[attr-defined]
-    fake_ce.ContextEngine = object  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "agent", fake_agent)
-    monkeypatch.setitem(sys.modules, "agent.context_compressor", fake_cc)
-    monkeypatch.setitem(sys.modules, "agent.context_engine", fake_ce)
-
-    cfg_path = tmp_path / "ws.json"
-    decisions_path = tmp_path / "decisions.jsonl"
-    state_path = tmp_path / "state.json"
-    cfg_path.write_text(
-        json.dumps(
-            {
-                "enabled": True,
-                "trigger_tokens": 2_000,
-                "target_tokens": 500,
-                "min_batch_tokens": 1_000,
-                "cache_ratio": 0.10,
-                "expected_turns": 20,
-                "protect_last": 2,
-                "evict_ephemeral": True,
-                "evict_superseded_files": True,
-                "min_ephemeral_chars": 384,
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("TOOLRECALL_WORKING_SET_CONFIG", str(cfg_path))
-    monkeypatch.setenv("TOOLRECALL_WORKING_SET_DECISIONS", str(decisions_path))
-    monkeypatch.setenv("TOOLRECALL_WORKING_SET_STATE", str(state_path))
-    monkeypatch.setenv("TOOLRECALL_TRANSPORT", str(tmp_path / "nonexistent.sock"))
-
-    plugin_dir = REPO_ROOT / "plugins" / "hermes-working-set"
-    spec = importlib.util.spec_from_file_location(
-        "hermes_ws_sticky_test",
-        plugin_dir / "__init__.py",
-        submodule_search_locations=[str(plugin_dir)],
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_ws_sticky_test"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        eng1 = mod.WorkingSetEngine()
-        cloned = copy.deepcopy(eng1)
-        assert cloned.name == "hermes-working-set"
-
-        big_term = "pytest output line\n" * 600
-        canonical = [
-            {"role": "system", "content": "sys"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "c1",
-                        "function": {"name": "terminal", "arguments": '{"command":"pytest"}'},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": "c1", "tool_name": "terminal", "content": big_term},
-            {"role": "user", "content": "Next issue"},
-            {"role": "assistant", "content": "Checking"},
-        ]
-
-        out1 = eng1.select_context(copy.deepcopy(canonical))
-        assert out1 is not None
-        assert ws.POINTER_MARKER in out1[2]["content"]
-        assert state_path.is_file()
-
-        decisions_before = len(decisions_path.read_text(encoding="utf-8").splitlines())
-
-        # Fresh engine (simulating --resume), given UNMUTATED canonical history + 1 new turn
-        eng2 = mod.WorkingSetEngine()
-        canonical_turn2 = canonical + [{"role": "user", "content": "One more question"}]
-        out2 = eng2.select_context(copy.deepcopy(canonical_turn2))
-        assert out2 is not None
-        assert out2[2]["content"] == out1[2]["content"]
-        assert out2[5]["content"] == "One more question"
-
-        # Verify sticky replay incurred zero new eviction events in decisions.jsonl
-        events_after = [
-            json.loads(ln)
-            for ln in decisions_path.read_text(encoding="utf-8").splitlines()
-            if ln.strip()
-        ]
-        assert sum(1 for e in events_after if e.get("allowed") is True) == 1
-        assert len(events_after) >= decisions_before
-    finally:
-        sys.modules.pop("hermes_ws_sticky_test", None)
 
 
 def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
@@ -1043,3 +832,71 @@ def test_plan_eviction_cache_write_ratio_and_prefix_breakpoint_index():
     assert refused.allowed is False
     assert "cache-unprofitable" in refused.reason
     assert "2.00-r" in refused.reason
+
+
+def test_prune_evicted_blobs_age_quota_and_safety(tmp_path: Path):
+    import os
+    import time
+
+    evict_dir = tmp_path / "ws_evicted"
+    evict_dir.mkdir()
+
+    # Valid 16-hex blob archived fresh, plus re-archive refreshes mtime
+    p_keep = Path(ws._archive_evicted_text(evict_dir, "keep-me-payload") or "")
+    assert p_keep.is_file()
+    old_mtime = time.time() - 10 * 86400
+    os.utime(p_keep, (old_mtime, old_mtime))
+    # Re-archiving the same text refreshes mtime so it survives age pruning
+    p_keep2 = Path(ws._archive_evicted_text(evict_dir, "keep-me-payload") or "")
+    assert p_keep2 == p_keep
+    assert p_keep.stat().st_mtime > old_mtime + 8 * 86400
+
+    # Expired 16-hex blob (10 days old)
+    p_old = Path(ws._archive_evicted_text(evict_dir, "expired-blob-payload") or "")
+    os.utime(p_old, (old_mtime, old_mtime))
+
+    # Three newer blobs to exercise count and size quotas
+    b1 = Path(ws._archive_evicted_text(evict_dir, "b1_" + ("a" * 800)) or "")
+    b2 = Path(ws._archive_evicted_text(evict_dir, "b2_" + ("b" * 800)) or "")
+    b3 = Path(ws._archive_evicted_text(evict_dir, "b3_" + ("c" * 800)) or "")
+    now = time.time()
+    os.utime(b1, (now - 300, now - 300))
+    os.utime(b2, (now - 200, now - 200))
+    os.utime(b3, (now - 100, now - 100))
+    os.utime(p_keep, (now - 50, now - 50))
+
+    # Unrelated files, subdirectories, and symlinks must NEVER be touched
+    unrelated = evict_dir / "notes.txt"
+    unrelated.write_text("user notes", encoding="utf-8")
+    subdir = evict_dir / "0123456789abcdef.txt"
+    subdir.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not delete", encoding="utf-8")
+    symlink = evict_dir / "fedcba9876543210.txt"
+    try:
+        symlink.symlink_to(outside)
+    except OSError:
+        symlink = None
+
+    # 1. Age pass drops p_old; max_files=3 drops oldest quota victim b1; max_total_bytes=1000 drops b2
+    res = ws.prune_evicted_blobs(
+        evict_dir,
+        max_age_days=7.0,
+        max_files=3,
+        max_total_bytes=1000,
+        now=now,
+    )
+    assert res["removed_age"] == 1
+    assert not p_old.exists()
+    assert res["removed_quota"] == 2
+    assert not b1.exists()
+    assert not b2.exists()
+    assert b3.exists()
+    assert p_keep.exists()
+    assert res["kept_files"] == 2
+    assert res["kept_bytes"] <= 1000
+    assert unrelated.exists()
+    assert subdir.is_dir()
+    if symlink is not None:
+        assert symlink.is_symlink()
+        assert outside.exists()

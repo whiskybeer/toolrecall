@@ -68,5 +68,5 @@ Measured footprint of the Commit0 `tinydb` + `simpy` continuous-session workload
 ## 4. To Force a True `>200k` Compaction Crossover Test Next
 
 If you want to directly test the **prefix-cache reset crossover** hypothesis, run a workload where the unmodified baseline actually crosses its context ceiling and triggers native auto-compaction:
-- Expand Commit0 from 2 small repos (`tinydb` + `simpy`, ~`70–120` turns) to **4–5 Commit0 libraries** in one continuous session (`networkx`, `python-prompt-toolkit`, `parsel`, `tinydb`, `simpy` — `~250–450+` turns) and enable `hermes-working-set` clean-file eviction (`plugins/hermes-working-set`), **or**
+- Expand Commit0 from 2 small repos (`tinydb` + `simpy`, ~`70–120` turns) to **4–5 Commit0 libraries** in one continuous session (`networkx`, `python-prompt-toolkit`, `parsel`, `tinydb`, `simpy` — `~250–450+` turns) and enable forward-proxy Working Set eviction (`[forward_proxy] working_set = true` / `--working-set`), **or**
 - Run the repo's hot-file repeated-read matrix ([bench/crossover/README.md](../bench/crossover/README.md)).

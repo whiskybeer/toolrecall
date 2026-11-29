@@ -14,7 +14,7 @@ The context tracker works at the **token-count layer** (how many tokens does the
 
 ## Honest Caveats
 
-- **Stateless agents only.** The context tracker requires the agent to own its message loop (Hermes, Cline, ADK). Agents with built-in context management (Claude Code, Cursor) don't benefit from the tracker — they get the forward proxy only.
+- **Context Tracker is for stateless agents; proxy Working Set works across both.** The MCP Context Tracker (`clean`/`dirty` hints) requires the agent to own its message loop (Hermes, Cline, ADK), whereas agents with append-only loops (Claude Code, Cursor) ignore context-drop hints. By contrast, forward-proxy **Working Set Eviction** (**default ON** whenever traffic routes through `:8569`; opt out via `working_set = false` or `X-ToolRecall-No-Working-Set: 1`) operates on the outbound API wire payload and works for **both** OpenAI/OpenRouter agents (`60k/20k/25k`, `1.0×` cache write → ~1-turn payback) and Anthropic/Claude Code (`30k/10k/15k` for `5m` TTL at `1.25×` write, **`60k/20k/25k` for `ttl: "1h"`** at `2.0×` API / `40:1` CLI write so medium sessions aren't taxed before ~40+ turns amortize the rewrite).
 - **Workload-dependent.** Sessions that read the same files repeatedly save the most. A session reading 17 unique files once saves less. The numbers above are from controlled benchmarks on real file pools.
 - **Completion tokens vary.** On some workloads TR produced +150% more completion tokens (the analysis workload). This could offset some savings and is under investigation.
 - **Dollar amounts are from one billing period.** Prices change. The relationships (sending fewer tokens = paying less) are structural.

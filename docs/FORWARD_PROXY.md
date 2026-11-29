@@ -2,16 +2,16 @@
 
 The forward proxy intercepts HTTP requests to LLM providers, caching responses so repeat requests cost zero tokens. On cache hit the provider never receives the request.
 
-**What it saves.** A hit needs a byte-identical request, so savings come from **repeat runs of the same task on unchanged code** (CI, evals), not interactive chat:
+**What it saves.** Request caching needs a byte-identical request, so replay hits come from **repeat runs of the same task on unchanged code** (CI, evals), not interactive chat. For **long single or continuous coding sessions**, **Working Set Eviction** (`[forward_proxy] working_set = true`, **default ON**) shrinks old tool payloads once a session crosses its provider/TTL threshold (`60k` OpenAI/OpenRouter and Anthropic `ttl: "1h"`, `30k` Anthropic `5m`):
 
-| Workload | Saving |
-|----------|--------|
-| Claude Code, identical rerun (5 SWE-bench Lite tasks, Sonnet) | **$0** — every call replayed |
-| Claude Code, cumulative after 2 / 4 runs | **−45% / −72%** |
-| First run of any task | none |
-| Interactive Claude Code session | ~0% |
+| Workload | Mechanism | Impact |
+|----------|-----------|--------|
+| Claude Code, identical rerun (5 SWE-bench Lite tasks, Sonnet) | Response replay (`claude-code` profile) | **$0** on rerun (**−45% / −72%** cumulative after 2 / 4 runs) |
+| First run / short interactive chat (< 30k–60k tokens) | — | none (~0%; Working Set stays inactive below trigger) |
+| Claude Code, long 40-issue session (`sonnet`, measured at `30k`) | Proxy Working Set (default ON) | **−30.1%** peak context, **−21.3%** prompt tokens, **+7.6%** (5m) / **+4.1%** (1h) standard Sonnet API savings (`36/40` vs `35/40` pass; CLI `40:1` 1h accounting `−4.5%` — `ttl: "1h"` now defaults to `60k`) |
+| Hermes / OpenRouter (`deepseek-v4.1-flash`) long session | Proxy Working Set (default ON) | **−42.6%** per-turn cost after eviction (`82.8k → 42.7k` tokens), **1-turn** cache-rewrite payback |
 
-Source: `bench/results/CLAUDE_CODE_INTEGRATIONS_REPORT.md`. Any commit breaks replay in the default `claude-code` profile (git status and recent SHAs are in Claude Code's first prompt); the `claude-code-nogit` profile replays commits that leave the files the run reads untouched (measured −100%, 44/44 calls). Replays repeat failures (`toolrecall replay forget <run>`). The −31% on the 450-turn bugfix workload in [Benchmark](BENCHMARK.md) comes from the Context Tracker, not from this proxy.
+Sources: `bench/results/CLAUDE_CODE_INTEGRATIONS_REPORT.md` and [BENCHMARK_SWEBENCH_SPRINT.md](BENCHMARK_SWEBENCH_SPRINT.md). Any commit breaks replay in the default `claude-code` profile (git status and recent SHAs are in Claude Code's first prompt); the `claude-code-nogit` profile replays commits that leave the files the run reads untouched (measured −100%, 44/44 calls). Replays repeat failures (`toolrecall replay forget <run>`). The −31% on the 450-turn bugfix workload in [Benchmark](BENCHMARK.md) comes from the Context Tracker, not from this proxy.
 
 The proxy's savings are **additive to any provider's prefix caching** — it caches at the request level (identical request body → $0) while prefix caching discounts at the billing level (tokens already seen → lower rate). They work at different layers. No model lock-in.
 
@@ -181,6 +181,10 @@ Compare with file/terminal caching, which only saves input tokens (the output st
 | `TOOLRECALL_FORWARD_PORT` | `8569` | Proxy listen port |
 | `TOOLRECALL_FORWARD_TIMEOUT` | `30` | Upstream request timeout (seconds) |
 | `TOOLRECALL_FORWARD_STREAM_TIMEOUT` | `300` | Streaming request timeout |
+| `TOOLRECALL_FORWARD_WORKING_SET` (or `[forward_proxy] working_set` in `toolrecall.toml`) | `true` | Lossless batched working-set eviction (default ON; set `false`/`0` to disable) — see below |
+| `TOOLRECALL_WORKING_SET_CONFIG` | `~/.toolrecall/working_set.json` (or `$TOOLRECALL_DATA_DIR/working_set.json`) | Optional JSON overrides for Working Set thresholds |
+| `TOOLRECALL_WORKING_SET_DECISIONS` | `~/.toolrecall/working_set_decisions.jsonl` | Working Set per-turn allow/refusal audit log |
+| `TOOLRECALL_WORKING_SET_STATE` | `~/.toolrecall/working_set_state.json` | Sticky eviction keys and per-conversation Anthropic pin state |
 | `TOOLRECALL_FORWARD_DEDUP` (or `[forward_proxy] dedup` in `toolrecall.toml`) | `false` | Request-body dedup — see below |
 | `TOOLRECALL_FORWARD_BYPASS_SAMPLED` (or `[forward_proxy] bypass_sampled`) | `false` | Bypass cache for explicit `temperature > 0` |
 | `TOOLRECALL_IGNORE_GIT_CONTEXT` | `false` | Normalize agent-injected git status / user email for cross-commit replay |
@@ -212,6 +216,26 @@ provider just never bills for the copies after the first.
 - **Per-tool attribution:** Run `toolrecall dedup-stats` to view which tools'
   outputs are being stubbed and the breakdown of saved tokens per tool. See
   [CLI Reference](CLI.md#toolrecall-dedup-stats).
+
+## Working Set Eviction (default ON)
+
+In plain English: once a long coding session grows past its provider/TTL threshold, Working Set takes out old finished tool outputs, superseded file reads, and bulky past tool-call inputs and replaces them with compact pointers—while keeping recent turns intact and respecting prompt-cache economics.
+
+- **Default ON; opt-out any time:** Active automatically whenever traffic routes through `:8569`. Disable globally with `[forward_proxy] working_set = false` in `~/.config/toolrecall/toolrecall.toml` (or `TOOLRECALL_FORWARD_WORKING_SET=0`), or opt out per request with header `X-ToolRecall-No-Working-Set: 1`. Any parse/policy error fails open and forwards the original payload unchanged.
+- **Scope & sticky replay:** Handles both OpenAI `/chat/completions` (OpenRouter, Hermes, etc.) and Anthropic `/messages` (Claude Code). Evicted keys persist in `TOOLRECALL_WORKING_SET_STATE` so earlier waves stay trimmed cleanly on every subsequent turn.
+- **What stays untouched:** The newest tail (`protect_last=6` turns by default), `thinking` / `redacted_thinking` blocks and signatures, active file paths/tool names, and any block under the character minimum (`min_ephemeral_chars=384`, `min_tool_input_chars=384`).
+- **Auto-selected provider & TTL thresholds:**
+
+| Provider / Cache Tier | Trigger (`resident`) | Target | Min Batch | Cache-Write Ratio | Why this threshold |
+|---|---:|---:|---:|---:|---|
+| **OpenAI / OpenRouter** (`/chat/completions`) | `60,000` | `20,000` | `25,000` | `1.0×` | No extra cache-write penalty; waves pay back in ~1 turn (`-42.6%` per-turn cost from Turn 77 onward on Hermes/OpenRouter). |
+| **Anthropic `5m` TTL** (`/messages`, default ephemeral) | `30,000` | `10,000` | `15,000` | `1.25×` | Short chats stay untouched; at `1.25×` write vs `0.1×` read, `~12–20` post-wave turns recoup the write (`+7.6%` net savings over 40 issues). |
+| **Anthropic `ttl: "1h"`** (`/messages` with 1-hour cache) | `60,000` | `20,000` | `25,000` | `2.0×` (API) / `40:1` (CLI) | **Why `60k` instead of `30k`:** 1-hour cache writes cost `2.0×` base input at API list rates (`20:1` write:read) — and up to `40:1` under Claude Code CLI subscription accounting — so firing at `30k` resident (~`85k` real prompt tokens) risks taxing medium sessions that finish in `< 40` turns before the saved reads amortize the write. Waiting until `60k` resident (~`115k–130k` real prompt tokens) keeps short and medium Claude Code sessions untouched and fires larger, higher-leverage cuts before native compaction or the `200k` tier. |
+
+- **Anthropic 4-slot pinned breakpoints:** Repurposes Claude Code's redundant 4th cache-control slot (`messages[-2]`) to pin the prior-wave boundary (`pin_anthropic_breakpoint=true`) and isolates per-conversation pins via `__ws_pin__:` state keys in `TOOLRECALL_WORKING_SET_STATE` so concurrent interactive Claude tabs never overwrite each other.
+- **Automatic blob archiving & disk pruning:** Archived verbatim bodies default to `~/.toolrecall/ws_evicted/` (or `$TOOLRECALL_DATA_DIR/ws_evicted`) as `<16-hex>.txt` files, automatically refreshed on re-hit and pruned (max once every 300s) past **`7` days**, **`50 MB` total**, or **`2,000` files** (oldest first; configurable via `evict_max_age_days`, `evict_max_total_mb`, `evict_max_files` in `working_set.json`; unrelated files, subdirectories, and symlinks are never touched). Sticky state caps non-pin entries at `4,000` (`64` active session pins), and `working_set_decisions.jsonl` rotates at `2 MB` keeping the latest `2,000` lines.
+- **Telemetry & overrides:** Optional JSON overrides via `TOOLRECALL_WORKING_SET_CONFIG` (`~/.toolrecall/working_set.json`), per-turn allow/refusal decisions in `TOOLRECALL_WORKING_SET_DECISIONS` (`working_set_decisions.jsonl`).
+- **Measured:** **−30.1%** peak context, **−21.3%** prompt tokens, **+7.6%** (5m) / **+4.1%** (1h) standard Sonnet API savings across a 40-issue Claude Code sprint (`36/40` vs `35/40`, `0` re-opens; CLI `40:1` 1h accounting `−4.5%` at the older `30k` threshold); **−42.6%** per-turn cost after cleanup with **1-turn** payback on Hermes/OpenRouter ([BENCHMARK_SWEBENCH_SPRINT.md](BENCHMARK_SWEBENCH_SPRINT.md)).
 
 ## Stochastic Sampling Policy (opt-in)
 

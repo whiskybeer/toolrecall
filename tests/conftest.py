@@ -236,6 +236,11 @@ def _isolated_toolrecall_env(monkeypatch, tmp_path, request):
     """
     for var in ("TOOLRECALL_CACHE_DB", "TOOLRECALL_KNOWLEDGE_DB", "BENCH_DB_PATH"):
         monkeypatch.setenv(var, str(tmp_path / "hermetic.db"))
+    monkeypatch.setenv("TOOLRECALL_WORKING_SET_CONFIG", str(tmp_path / "working_set.json"))
+    monkeypatch.setenv(
+        "TOOLRECALL_WORKING_SET_DECISIONS", str(tmp_path / "working_set_decisions.jsonl")
+    )
+    monkeypatch.setenv("TOOLRECALL_WORKING_SET_STATE", str(tmp_path / "working_set_state.json"))
     monkeypatch.setenv("TOOLRECALL_DOCS_INDEX_TTL", "0")
     # Auto-updater: disabled by default in tests (same rationale as the docs
     # refresh — a check_for_update() fired from main() under test would hit

@@ -531,10 +531,12 @@ def test_hermes_working_set_sprint_staging(tmp_path: Path):
         hermes_working_set=True,
     )
     assert base["ws_on"] is False
-    assert base["ws_plugin_staged"] is False
+    assert "ws_plugin_staged" not in base
     base_cfg_txt = Path(base["hermes_config"]).read_text(encoding="utf-8")
     assert 'engine: "compressor"' in base_cfg_txt
     assert "enabled: []" in base_cfg_txt
+    assert base["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "false"
+    assert "working_set = false" in Path(base["toolrecall_config"]).read_text(encoding="utf-8")
     assert json.loads(Path(base["ws_cfg_path"]).read_text(encoding="utf-8")) == {"enabled": False}
 
     comp = sprint.prepare_sprint_arm_env(
@@ -548,12 +550,13 @@ def test_hermes_working_set_sprint_staging(tmp_path: Path):
         hermes_working_set=True,
     )
     assert comp["ws_on"] is True
-    assert comp["ws_plugin_staged"] is True
-    assert (comp["agent_home"] / "plugins" / "hermes-working-set" / "__init__.py").is_file()
+    assert "ws_plugin_staged" not in comp
+    assert not (comp["agent_home"] / "plugins" / "hermes-working-set").exists()
     comp_cfg_txt = Path(comp["hermes_config"]).read_text(encoding="utf-8")
-    assert 'engine: "hermes-working-set"' in comp_cfg_txt
+    assert 'engine: "compressor"' in comp_cfg_txt
     assert '"toolrecall-spill"' in comp_cfg_txt
-    assert '"hermes-working-set"' in comp_cfg_txt
+    assert comp["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
+    assert "working_set = true" in Path(comp["toolrecall_config"]).read_text(encoding="utf-8")
     ws_cfg = json.loads(Path(comp["ws_cfg_path"]).read_text(encoding="utf-8"))
     assert ws_cfg["enabled"] is True
     assert ws_cfg["trigger_tokens"] == 60_000
@@ -561,10 +564,71 @@ def test_hermes_working_set_sprint_staging(tmp_path: Path):
     assert ws_cfg["min_batch_tokens"] == 25_000
     assert ws_cfg["evict_ephemeral"] is True
     assert ws_cfg["evict_superseded_files"] is True
+    assert ws_cfg["evict_tool_inputs"] is True
     assert ws_cfg["min_ephemeral_chars"] == 384
     assert comp["env"]["TOOLRECALL_WORKING_SET_CONFIG"] == str(comp["ws_cfg_path"])
     assert comp["env"]["TOOLRECALL_WORKING_SET_DECISIONS"] == str(comp["ws_decisions_path"])
     assert comp["env"]["TOOLRECALL_WORKING_SET_STATE"] == str(comp["ws_state_path"])
+
+    # Verify unified --working-set flag enables proxy WS for both Hermes and Claude
+    swe_dir = tmp_path / "swe_unified"
+    repo_dir = swe_dir / "django"
+    repo_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.invalid"], cwd=str(repo_dir), check=True
+    )
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo_dir), check=True)
+    (repo_dir / "m.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "m.py"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_dir), check=True)
+    sha = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True
+    ).strip()
+    inst = swe_dir / "inst" / "django__django-90009"
+    inst.mkdir(parents=True)
+    (inst / "base_commit").write_text(sha + "\n", encoding="utf-8")
+    (inst / "problem_statement").write_text("Fix", encoding="utf-8")
+    (inst / "labels.json").write_text('{"f2p": ["t"], "p2p": []}', encoding="utf-8")
+    (swe_dir / "grade_dj.py").write_text("print('f2p=0 p2p=0')\n", encoding="utf-8")
+
+    rc = sprint.main(
+        [
+            "--agents",
+            "hermes,claude",
+            "--arms",
+            "continuous_compact",
+            "--issues",
+            "1",
+            "--dry-run",
+            "--working-set",
+            "--swe-dir",
+            str(swe_dir),
+            "--out-dir",
+            str(tmp_path / "unified_out"),
+        ]
+    )
+    assert rc == 0
+    assert (
+        tmp_path
+        / "unified_out"
+        / "runs"
+        / "hermes"
+        / "continuous_compact"
+        / "tr_home"
+        / ".toolrecall"
+        / "working_set.json"
+    ).is_file()
+    assert (
+        tmp_path
+        / "unified_out"
+        / "runs"
+        / "claude"
+        / "continuous_compact"
+        / "tr_home"
+        / ".toolrecall"
+        / "working_set.json"
+    ).is_file()
 
 
 def test_sprint_issue_offset_shuffle_and_ba_arm_order(tmp_path: Path):

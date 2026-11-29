@@ -435,12 +435,7 @@ def prepare_sprint_arm_env(
         )
         proxy_base_url = f"http://127.0.0.1:{port}/v1"
         ws_on = bool(hermes_working_set and compact_on)
-        engine_name = "hermes-working-set" if ws_on else "compressor"
-        enabled_plugins: list[str] = []
-        if compact_on:
-            enabled_plugins.append("toolrecall-spill")
-        if ws_on:
-            enabled_plugins.append("hermes-working-set")
+        enabled_plugins: list[str] = ["toolrecall-spill"] if compact_on else []
 
         hermes_cfg_path = agent_home / "config.yaml"
         # Deliberately omit mcp_servers.toolrecall -> zero MCP schema tax;
@@ -456,7 +451,7 @@ def prepare_sprint_arm_env(
             "agent:",
             "  max_turns: 50",
             "context:",
-            f"  engine: {json.dumps(engine_name)}",
+            '  engine: "compressor"',
             "plugins:",
             "  enabled:" if enabled_plugins else "  enabled: []",
         ]
@@ -472,14 +467,6 @@ def prepare_sprint_arm_env(
                 plugin_src, agent_home / "plugins" / "toolrecall-spill", dirs_exist_ok=True
             )
             spill_plugin_staged = True
-
-        ws_plugin_staged = False
-        ws_plugin_src = REPO_ROOT / "plugins" / "hermes-working-set"
-        if ws_on and ws_plugin_src.is_dir():
-            shutil.copytree(
-                ws_plugin_src, agent_home / "plugins" / "hermes-working-set", dirs_exist_ok=True
-            )
-            ws_plugin_staged = True
 
         ws_cfg_path = tr_data / "working_set.json"
         ws_decisions_path = tr_data / "working_set_decisions.jsonl"
@@ -517,6 +504,7 @@ def prepare_sprint_arm_env(
                     "",
                     "[forward_proxy]",
                     f"port = {port}",
+                    f"working_set = {'true' if ws_on else 'false'}",
                     f"dedup = {'true' if dedup_enabled else 'false'}",
                     'canonicalize_default = "hermes"'
                     if dedup_enabled
@@ -566,6 +554,7 @@ def prepare_sprint_arm_env(
             **env,
             "HOME": str(tr_home),
             "PYTHONPATH": str(REPO_ROOT),
+            "TOOLRECALL_FORWARD_WORKING_SET": "true" if ws_on else "false",
             "TOOLRECALL_FORWARD_DEDUP": "true" if dedup_enabled else "false",
             "TOOLRECALL_DEDUP_PROTECT_LAST": "0",
             "TOOLRECALL_DEDUP_MIN_CHARS": "800",
@@ -597,7 +586,6 @@ def prepare_sprint_arm_env(
             "state_db": state_db,
             "model": resolved_model,
             "spill_plugin_staged": spill_plugin_staged,
-            "ws_plugin_staged": ws_plugin_staged,
             "ws_cfg_path": ws_cfg_path,
             "ws_decisions_path": ws_decisions_path,
             "ws_state_path": ws_state_path,
@@ -900,8 +888,6 @@ def _run_hermes_sprint_live(
                 )
             if not arm_ctx.get("spill_plugin_staged"):
                 raise RuntimeError("plugins/hermes-toolrecall-spill not staged")
-            if arm_ctx.get("ws_on") and not arm_ctx.get("ws_plugin_staged"):
-                raise RuntimeError("plugins/hermes-working-set not staged")
 
         try:
             for idx, task in enumerate(tasks):
@@ -1815,6 +1801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cleanup-arm-repos", action="store_true")
     parser.add_argument("--hermes-spill-max-bytes", type=int, default=4096)
     parser.add_argument("--hermes-dedup", action="store_true")
+    parser.add_argument("--working-set", action="store_true")
     parser.add_argument("--hermes-working-set", action="store_true")
     parser.add_argument("--claude-working-set", action="store_true")
     parser.add_argument("--ws-trigger-tokens", type=int, default=None)
@@ -1854,8 +1841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cleanup_arm_repos=bool(args.cleanup_arm_repos),
             hermes_spill_max_bytes=max(512, int(args.hermes_spill_max_bytes)),
             hermes_dedup=bool(args.hermes_dedup),
-            hermes_working_set=bool(args.hermes_working_set),
-            claude_working_set=bool(args.claude_working_set),
+            hermes_working_set=bool(args.hermes_working_set or args.working_set),
+            claude_working_set=bool(args.claude_working_set or args.working_set),
             ws_trigger_tokens=args.ws_trigger_tokens,
             ws_target_tokens=args.ws_target_tokens,
             ws_min_batch_tokens=args.ws_min_batch_tokens,

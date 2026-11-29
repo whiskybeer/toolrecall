@@ -31,11 +31,16 @@ import copy
 import hashlib
 import json
 import os
+import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 __all__ = [
+    "DEFAULT_EVICT_MAX_AGE_DAYS",
+    "DEFAULT_EVICT_MAX_FILES",
+    "DEFAULT_EVICT_MAX_TOTAL_BYTES",
     "POINTER_MARKER",
     "EvictionCandidate",
     "EvictionPlan",
@@ -52,6 +57,7 @@ __all__ = [
     "pointer_for_ephemeral",
     "pointer_for_superseded_file",
     "pointer_for_tool_input",
+    "prune_evicted_blobs",
     "resident_tokens",
     "transcript_clean_paths",
 ]
@@ -1082,6 +1088,12 @@ def plan_eviction(
     )
 
 
+_BLOB_FILENAME_RE = re.compile(r"^[0-9a-f]{16}\.txt$")
+DEFAULT_EVICT_MAX_AGE_DAYS: float = 7.0
+DEFAULT_EVICT_MAX_TOTAL_BYTES: int = 50 * 1024 * 1024
+DEFAULT_EVICT_MAX_FILES: int = 2000
+
+
 def _archive_evicted_text(evict_dir: Path | str | None, body: str) -> str | None:
     """Persist verbatim evicted text when ``evict_dir`` is configured."""
     if not evict_dir:
@@ -1090,9 +1102,103 @@ def _archive_evicted_text(evict_dir: Path | str | None, body: str) -> str | None
     root.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
     dest = root / f"{digest}.txt"
-    if not dest.exists():
+    if dest.exists():
+        try:
+            os.utime(dest, None)
+        except OSError:
+            pass
+    else:
         dest.write_text(body, encoding="utf-8")
     return str(dest)
+
+
+def prune_evicted_blobs(
+    evict_dir: Path | str | None,
+    *,
+    max_age_days: float = DEFAULT_EVICT_MAX_AGE_DAYS,
+    max_total_bytes: int = DEFAULT_EVICT_MAX_TOTAL_BYTES,
+    max_files: int = DEFAULT_EVICT_MAX_FILES,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Prune expired or over-quota archived working-set blobs inside ``evict_dir``.
+
+    Only non-symlink ``<16-hex>.txt`` files created by ``_archive_evicted_text``
+    are eligible; unrelated files, symlinks, and subdirectories are untouched.
+    """
+    empty = {
+        "removed_age": 0,
+        "removed_quota": 0,
+        "removed_bytes": 0,
+        "kept_files": 0,
+        "kept_bytes": 0,
+    }
+    if not evict_dir:
+        return empty
+    root = Path(os.path.expanduser(str(evict_dir)))
+    if not root.is_dir():
+        return empty
+
+    ts = float(now) if now is not None else time.time()
+    max_age_sec = float(max_age_days) * 86400.0 if max_age_days and float(max_age_days) > 0 else 0.0
+    entries: list[tuple[float, str, Path, int]] = []
+    try:
+        it = list(root.iterdir())
+    except OSError:
+        return empty
+    for entry in it:
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if not _BLOB_FILENAME_RE.match(entry.name):
+                continue
+            st = entry.stat()
+            entries.append((float(st.st_mtime), entry.name, entry, int(st.st_size)))
+        except OSError:
+            continue
+
+    removed_age = 0
+    removed_quota = 0
+    removed_bytes = 0
+    survivors: list[tuple[float, str, Path, int]] = []
+    for mtime, name, path, size in entries:
+        if max_age_sec > 0.0 and (ts - mtime) > max_age_sec:
+            try:
+                path.unlink()
+                removed_age += 1
+                removed_bytes += size
+            except OSError:
+                pass
+        else:
+            survivors.append((mtime, name, path, size))
+
+    survivors.sort(key=lambda item: (item[0], item[1]))
+    kept_bytes = sum(item[3] for item in survivors)
+    file_cap = int(max_files) if max_files and int(max_files) > 0 else 0
+    byte_cap = int(max_total_bytes) if max_total_bytes and int(max_total_bytes) > 0 else 0
+    idx = 0
+    while idx < len(survivors):
+        rem_files = len(survivors) - idx
+        over_files = file_cap > 0 and rem_files > file_cap
+        over_bytes = byte_cap > 0 and kept_bytes > byte_cap
+        if not (over_files or over_bytes):
+            break
+        _, _, path, size = survivors[idx]
+        try:
+            path.unlink()
+            removed_quota += 1
+            removed_bytes += size
+        except OSError:
+            pass
+        kept_bytes = max(0, kept_bytes - size)
+        idx += 1
+
+    return {
+        "removed_age": removed_age,
+        "removed_quota": removed_quota,
+        "removed_bytes": removed_bytes,
+        "kept_files": len(survivors) - idx,
+        "kept_bytes": kept_bytes,
+    }
 
 
 def apply_eviction(

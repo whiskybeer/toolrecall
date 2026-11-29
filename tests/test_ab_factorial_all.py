@@ -1,14 +1,12 @@
-"""Tests for unified factorial benchmark harness, compact+spill mode, and hermetic working-set plugin."""
+"""Tests for unified factorial benchmark harness, compact+spill mode, and proxy working-set."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sqlite3
 import sys
 import tempfile
 import time
-import types
 from pathlib import Path
 
 import pytest
@@ -19,6 +17,7 @@ from bench import ab_factorial_all as fac  # noqa: E402
 from bench import ab_isolation_spill as base_ab  # noqa: E402
 from toolrecall import _db, recall, spill  # noqa: E402
 from toolrecall.cache import _init as _init_cache_db  # noqa: E402
+from toolrecall.proxy import working_set_policy as ws_policy  # noqa: E402
 from toolrecall.transport import TransportClient  # noqa: E402
 
 
@@ -124,15 +123,18 @@ def test_hermetic_stack_compact_spill_end_to_end_rpc(tmp_path: Path):
         assert base_ab.read_spill_db_metrics(Path(arm_ctx["cache_db"])) == (1, 1)
 
 
-def test_working_set_arm_hermetic_plugin_and_decisions_parser(
+def test_working_set_arm_hermetic_proxy_and_decisions_parser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     run_dir = tmp_path / "run_ws"
     arm_ctx = fac.prepare_factorial_arm_env("working_set", run_dir)
-    assert arm_ctx["ws_plugin_staged"] is True
+    assert "ws_plugin_staged" not in arm_ctx
+    assert arm_ctx["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
 
     cfg_yaml = Path(arm_ctx["hermes_config"]).read_text(encoding="utf-8")
-    assert 'engine: "hermes-working-set"' in cfg_yaml
+    assert 'engine: "compressor"' in cfg_yaml
+    toml_txt = Path(arm_ctx["toolrecall_config"]).read_text(encoding="utf-8")
+    assert "working_set = true" in toml_txt
 
     ws_cfg = json.loads(Path(arm_ctx["ws_cfg_path"]).read_text(encoding="utf-8"))
     assert ws_cfg["enabled"] is True
@@ -147,43 +149,14 @@ def test_working_set_arm_hermetic_plugin_and_decisions_parser(
             int(arm_ctx["proxy_port"]),
         )
 
-    # Verify staged hermetic plugin resolves env overrides instead of ~/.toolrecall or /run/user
-    fake_agent = types.ModuleType("agent")
-    fake_cc = types.ModuleType("agent.context_compressor")
-    fake_ce = types.ModuleType("agent.context_engine")
-
-    class _DummyCompressor:
-        def __init__(self, model: str = "") -> None:
-            self.model = model
-
-    fake_cc.ContextCompressor = _DummyCompressor  # type: ignore[attr-defined]
-    fake_ce.ContextEngine = object  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "agent", fake_agent)
-    monkeypatch.setitem(sys.modules, "agent.context_compressor", fake_cc)
-    monkeypatch.setitem(sys.modules, "agent.context_engine", fake_ce)
-
     for k, v in arm_ctx["env"].items():
         monkeypatch.setenv(k, v)
 
-    plugin_dir = Path(arm_ctx["agent_home"]) / "plugins" / "hermes-working-set"
-    spec = importlib.util.spec_from_file_location(
-        "hermes_working_set_test_pkg",
-        plugin_dir / "__init__.py",
-        submodule_search_locations=[str(plugin_dir)],
-    )
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_working_set_test_pkg"] = mod
-    try:
-        spec.loader.exec_module(mod)
-        assert mod._resolve_config_path() == Path(arm_ctx["ws_cfg_path"])
-        assert mod._resolve_decisions_path() == Path(arm_ctx["ws_decisions_path"])
-        assert mod._resolve_socket_path() == str(arm_ctx["socket_path"])
-        eng = mod.WorkingSetEngine()
-        eng._log_decision(None, "below target_tokens")
-        eng._log_decision({"evicted_messages": 2, "saved_tokens": 9500}, "evict 2 bodies")
-    finally:
-        sys.modules.pop("hermes_working_set_test_pkg", None)
+    assert ws_policy._resolve_config_path() == Path(arm_ctx["ws_cfg_path"])
+    assert ws_policy._resolve_decisions_path() == Path(arm_ctx["ws_decisions_path"])
+    assert ws_policy._resolve_state_path() == Path(arm_ctx["ws_state_path"])
+    ws_policy._log_decision(None, "below target_tokens")
+    ws_policy._log_decision({"evicted_messages": 2, "saved_tokens": 9500}, "evict 2 bodies")
 
     parsed = fac.read_working_set_decisions(Path(arm_ctx["ws_decisions_path"]))
     assert parsed == {
@@ -247,12 +220,15 @@ def test_factorial_dry_run_all_6_arms_and_live_safety_gates(tmp_path: Path, caps
     }
     assert all(r["dry_run"] is True and r["rubric_passed"] is True for r in records)
 
-    # Verify per-arm plugin & config artifacts on run_00
+    # Verify per-arm proxy & config artifacts on run_00
     run0 = out_dir / "runs" / "run_00"
-    assert 'engine: "hermes-working-set"' in (
+    assert 'engine: "compressor"' in (
         run0 / "working_set" / "hermes_home" / "config.yaml"
     ).read_text(encoding="utf-8")
-    assert (run0 / "working_set" / "hermes_home" / "plugins" / "hermes-working-set").is_dir()
+    assert "working_set = true" in (
+        run0 / "working_set" / "toolrecall_cfg" / "toolrecall.toml"
+    ).read_text(encoding="utf-8")
+    assert not (run0 / "working_set" / "hermes_home" / "plugins" / "hermes-working-set").exists()
     assert (run0 / "compact_spill" / "hermes_home" / "plugins" / "toolrecall-spill").is_dir()
     assert "compact = true" in (
         run0 / "compact_spill" / "toolrecall_cfg" / "toolrecall.toml"

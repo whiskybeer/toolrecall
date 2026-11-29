@@ -10,12 +10,12 @@ Pick your agent and integration layer. The table tells you what value to expect 
 
 | Agent | MCP Bridge | Forward Proxy | Shim | Value | Notes |
 |-------|-----------|---------------|------|-------|-------|
-| **Hermes** | ✅ | ✅ | ✅ | **High** | Optimized for Hermes — stateless, small context = biggest win. Context Tracker emits drop-clean hints once the agent checkpoints (Hermes does so on turn 1). |
+| **Hermes** | ✅ | ✅ (cache + dedup + Working Set) | ✅ | **High** | Optimized for Hermes — stateless, small context = biggest win. Context Tracker emits drop-clean hints, and forward-proxy Working Set eviction (**default ON**, opt out via `working_set = false`) slashes post-eviction context (`82.8k → 42.7k`, `−42.6%` per-turn cost, 1-turn payback on OpenRouter/DeepSeek). |
 | **OpenCode** | ✅ Multiplexer-only (`--multiplexer-only`) | ⚠️ Headless repeats | ❌ N/A (Node.js) | **Selective** | OpenCode uses its own native `read`/`edit`/`bash`/`grep`/`glob` tools, so MCP file caching is skipped (`--multiplexer-only` default). On single-shot coding tasks without third-party stdio MCP servers, `--multiplexer-only` adds ~1.4k schema tokens/turn with no token saving. Value comes from pooling slow third-party stdio MCP servers across sessions and forward-proxy replay on headless/eval repeats. |
 | **Cline** | ✅ | ✅ | ✅ | **High** | Benefits from both MCP bridge and shim. |
 | **Aider** | ✅ Via `--mcp-toolrecall` | ✅ | ✅ | **Medium** | Diff-patch based, fewer tool re-reads. |
 | **Google ADK** | ✅ | ✅ | ✅ | **High** | Python SDK, no built-in tool caching; shim catches `open()` in tools. |
-| **Claude Code (CLI)** | ❌ Not for file cache — use multiplexer + proxy only | ⚠️ Headless repeats only (`claude-code` profile) | ❌ | **Selective** | Interactive sessions: no measurable token saving — Claude Code already dedups unchanged re-reads natively, and 76 local transcripts showed 0 redundant reads/outputs. Headless repeats (CI re-runs): proxy replay with the `claude-code` canonical profile: identical rerun on unchanged code replays at $0, −45% / −72% cumulative after 2 / 4 runs, first run no saving (5 SWE-bench Lite tasks, Sonnet; `bench/results/CLAUDE_CODE_INTEGRATIONS_REPORT.md`). Tested: file caching via MCP increases cost 2.4× (real billed API usage, n=2, adoption forced, edit-heavy — directional). Context hints now silent by default. Multiplexer-only exposes `docs_search` over auto-indexed Claude commands (`~/.claude/commands`), skills, and `CLAUDE.md` instructions. Distinct from provider prefix caching, which complements TR on stateless agents. |
+| **Claude Code (CLI)** | ❌ Not for file cache — use multiplexer + proxy only | ✅ Headless repeats (`claude-code`) + long-session Working Set | ❌ | **Selective** | Short interactive sessions (`< 30k` 5m / `< 60k` `ttl: "1h"`): ~0% token saving (Working Set stays idle; Claude Code already dedups unchanged re-reads). **Long interactive / continuous sessions:** forward-proxy Working Set (**default ON** via `ANTHROPIC_BASE_URL`, `60k/20k/25k` for `ttl: "1h"` vs `30k/10k/15k` for `5m`) cut peak context `−30.1%`, total prompt tokens `−21.3%`, and standard Sonnet API cost `+7.6%` (5m) / `+4.1%` (1h) across a 40-issue sprint (`36/40` vs `35/40`, `0` re-opens; CLI `40:1` 1h accounting `−4.5%` at `30k`). **Headless repeats:** proxy replay (`claude-code` profile) replays identical reruns at `$0` (`−45%` / `−72%` cumulative after 2 / 4 runs). File caching via MCP increases cost `2.4×` — `toolrecall setup` registers multiplexer-only. |
 | **Claude Desktop (App)** | ✅ Multiplexer only (`claude_desktop_config.json`) | ❌ N/A (no proxy base URL) | ❌ | **Low** | MCP server multiplexing (shares subprocesses to cut RAM) and local skill/doc FTS5 search (`docs_search`) only. Electron app with internal auth does not support proxy routing or CLI lifecycle hooks. Like Claude Code, it is an append-only chat interface — do not route file tools through MCP. |
 | **Codex CLI** | ⚠️ Multiplex only (static tools) | ✅ | ❌ N/A (Node.js) | **Selective** | MCP bridge for static tool multiplexing only; skip file caching. |
 | **Cursor** | ✅ Multiplexer only (`~/.cursor/mcp.json`) | ✅ | ⚠️ Safe but redundant | **Low** | Cursor manages context natively. `toolrecall setup` configures `~/.cursor/mcp.json` with `--multiplexer-only` to pool MCP servers host-wide, plus :8569 for proxy dedup. |
@@ -33,6 +33,7 @@ ToolRecall is **built for Hermes** — the tools `read_file`, `terminal`, `mcp_c
 - Repeated file reads and terminal calls inflate prompt size fast
 - Context Tracker provides per-turn hints for which files to drop
 - Compaction signal: Hermes calls `context_compacted` from its compression boundary, so the MCP bridge never serves a dangling `"File unchanged; see earlier read"` stub after a summary. This is the harness-side half of the contract — the daemon/bridge stay agent-agnostic (see [CONTEXT_TRACKER.md](CONTEXT_TRACKER.md))
+- **Forward-proxy Working Set (default ON, no plugin needed):** Active automatically whenever traffic routes through `:8569` (opt out via `[forward_proxy] working_set = false`, `TOOLRECALL_FORWARD_WORKING_SET=0`, or `X-ToolRecall-No-Working-Set: 1`). Batch-evicts old completed tool outputs, superseded reads, and bulky `tool_calls` inputs once resident context reaches OpenAI/OpenRouter's `60k` trigger (`20k` target, `25k` min batch), and auto-prunes archived blobs past `7` days / `50 MB`. In an 8-issue live OpenRouter verification, post-eviction per-turn cost dropped **−42.6%** on the very next turn (`82.8k → 42.7k`, 1-turn cache-rewrite payback, `0` re-opens) — see [BENCHMARK_SWEBENCH_SPRINT.md §9](BENCHMARK_SWEBENCH_SPRINT.md#9-8-issue-unified-forward-proxy-verification--hermes-deepseek-v41-flash).
 
 **Config:**
 ```bash
@@ -134,13 +135,14 @@ For detailed ADK-specific patterns, see [ToolRecall + Google ADK](google-adk.md)
 
 <a id="claude-code"></a>
 
-## Claude Code — ⚠️ Headless repeats only; no saving in interactive sessions
+## Claude Code — ⚠️ Short/medium sessions ~0%; headless repeats & long-session Working Set pay off
 
 > [!NOTE]
-> **Who benefits?** If you use Claude Code solely for **interactive terminal chat with remote HTTP MCP servers**, ToolRecall saves ~0% (Claude already has native prompt prefix caching and `file_unchanged` stubs). ToolRecall pays off for Claude Code on **repeat headless runs of the same task on unchanged code** (`claude -p`: identical rerun replays at $0, −45% / −72% cumulative after 2 / 4 runs, first run no saving; 5 SWE-bench Lite tasks), **local STDIO MCP pooling** (one shared process per server across sessions), and **multi-agent environments** (unified rate-limiting and `toolrecall top` telemetry). Run `toolrecall doctor claude` to check your setup.
+> **Who benefits?** If you use Claude Code solely for **short interactive terminal chats (`< 30k` 5m / `< 60k` 1h) with remote HTTP MCP servers**, ToolRecall saves ~0% (Claude already has native prompt prefix caching and `file_unchanged` stubs, and Working Set stays inactive). ToolRecall pays off for Claude Code on **long interactive or continuous sessions** via forward-proxy **Working Set eviction** (**default ON**, using `60k/20k/25k` on `ttl: "1h"` so medium sessions aren't taxed vs `30k/10k/15k` on `5m`: `−30.1%` peak context, `−21.3%` prompt tokens, `+7.6%` 5m / `+4.1%` 1h standard Sonnet API savings on a 40-issue sprint at `30k`; CLI `40:1` 1h accounting `−4.5%`), **repeat headless runs of the same task on unchanged code** (`claude -p`: identical rerun replays at $0, −45% / −72% cumulative after 2 / 4 runs), **local STDIO MCP pooling** (one shared process per server across sessions), and **multi-agent environments**. Run `toolrecall doctor claude` to check your setup.
 
 | Feature | Verdict | Evidence |
 |---------|---------|----------|
+| **Forward Proxy Working Set** (`[forward_proxy] working_set = true`, **default ON**) | ✅ Long sessions — automatic via `ANTHROPIC_BASE_URL` | Measured on 40-issue continuous Sonnet sprint (at `30k`): **`−30.1%`** peak context (`131.4k` vs `188.0k`), **`−21.3%`** total prompt tokens (`15.31M` vs `19.45M`), **`+7.6%`** (5m) / **`+4.1%`** (1h) standard Sonnet API savings, `36/40` pass vs `35/40`, `0` `ws_evicted` re-opens (CLI `40:1` 1h subscription accounting `−4.5%`, which is why `ttl: "1h"` now defaults to `60k`). Silent below `30k` (`5m`) / `60k` (`1h`) — [BENCHMARK_SWEBENCH_SPRINT.md §8](BENCHMARK_SWEBENCH_SPRINT.md#8-40-issue-continuous-swe-bench-benchmark--claude-code-sonnet-v2-pinned-breakpoints--tool_use-eviction) |
 | **Forward Proxy replay** | ✅ Headless repeats only — needs the `claude-code` profile | Identical warm reruns **−96%** vs cold (short task, n=8, 7/8 fully replayed). Real SWE-bench tasks (Sonnet): every identical rerun replayed fully (3–21 turns, $0); cumulative −45% after 2 runs, −72% after 4 (n=20/arm); one-off runs save nothing. When replay is partial (a non-deterministic tool output forks the run), that rerun still saved −77% (42/48 calls replayed) — a floor for broken replays, not a per-rerun average. Requires the Anthropic stream-cache fix (`message_stop`); see the correction under [Measured](#measured-where-toolrecall-can-and-cannot-save). Setup: `toolrecall hook claude ci-env`; misses explained by `toolrecall keytrace` |
 | **Request-body dedup** (proxy, with `normalize_output`) | ⚠️ Cost-neutral — nothing to stub on real workloads | 0 stubs in 3,015 tool results from 193 local sessions; +0.7% (noise) on a task built to repeat pytest output |
 | **Staleness hook** (`PostToolUse`, `toolrecall hook claude`) | ⚠️ Small correctness aid | −10% cost when a build step silently rewrites a read file (saves the rejected-edit round trip); neutral otherwise (n=6/arm) |
@@ -397,17 +399,23 @@ export TOOLRECALL_FORWARD_DEDUP=1   # or [forward_proxy] dedup = true in toolrec
 For an A/B baseline arm, per-request opt-out is the header
 `X-ToolRecall-No-Dedup: 1`.
 
-> **Bottom line:** For interactive Claude Code sessions ToolRecall does not
-> reduce token cost — Claude Code already handles redundant reads itself, and
-> measured transcripts had nothing left to remove. Its Claude Code value is
-> **headless repeat runs** (forward-proxy replay with the `claude-code`
-> profile: −69% on warm repeats of short real tasks that run tests, but
-> only −18% on a 5-issue session — savings stop at the first
-> non-deterministic tool output), **MCP multiplexing**, and
-> **caching expensive external tools**. File caching through MCP has been
-> empirically tested and makes sessions **2.4× more expensive** — do not route
-> file tools through ToolRecall with Claude Code. Context hints are silent by
-> default (checkpoint opt-in).
+> **Bottom line:** For **short interactive Claude Code sessions** (`< 30k` `5m` / `< 60k` `ttl: "1h"`),
+> ToolRecall does not reduce token cost — Claude Code already handles redundant
+> reads itself, Working Set stays inactive, and measured transcripts had nothing
+> left for dedup to remove. On **long interactive or continuous sessions** routed
+> through `ANTHROPIC_BASE_URL`, forward-proxy **Working Set eviction (default ON)**
+> uses `60k/20k/25k` on `ttl: "1h"` (avoiding taxing medium sessions) vs
+> `30k/10k/15k` on `5m`: measured across 40 issues (at `30k`), it cuts peak
+> context **−30.1%**, total prompt tokens **−21.3%**, and standard Sonnet API
+> cost **+7.6%** (5m) / **+4.1%** (1h) (`36/40` pass vs `35/40`, `0` re-opens;
+> CLI `40:1` 1h billing `−4.5%`). Otherwise its Claude Code value is **headless
+> repeat runs** (forward-proxy replay with the `claude-code` profile: −69% on warm
+> repeats of short real tasks that run tests, but only −18% on a 5-issue session
+> — savings stop at the first non-deterministic tool output), **MCP
+> multiplexing**, and **caching expensive external tools**. File caching through
+> MCP has been empirically tested and makes sessions **2.4× more expensive** —
+> do not route file tools through ToolRecall with Claude Code. Context hints are
+> silent by default (checkpoint opt-in).
 
 ### Claude Code (CLI) vs. Claude Desktop (GUI App)
 

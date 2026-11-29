@@ -5,16 +5,11 @@ does not. Every number below comes from live Claude Code runs or from replaying
 real local transcripts; methodology and raw figures are in
 [bench/results/CLAUDE_CODE_INTEGRATIONS_REPORT.md](../bench/results/CLAUDE_CODE_INTEGRATIONS_REPORT.md).
 
-> **Verdict.** ToolRecall saves tokens for Claude Code in one situation: **the same
-> headless task runs again** (CI re-runs, eval/benchmark iteration, agent regression
-> tests). Forward-proxy replay then serves repeated calls from cache: identical warm
-> reruns cost **−96%** vs the cold run on a short task (n=8, 7 of 8 fully replayed).
-> On real SWE-bench tasks (Sonnet, official grading) every identical rerun replayed
-> completely (3–21 turns) and cost $0; with a first run at native cost it pays off from
-> run 2: −45% after 2 runs, −72% after 4 (5 tasks, 20 runs per arm).
-> For one-off and interactive sessions it saves ~0%: Claude Code already stubs
-> unchanged re-reads, and repeated tool output does not occur in real sessions
-> (0 of 3,015 tool results in 193 local sessions).
+> **Verdict.** ToolRecall helps **Claude Code** in two situations:
+> 1. **Repeat headless runs of the same task** (CI re-runs, eval/benchmark iteration, agent regression tests): forward-proxy replay serves repeated calls from cache at $0 (**−45%** after 2 runs, **−72%** after 4 on SWE-bench Sonnet; first run no saving).
+> 2. **Long interactive or continuous coding sessions (`30k+` / `60k+` tokens):** forward-proxy **Working Set eviction** (**default ON** whenever traffic goes through `ANTHROPIC_BASE_URL`) removes old finished tool outputs and oversized `tool_use` inputs in cost-gated batches with pinned prompt-cache breakpoints, while leaving short and medium sessions untouched (`30k` trigger on `5m` TTL; **`60k` trigger on `ttl: "1h"`** so the 1h cache-write fee is not triggered on medium sessions). Measured across a 40-issue continuous Sonnet session (at `30k` trigger): **−30.1% peak context** (`131.4k` vs `188.0k`), **−21.3% total prompt tokens** (`15.31M` vs `19.45M`), **`+7.6%`** (5m TTL) / **`+4.1%`** (1h TTL) standard Sonnet API dollar savings, **`36/40`** pass vs `35/40` baseline, and **`0` re-opens** of evicted items (Claude CLI's `40:1` 1h subscription accounting billed `−4.5%` across `+16` extra turns — the reason `ttl: "1h"` now defaults to `60k`).
+>
+> For **short one-off or interactive sessions** (`< 30k` tokens 5m / `< 60k` 1h), Working Set stays inactive and token savings are ~0%: Claude Code already stubs unchanged re-reads, and repeated identical tool output rarely occurs in real sessions (0 of 3,015 tool results in 193 local sessions).
 >
 > **Scope note on Claude Desktop:** This document applies to the **Claude Code CLI** (`claude` in terminal). For Anthropic's **Claude Desktop** GUI app, see [AGENT_COMPATIBILITY.md](AGENT_COMPATIBILITY.md#claude-code-cli-vs-claude-desktop-gui-app) — Claude Desktop connects as an MCP client for server multiplexing, but cannot use the forward proxy or CLI hooks because it routes traffic internally without proxy base URL support.
 
@@ -22,7 +17,8 @@ real local transcripts; methodology and raw figures are in
 
 | Your Claude Code Setup & Workflow | ToolRecall Value | Why |
 |-----------------------------------|:----------------:|-----|
-| **Interactive Terminal Chat (solo)** + Remote HTTP MCPs | ❌ **No / Skip** | Claude Code's prompt cache and `file_unchanged` stubs already handle this. Remote HTTP MCPs have no local subprocesses to pool. |
+| **Short Interactive Chat (solo)** + Remote HTTP MCPs | ❌ **No / Skip** | Below ~30k (5m) / ~60k (1h) tokens Working Set stays inactive; Claude Code's prompt cache and `file_unchanged` stubs already handle short sessions. |
+| **Long Interactive / Continuous Sessions** (`ANTHROPIC_BASE_URL`) | 🟢 **High headroom (−30% peak) + 4–8% API saving** | Forward-proxy Working Set (**default ON**) uses 4-slot pinned breakpoints to shrink peak context `-30.1%`, cut prompt tokens `-21.3%`, and save `+7.6%` (5m) / `+4.1%` (1h) at standard Sonnet API rates while shielding `ttl: "1h"` medium sessions with a `60k` trigger. |
 | **Headless CI / Batch Evals / Nightly Loops** (`claude -p`) | 🟢 **High (−45% to −96% cost)** | Forward-proxy stream replay caches identical requests and answers repeats with zero LLM API cost. |
 | **Multiple Sessions with Local STDIO MCPs** (Postgres, Git, Playwright) | 🟢 **High (−70% RAM)** | MCP multiplexer pools local daemon subprocesses across all open terminal windows instead of spawning copies. |
 | **Multi-Agent Fleets** (Claude Code alongside Hermes, Antigravity, Cline) | 🟢 **High** | Unified host-wide rate limits, FTS5 skills indexing, and centralized `toolrecall top` token telemetry. |
@@ -91,6 +87,56 @@ The trace holds prompts and tool output: it is local, opt-in and never changes k
 > streams and discarded every Claude Code stream. The earlier replay results in
 > [bench/claude_code_replay/RESULTS.md](../bench/claude_code_replay/RESULTS.md) were
 > served from non-streaming fallback retries, not from the stream cache.
+
+---
+
+## 2b. Long sessions — proxy Working Set eviction (default ON)
+
+Even when interactive turns never repeat byte-for-byte, long Claude Code sessions
+accumulate old completed bash/search outputs, superseded file reads, and large
+`tool_use` inputs (such as multi-line scripts) that stay pinned in every turn's prompt.
+**Working Set eviction** is **ON by default** on ToolRecall's forward proxy and trims old
+finished items in infrequent cost-gated batches once a session grows long, leaving
+short and medium sessions untouched.
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8569
+claude
+# Opt out globally via [forward_proxy] working_set = false (or TOOLRECALL_FORWARD_WORKING_SET=0)
+# or per request via X-ToolRecall-No-Working-Set: 1.
+```
+
+- **TTL-aware triggers (`30k` for 5m vs `60k` for `ttl: "1h"`):**
+  - Standard Anthropic `5m` TTL uses `trigger=30,000`, `target=10,000`, `min_batch=15,000`.
+  - When `ttl: "1h"` blocks are detected (Claude Code's prompt-cache mode), defaults
+    automatically step up to **`trigger=60,000`, `target=20,000`, `min_batch=25,000`**.
+    *Why:* 1-hour cache writes cost `2.0×` base input at API list rates (`20:1`
+    write:read) and `~40:1` under Claude CLI subscription accounting. Triggering at
+    `30k` resident (~`85k` real prompt tokens) risks taxing medium sessions that finish
+    before ~40 post-wave turns recoup the write; waiting until `60k` resident leaves
+    short and medium sessions completely untouched and fires larger, higher-leverage
+    cuts on genuinely long runs.
+- **4-slot pinned breakpoint & concurrent interactive tabs:** Anthropic caps
+  `cache_control` at 4 slots, and Claude Code puts redundant breakpoints near the
+  tail (`messages[-2]`). The proxy relocates that redundant slot to pin the boundary
+  just before the current cut (`pin_anthropic_breakpoint=true`) and isolates each
+  conversation's pin key under `__ws_pin__:` in `working_set_state.json`, so parallel
+  interactive Claude tabs stay independent and Wave 2+ reuses the prior wave's cache
+  instead of falling back to system+tools.
+- **Lossless preservation & automatic disk pruning:** Evicts bulky `tool_result` outputs
+  (`>= 384` chars), superseded file reads, and oversized `tool_use` inputs (`>= 384`
+  chars) while keeping recent turns (`protect_last=6`), paths/tool names, and `thinking`
+  blocks + signatures intact. Archived blobs under `~/.toolrecall/ws_evicted/`
+  auto-prune past `7` days / `50 MB` / `2,000` files.
+- **Measured benchmark (at the earlier `30k` threshold):** Across a 40-issue continuous
+  Sonnet sprint ([BENCHMARK_SWEBENCH_SPRINT.md §8](BENCHMARK_SWEBENCH_SPRINT.md#8-40-issue-continuous-swe-bench-benchmark--claude-code-sonnet-v2-pinned-breakpoints--tool_use-eviction)):
+  **−30.1% peak context** (`131,367` vs `187,973`), **−21.3% total prompt tokens**
+  (`15.31M` vs `19.45M`), **`+7.6%`** savings at standard 5-minute API rates (`$6.89` vs
+  `$7.45`), **`+4.1%`** at standard 1-hour API rates (`$7.54` vs `$7.86`), **`36/40`**
+  pass vs `35/40`, and **`0` re-opens** (`0` `ws_evicted` page-ins). Under Claude CLI's
+  `40:1` 1h-TTL subscription billing, `+16` extra turns at `30k` put CLI `cost_usd` at
+  `−4.5%` (`$3.46` vs `$3.31`) — motivating the `60k` `ttl: "1h"` default above. See
+  [FORWARD_PROXY.md](FORWARD_PROXY.md#working-set-eviction-default-on).
 
 ---
 

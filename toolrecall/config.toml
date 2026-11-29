@@ -459,6 +459,24 @@ enabled = true
 # cb_window = 60
 # cb_open_seconds = 30
 
+# ─── Forward Proxy Policies ───────────────────────────
+# Wire optimization for OpenAI/OpenRouter/Anthropic agents pointed at
+# http://127.0.0.1:8569:
+#   working_set : lossless cache-aware eviction of stale reads, command outputs,
+#                 and old tool inputs (default ON; opt out with working_set = false
+#                 or X-ToolRecall-No-Working-Set: 1).
+#                 Auto-calibrates per provider/TTL:
+#                   - OpenAI/OpenRouter : 60k trigger / 20k target / 25k min batch
+#                   - Anthropic 5m TTL  : 30k trigger / 10k target / 15k min batch + 4-slot pin
+#                   - Anthropic 1h TTL  : 60k trigger / 20k target / 25k min batch + 4-slot pin
+#                 Archived evicted blobs under ~/.toolrecall/ws_evicted/ auto-prune
+#                 past 7 days, 50 MB, or 2,000 files.
+#   dedup       : keep-first deduplication of repeated message blocks (opt-in, default OFF)
+# [forward_proxy]
+# port = 8569
+# working_set = true
+# dedup = false
+
 # ─── Auto-Update ─────────────────────────────────────
 # Checked at CLI entry (never in the daemon request path), at most once per
 # check_interval_hours. Upgrades run via the same interpreter's pip when a

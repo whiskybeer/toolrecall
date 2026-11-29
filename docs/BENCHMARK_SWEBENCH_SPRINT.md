@@ -297,4 +297,40 @@ Run on 2026-11-28 (`bench/commit0-crossover`, `7c8e305`) on Claude Code (`claude
    - Against standard Sonnet 4.x API list rates (`12.5:1` 5m / `20:1` 1h), v2 turned v1's `-20.5%` loss into **`+7.6%`** (5m) and **`+4.1%`** (1h) net dollar savings *even with* `+16` extra turns.
 3. **Practical implication for Anthropic `1h`-TTL sessions:** A single wave busting `20k–45k` tail tokens at `40:1` write/read cost needs ~40 post-wave turns per cut just to break even on cached reads alone unless the session is already very large/long (`> 100k–200k` PT, where preventing native auto-compaction or staying under `200k` long-context tiers dominates) — on short `~200`-turn `1h`-TTL sprints, `1` large mid-sprint wave or `cache_ratio = 0.025` gating is optimal for CLI `$` while `30k/10k/15k` wins on peak context (`-30%`), prompt tokens (`-21%`), and standard 5m/20:1 list pricing.
 
+---
+
+## 9. 8-Issue Unified Forward-Proxy Verification — Hermes (`deepseek-v4.1-flash`)
+
+Run on 2026-11-28 (`bench/commit0-crossover`, `463a03b`) after deleting the separate `plugins/hermes-working-set/` plugin and unifying both Hermes (`/chat/completions`) and Claude Code (`/messages`) onto ToolRecall's forward-proxy Working Set policy (`[forward_proxy] working_set = true` / `--working-set`). OpenAI/OpenRouter defaults (`trigger=60,000`, `target=20,000`, `min_batch=25,000`, `cache_write_ratio=1.0`, `evict_tool_inputs=true`) and Anthropic defaults (`30,000 / 10,000 / 15,000`, `pin_anthropic_breakpoint=true`) are auto-selected per request wire format.
+
+```bash
+# Paired smoke test (463a03b, /tmp/tr-swe8-hermes-proxy-ws)
+set -a; [ -f ~/.hermes/.env ] && . ~/.hermes/.env; set +a
+.venv/bin/python bench/ab_swebench_sprint.py \
+  --agents hermes --arms continuous_baseline,continuous_compact --issues 8 \
+  --live --confirm-spend --max-spend-usd 0.50 --cleanup-arm-repos \
+  --hermes-spill-max-bytes 16384 --working-set \
+  --swe-dir ~/bench-data/swe-dj --out-dir /tmp/tr-swe8-hermes-proxy-ws
+```
+
+### Summary Comparison (`8` Issues, `hermes` / `deepseek-v4.1-flash-1017` via OpenRouter)
+
+| Run / Arm | Pass | Cost (`$`) | USD Δ | Prompt Tok | PT Δ | Peak PT | Cache Read % | Turns | Out Tok | WS Evictions (Items, Est Tok) | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline (`463a03b`)** | 8/8 | `$0.0897` | `+0.0%` | `7,287,323` | `+0.0%` | `120,567` | `98.41%` | `108` | `27,572` | `0` (`0`, `0`) | `1013.6s` |
+| **Proxy WS (`463a03b`)** | **8/8** | **`$0.0528`** | **`+41.1%`** | **`4,067,297`** | **`+44.2%`** | **`82,848`** (`-31.3%`) | `97.32%` | `77` | `18,531` | `1` (`68`: `7` `ti:` + `61` `tool`, `38,649`) | `372.6s` |
+| *Ref: Earlier 8-issue plugin smoke* | *8/8 vs 8/8* | *`$0.0574` vs `$0.0739`* | *`+22.4%`* | *—* | *`+27.5%`* | *—* | *`97.43%`* | *—* | *—* | *`1` (`64`)* | *—* |
+
+### Wave Verification (`proxy_usage.csv` & `working_set_decisions.jsonl`)
+
+| Turn | Prompt Tok (`pt`) | Cache Read (`cr`) | Cache Read % | `cw` Tok | Turn Cost (`$`) | Note |
+|---:|---:|---:|---:|---:|---:|---|
+| `t=75` | `82,848` | `82,560` | `99.7%` | `0` | `$0.001014` | Pre-eviction turn |
+| `t=76` | **`42,727`** (`-40,121` / `-48.4%`) | `12,672` | `29.7%` | `0` | `$0.001316` | Proxy WS wave: `68` items evicted (`38,649` est tok; `+$0.000302` one-time prefix rewrite) |
+| `t=77` | `44,163` | **`42,752`** | **`96.8%`** | `0` | **`$0.000582`** (`-42.6%` vs `t=75`) | Immediate re-cache; paid back rewrite cost on next turn |
+
+- **Telemetry audit (`continuous_compact`):** `working_set_decisions.jsonl` recorded `76` `"source": "proxy"` decisions (`74` pre-trigger below `60,000`, `1` allowed wave with `resident_before=60,107 -> resident_after=23,950`, `tail_tokens=17,287`, `payback_ratio=0.2236`, `cache_write_ratio=1.0`, and `1` post-wave check at `24,978 < 60,000`). `working_set_state.json` contained `68` keys (`7` `ti:` `tool_calls` input keys + `61` `tool` response keys) and **`0` `__ws_pin__:` keys**. All `16` `*.stderr.txt` logs were `0` bytes, `0` `ws_evicted` page-ins occurred, and `toolrecall.log` had `0` unexpected warnings or proxy errors.
+- **Honest attribution caveat:** Because OpenAI/OpenRouter defaults start at `trigger_tokens = 60,000`, the compact arm only crossed `60k` on Turn `76` of `77` (issue `8/8`). Most of the aggregate `-41.1%` / `-44.2%` gap on an 8-issue sprint came from turn-count variance on issue 1 (`django__django-15738`: `109` baseline vs `52` compact messages), whereas Turns `75–77` directly prove the unified proxy Working Set cuts active context by nearly half (`82.8k → 42.7k`), preserves tool inputs + outputs cleanly, and pays back its prefix rewrite in `1` turn (`-42.6%` per-turn cost from Turn `77` onward).
+
+
 

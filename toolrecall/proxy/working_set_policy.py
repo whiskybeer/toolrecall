@@ -1,4 +1,4 @@
-"""ToolRecall Forward Proxy Lossless Working-Set Policy (opt-in, default OFF)."""
+"""ToolRecall Forward Proxy Lossless Working-Set Policy (default ON; opt-out supported)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,14 @@ _DEFAULTS: dict[str, Any] = {
     "min_tool_input_chars": 384,
     "pin_anthropic_breakpoint": True,
     "evict_dir": "",
+    "evict_max_age_days": ws.DEFAULT_EVICT_MAX_AGE_DAYS,
+    "evict_max_total_mb": ws.DEFAULT_EVICT_MAX_TOTAL_BYTES / (1024 * 1024),
+    "evict_max_files": ws.DEFAULT_EVICT_MAX_FILES,
+}
+_PROVIDER_THRESHOLD_DEFAULTS: dict[str, tuple[int, int, int]] = {
+    "openai": (60_000, 20_000, 25_000),
+    "anthropic": (30_000, 10_000, 15_000),
+    "anthropic_1h": (60_000, 20_000, 25_000),
 }
 
 _PIN_STATE_KEY = "__ws_pin_msg_key__"
@@ -38,18 +46,22 @@ _PIN_STATE_PREFIX = "__ws_pin__:"
 _MAX_PIN_ENTRIES = 64
 _MAX_ANTHROPIC_CACHE_CONTROL = 4
 _NON_PINNABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+_PRUNE_INTERVAL_SECONDS = 300.0
+_DECISIONS_MAX_BYTES = 2 * 1024 * 1024
+_DECISIONS_KEEP_LINES = 2000
 
 _WS_LOCK = threading.Lock()
 _STATE_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
 _LAST_REFUSAL: dict[str, str] = {}
+_LAST_PRUNE: dict[str, float] = {}
 
 
 def _working_set_enabled() -> bool:
-    """Read the ``[forward_proxy] working_set`` flag (default OFF — opt-in only)."""
+    """Read the ``[forward_proxy] working_set`` flag (default ON; opt out via ``false``)."""
     try:
         from toolrecall.config import load_config
 
-        val = load_config().get("forward_proxy", "working_set", default=False)
+        val = load_config().get("forward_proxy", "working_set", default=True)
         if isinstance(val, str):
             return val.strip().lower() in ("1", "true", "yes", "on")
         return bool(val)
@@ -87,8 +99,18 @@ def _resolve_state_path() -> Path:
     return _resolve_decisions_path().with_name("working_set_state.json")
 
 
-def _load_ws_config() -> dict[str, Any]:
+def _load_ws_config(*, is_anthropic: bool = False, is_1h_ttl: bool = False) -> dict[str, Any]:
     cfg = dict(_DEFAULTS)
+    if is_anthropic and is_1h_ttl:
+        profile = "anthropic_1h"
+    elif is_anthropic:
+        profile = "anthropic"
+    else:
+        profile = "openai"
+    trig, tgt, batch = _PROVIDER_THRESHOLD_DEFAULTS[profile]
+    cfg["trigger_tokens"] = trig
+    cfg["target_tokens"] = tgt
+    cfg["min_batch_tokens"] = batch
     cfg_path = _resolve_config_path()
     loaded: dict[str, Any] | None = None
     try:
@@ -106,7 +128,56 @@ def _load_ws_config() -> dict[str, Any]:
         data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
         if data_dir:
             cfg["evict_dir"] = str(Path(os.path.expanduser(data_dir)) / "ws_evicted")
+        else:
+            cfg["evict_dir"] = str(_resolve_state_path().parent / "ws_evicted")
     return cfg
+
+
+def _maybe_prune_evicted_blobs(
+    evict_dir: str | None,
+    cfg: Mapping[str, Any],
+    *,
+    force: bool = False,
+) -> dict[str, int] | None:
+    """Periodically prune expired or over-quota archived working-set blobs."""
+    if not evict_dir:
+        return None
+    root_key = str(Path(os.path.expanduser(evict_dir)).resolve())
+    now = time.monotonic()
+    last = _LAST_PRUNE.get(root_key, -1e18)
+    if not force and (now - last) < _PRUNE_INTERVAL_SECONDS:
+        return None
+    _LAST_PRUNE[root_key] = now
+    if len(_LAST_PRUNE) > 32:
+        oldest = next(iter(_LAST_PRUNE))
+        if oldest != root_key:
+            _LAST_PRUNE.pop(oldest, None)
+    try:
+        age_raw = cfg.get("evict_max_age_days")
+        max_age = float(ws.DEFAULT_EVICT_MAX_AGE_DAYS if age_raw is None else age_raw)
+        mb_raw = cfg.get("evict_max_total_mb")
+        max_mb = float(50.0 if mb_raw is None else mb_raw)
+        files_raw = cfg.get("evict_max_files")
+        max_files = int(ws.DEFAULT_EVICT_MAX_FILES if files_raw is None else files_raw)
+        stats = ws.prune_evicted_blobs(
+            evict_dir,
+            max_age_days=max_age,
+            max_total_bytes=int(max(0.0, max_mb) * 1024 * 1024),
+            max_files=max_files,
+        )
+        removed = stats["removed_age"] + stats["removed_quota"]
+        if removed > 0:
+            log.debug(
+                "proxy working-set: pruned %d blob(s) (%d bytes; age=%d quota=%d)",
+                removed,
+                stats["removed_bytes"],
+                stats["removed_age"],
+                stats["removed_quota"],
+            )
+        return stats
+    except Exception as exc:
+        log.debug("proxy working-set: blob prune failed (%s)", exc)
+        return None
 
 
 def _load_sticky_state(state_path: Path) -> dict[str, str]:
@@ -189,6 +260,17 @@ def _log_decision(stats: dict[str, Any] | None, reason: str) -> None:
             }
         with decisions_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        try:
+            if decisions_path.stat().st_size > _DECISIONS_MAX_BYTES:
+                lines = decisions_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = lines[-max(1, int(_DECISIONS_KEEP_LINES)) :]
+                tmp_path = decisions_path.with_name(
+                    f"{decisions_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+                )
+                tmp_path.write_text("\n".join(tail) + "\n", encoding="utf-8")
+                os.replace(tmp_path, decisions_path)
+        except OSError:
+            pass
     except (OSError, TypeError, ValueError) as exc:
         log.debug("proxy working-set: could not write decision log (%s)", exc)
 
@@ -446,9 +528,6 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
     if not _working_set_enabled():
         return body_bytes, None
     try:
-        cfg = _load_ws_config()
-        if not cfg.get("enabled"):
-            return body_bytes, None
         envelope = json.loads(body_bytes.decode("utf-8"))
         if not isinstance(envelope, dict):
             return body_bytes, None
@@ -459,6 +538,10 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
         is_anthropic, _total_cc, template_cc, detected_write_ratio = (
             _inspect_anthropic_cache_control(envelope)
         )
+        is_1h_ttl = bool(template_cc and template_cc.get("ttl") == "1h")
+        cfg = _load_ws_config(is_anthropic=is_anthropic, is_1h_ttl=is_1h_ttl)
+        if not cfg.get("enabled"):
+            return body_bytes, None
         pin_enabled = bool(cfg.get("pin_anthropic_breakpoint", True))
         state_path = _resolve_state_path()
         target_raw = cfg.get("target_tokens")
@@ -518,6 +601,8 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
 
             evict_dir = str(cfg.get("evict_dir") or "").strip() or None
             new_msgs, stats = ws.apply_eviction(working_msgs, plan, evict_dir=evict_dir)
+            if evict_dir:
+                _maybe_prune_evicted_blobs(evict_dir, cfg)
             evicted_map = stats.pop("evicted_map", {})
             sticky_changed = False
             if isinstance(evicted_map, dict) and evicted_map:
@@ -550,6 +635,8 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
             if replayed > 0:
                 stats["replayed"] = replayed
             stats["cache_write_ratio"] = detected_write_ratio
+            if is_anthropic:
+                stats["cache_ttl"] = "1h" if is_1h_ttl else "5m"
             if old_pin_idx is not None and old_pin_idx >= 0:
                 stats["pinned_breakpoint_idx"] = old_pin_idx
             if pinned_on_wave:
