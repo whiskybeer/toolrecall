@@ -326,6 +326,11 @@ class TestClientFallbackDirect(unittest.TestCase):
         # they reject their own fresh temp dirs ("Path not allowed").
         self._orig_allowed_paths = os.environ.get("TOOLRECALL_MCP_ALLOWED_PATHS")
         self._orig_scan_dirs = os.environ.get("TOOLRECALL_SCAN_DIRS")
+        # The daemon-less fallback applies the SecurityGate rule against
+        # mcp.allowed_paths. The packaged base is ["~"], so on a machine whose
+        # temp dir is NOT under $HOME (every CI runner) the fallback denied its
+        # own fixture. Pin the fixture dir; tearDown restores the original.
+        os.environ["TOOLRECALL_MCP_ALLOWED_PATHS"] = self.tmpdir
 
         # Isolate DB + point client to non-existent socket
         # Save-restore (never bare pop): popping re-exposes the PRODUCTION
@@ -367,6 +372,30 @@ class TestClientFallbackDirect(unittest.TestCase):
         result = cached_read(self.test_file)
         self.assertIn("content", result)
         self.assertIn("fallback content", result.get("content", ""))
+
+    def test_fallback_denial_still_reports_a_daemon_timeout(self):
+        """A timed-out daemon must be reported even when the path is denied.
+
+        The shim counts ``_daemon_timeout`` on the result to charge its read
+        budget and trip the circuit breaker. The allowlist-denied branch used
+        to drop that marker, so every read of a non-allowlisted path paid the
+        full socket budget and the breaker never opened (reproduced on a clean
+        HOME, where temp paths sit outside the packaged ``~`` allowlist).
+        """
+        from toolrecall import client as cl
+
+        os.environ["TOOLRECALL_MCP_ALLOWED_PATHS"] = self.tmpdir
+        _fresh_client_module()
+
+        class _TimedOutClient:
+            def send(self, payload, timeout=None):
+                return {"error": "daemon_timeout"}
+
+        cl._client = _TimedOutClient()
+        res = cl.cached_read("/etc/hosts")
+        self.assertIn("error", res)
+        self.assertIn("access denied", res["error"], "a denied path must stay denied")
+        self.assertTrue(res.get("_daemon_timeout"), "the timeout must still be reported")
 
     def test_cached_read_fallback_blocked_outside_allowlist(self):
         """Fallback cached_read must block paths outside allowed_paths."""

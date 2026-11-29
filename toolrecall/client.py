@@ -250,6 +250,12 @@ def cached_read(
     # Fallback: check allowed_paths ourselves, then read directly
     denied = _fallback_path_denied(path)
     if denied:
+        # The daemon still timed out even though this path may not be read
+        # here. Dropping the marker made the shim's read budget and circuit
+        # breaker blind for every non-allowlisted path: each such read paid
+        # the full socket budget and the breaker never opened.
+        if timed_out:
+            denied = dict(denied, _daemon_timeout=True)
         return denied
     direct = _get_direct_cache().cached_read(path, source=source, agent_id=agent_id)
     if timed_out and isinstance(direct, dict):
