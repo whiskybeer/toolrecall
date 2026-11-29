@@ -129,3 +129,112 @@ def test_required_venvs_is_a_known_config_key(tmp_path, monkeypatch):
     assert not [w for w in caught if "unknown config key" in str(w.message)], (
         "required_venvs must be part of the config schema"
     )
+
+
+# ── A probe that did not complete is not "no shim installed" ──────────────
+#
+# 2026-11-27: the daily report printed `shim=inactive` plus "run --install
+# --venv" for a host whose probe passed 5/5 venvs minutes later. The classifier
+# only ever saw stdout, so a probe killed by the OOM killer (rc -9, empty
+# stdout) and a crashed one (rc 1, traceback) both parsed to "no working venv"
+# — indistinguishable from a host where the shim is genuinely absent, and the
+# operator was pointed at a reinstall instead of the load spike.
+
+
+def test_empty_output_from_a_killed_probe_is_unknown(monkeypatch):
+    monkeypatch.setattr(hc, "_required_venv_globs", lambda: [])
+    probe = hc._classify_shim_output("", 0.5, rc=-9)
+    assert probe["shim_state"] == hc.SHIM_UNKNOWN
+    assert probe["shim_reason"] == "probe_empty"
+
+
+def test_traceback_from_a_crashed_probe_is_unknown(monkeypatch):
+    monkeypatch.setattr(hc, "_required_venv_globs", lambda: [])
+    out = "Traceback (most recent call last):\nMemoryError\n"
+    probe = hc._classify_shim_output(out, 0.5, rc=1)
+    assert probe["shim_state"] == hc.SHIM_UNKNOWN
+    assert probe["shim_reason"] == "probe_crashed"
+
+
+def test_nonzero_rc_with_a_working_venv_stays_active(monkeypatch):
+    """rc only downgrades when nothing working was found.
+
+    A CLI that exits 1 because a *different* discovered venv is bare still
+    reported a working shim; `active` must win over the exit code.
+    """
+    monkeypatch.setattr(hc, "_required_venv_globs", lambda: [])
+    probe = hc._classify_shim_output(ALL_GOOD, 1.0, rc=1)
+    assert probe["shim_state"] == hc.SHIM_ACTIVE
+
+
+def test_parsed_bare_venvs_with_nonzero_rc_keep_their_verdict(monkeypatch):
+    """Rows are evidence: a failing-but-installed shim stays inactive."""
+    monkeypatch.setattr(hc, "_required_venv_globs", lambda: [])
+    probe = hc._classify_shim_output(MIXED, 1.0, rc=1)  # /opt/b still works
+    assert probe["shim_state"] == hc.SHIM_ACTIVE
+
+    all_bare = """❌ /opt/a
+     package: ok | shim: present | applied: yes | probe: FAIL
+"""
+    probe = hc._classify_shim_output(all_bare, 1.0, rc=1)
+    assert probe["shim_state"] == hc.SHIM_INACTIVE
+    assert probe["shim_reason"] == "probe_failed"
+
+
+def test_probe_retries_once_after_an_empty_result(monkeypatch):
+    calls = []
+
+    def fake_once(timeout_s):
+        calls.append(timeout_s)
+        if len(calls) == 1:
+            return {
+                "shim_state": hc.SHIM_UNKNOWN,
+                "shim_reason": "probe_empty",
+                "shim_probe_s": 0.1,
+                "shim_venvs": [],
+                "shim_bare": [],
+                "shim_bare_required": [],
+            }
+        return hc._classify_shim_output(ALL_GOOD, 0.4)
+
+    monkeypatch.setattr(hc, "_probe_shim_once", fake_once)
+    probe = hc._probe_shim_state()
+    assert probe["shim_state"] == hc.SHIM_ACTIVE
+    assert len(calls) == 2
+
+
+def test_probe_does_not_retry_a_timeout(monkeypatch):
+    """Retrying the expensive failure would double the caller's wait."""
+    calls = []
+
+    def fake_once(timeout_s):
+        calls.append(timeout_s)
+        return {
+            "shim_state": hc.SHIM_UNKNOWN,
+            "shim_reason": "probe_timeout",
+            "shim_probe_s": timeout_s,
+            "shim_venvs": [],
+            "shim_bare": [],
+            "shim_bare_required": [],
+        }
+
+    monkeypatch.setattr(hc, "_probe_shim_once", fake_once)
+    probe = hc._probe_shim_state()
+    assert probe["shim_state"] == hc.SHIM_UNKNOWN
+    assert len(calls) == 1
+
+
+def test_probe_does_not_retry_a_genuine_inactive(monkeypatch):
+    calls = []
+
+    def fake_once(timeout_s):
+        calls.append(timeout_s)
+        out = """❌ /opt/a
+     package: ok | shim: present | applied: yes | probe: FAIL
+"""
+        return hc._classify_shim_output(out, 0.3)
+
+    monkeypatch.setattr(hc, "_probe_shim_once", fake_once)
+    probe = hc._probe_shim_state()
+    assert probe["shim_state"] == hc.SHIM_INACTIVE
+    assert len(calls) == 1

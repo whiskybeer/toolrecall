@@ -380,6 +380,15 @@ Safer options:
   probe that does not finish is reported as `unknown`, never `inactive`: a
   timeout is absence of evidence, and mapping it to `inactive` made the daily
   report tell operators to reinstall a working shim.
+- **Shim probe retry:** `TOOLRECALL_SHIM_PROBE_TOTAL_S` (default 75 s) bounds the
+  whole verdict, retry included. A probe that produced *nothing* — killed (rc
+  `-9`, empty stdout) or crashed (non-zero rc, no parseable venv block) — is
+  retried once, because those are cheap and are exactly the load-spike failures
+  that made the 2026-11-27 cron report `shim=inactive` for a host whose probe
+  passed 5/5 venvs minutes later. Timeouts are not retried: they are the
+  expensive failure, and retrying them would double the wait a caller must
+  allow. Such failures now report `unknown` with `shim_reason` `probe_empty` /
+  `probe_crashed`, so the verdict is never confused with a missing shim.
 - **Flags:**
   - `--json` — one JSON object: `{"health": {...}, "warnings": [...]}`, plus
     `"cleanup": {...}` when `--clean-stale` is given.

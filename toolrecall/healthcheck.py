@@ -57,6 +57,19 @@ try:
 except ValueError:  # a bad env value must not break a health check
     SHIM_PROBE_TIMEOUT_S = 60.0
 
+# Total wall clock for the shim verdict, retry included. Kept under the cron
+# wrapper's 120 s budget for `healthcheck --json` (which also runs `stats`).
+try:
+    SHIM_PROBE_TOTAL_S = float(os.environ.get("TOOLRECALL_SHIM_PROBE_TOTAL_S", "75"))
+except ValueError:
+    SHIM_PROBE_TOTAL_S = 75.0
+
+# Failures that mean "the probe did not run", not "no shim is installed" — and
+# that are cheap to redo. `probe_timeout` is deliberately absent: retrying the
+# expensive failure would double the wait the caller must allow for.
+_RETRYABLE_PROBE_REASONS = frozenset({"probe_empty", "probe_crashed", "probe_error"})
+_MIN_PROBE_RETRY_S = 5.0
+
 SHIM_ACTIVE = "active"
 SHIM_INACTIVE = "inactive"
 SHIM_UNKNOWN = "unknown"
@@ -292,21 +305,12 @@ def _scan_recent_log() -> tuple[str, int, int]:
     return (path, errors, warnings_n)
 
 
-def _probe_shim_state() -> ShimProbe:
-    """Classify the shim from one bounded `shim --status --all` probe.
+def _probe_shim_once(timeout_s: float) -> ShimProbe:
+    """One bounded `shim --status --all` probe, classified.
 
-    Three states, because a probe that did not complete is NOT evidence that the
-    shim is missing (2026-11-10: a 20 s budget against a 10.8-17.1 s probe
-    reported a working shim as `inactive`, and the operator was told to reinstall
-    it):
-
-        active    ``applied: yes`` AND ``probe: pass``
-        inactive  the probe completed and found no working shim
-        unknown   the probe did not complete (timeout / spawn error)
-
-    Both markers are required. A `.pth` that imports but is not applied means
-    real interpreters still start unshimmed (2026-11-07 zz_-ordering bug), and an
-    applied hook whose probe fails is not serving reads either.
+    Every exit path is classified, including the ones that produced nothing:
+    the return code and an empty stdout are evidence about whether the probe
+    RAN, not about whether a shim is installed.
     """
     t0 = time.monotonic()
     try:
@@ -314,7 +318,7 @@ def _probe_shim_state() -> ShimProbe:
             _validated_toolrecall_bin() + ["shim", "--status", "--all"],
             capture_output=True,
             text=True,
-            timeout=SHIM_PROBE_TIMEOUT_S,
+            timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -336,7 +340,50 @@ def _probe_shim_state() -> ShimProbe:
         }
 
     elapsed = round(time.monotonic() - t0, 2)
-    return _classify_shim_output(r.stdout or "", elapsed)
+    return _classify_shim_output(r.stdout or "", elapsed, rc=r.returncode)
+
+
+def _probe_shim_state() -> ShimProbe:
+    """Classify the shim, retrying ONCE a probe that did not complete.
+
+    Three states, because a probe that did not complete is NOT evidence that the
+    shim is missing (2026-11-10: a 20 s budget against a 10.8-17.1 s probe
+    reported a working shim as `inactive`, and the operator was told to reinstall
+    it):
+
+        active    ``applied: yes`` AND ``probe: pass``
+        inactive  the probe completed and found no working shim
+        unknown   the probe did not complete (timeout / crash / empty output)
+
+    Both markers are required. A `.pth` that imports but is not applied means
+    real interpreters still start unshimmed (2026-11-07 zz_-ordering bug), and an
+    applied hook whose probe fails is not serving reads either.
+
+    2026-11-27: the daily cron reported `shim=inactive` + "run --install" while
+    the same probe passed 5/5 venvs minutes later. The probe had been KILLED
+    (load spike) and its empty stdout was read as a verdict. Crash/empty/spawn
+    failures are now retried once inside ``SHIM_PROBE_TOTAL_S``; a timeout is
+    not, because it is the expensive failure and retrying it doubles the wait a
+    caller's own timeout has to cover.
+    """
+    deadline = time.monotonic() + SHIM_PROBE_TOTAL_S
+    probe = _probe_shim_once(min(SHIM_PROBE_TIMEOUT_S, SHIM_PROBE_TOTAL_S))
+    remaining = deadline - time.monotonic()
+    if (
+        probe["shim_state"] == SHIM_UNKNOWN
+        and probe.get("shim_reason") in _RETRYABLE_PROBE_REASONS
+        and remaining >= _MIN_PROBE_RETRY_S
+    ):
+        log.debug("shim probe did not complete (%s) — retrying once", probe.get("shim_reason"))
+        retry = _probe_shim_once(min(SHIM_PROBE_TIMEOUT_S, remaining))
+        # Report the retry's verdict, but keep the first failure's elapsed time
+        # visible: a 0.1 s empty attempt followed by a 4 s success is a
+        # different story from one 60 s run.
+        retry["shim_probe_s"] = round(
+            (probe.get("shim_probe_s") or 0) + (retry.get("shim_probe_s") or 0), 2
+        )
+        probe = retry
+    return probe
 
 
 def _parse_shim_venvs(out: str) -> list[dict]:
@@ -377,7 +424,7 @@ def _required_venv_globs() -> list[str]:
         return []
 
 
-def _classify_shim_output(out: str, elapsed: float | None = None) -> ShimProbe:
+def _classify_shim_output(out: str, elapsed: float | None = None, rc: int = 0) -> ShimProbe:
     """Classify one ``shim --status --all`` output into a truthful verdict.
 
     ``active`` requires a venv with BOTH markers, and no REQUIRED venv bare.
@@ -388,6 +435,13 @@ def _classify_shim_output(out: str, elapsed: float | None = None) -> ShimProbe:
     ``applied: yes`` while another supplies ``probe: pass`` is not a working
     shim, and aggregating each marker separately reported ``active`` for a host
     where no venv worked (2026-11-11 review).
+
+    ``rc`` decides between "no shim" and "no answer". A probe that was killed
+    (rc -9, empty stdout) or crashed (rc 1, traceback on stdout) produced no
+    evidence either way, and reading it as ``inactive`` told an operator to
+    reinstall a working shim (2026-11-27 daily cron). The downgrade is narrow on
+    purpose: parsed rows still win, because a CLI that exits non-zero merely
+    because ANOTHER discovered venv is bare is describing a working shim.
 
     Falls back to the old substring behaviour when the output carries no
     parseable venv blocks (older CLI, unknown format) — never worse than before.
@@ -406,10 +460,14 @@ def _classify_shim_output(out: str, elapsed: float | None = None) -> ShimProbe:
     required = _required_venv_globs()
     bare_required = [p for p in bare if any(fnmatch.fnmatch(p, g) for g in required)]
 
-    if bare_required:
+    if not out.strip():
+        state, reason = SHIM_UNKNOWN, "probe_empty"
+    elif bare_required:
         state, reason = SHIM_INACTIVE, "required_venv_bare"
     elif has_working:
         state, reason = SHIM_ACTIVE, ""
+    elif rc != 0 and not venvs:
+        state, reason = SHIM_UNKNOWN, "probe_crashed"
     elif applied:
         state, reason = SHIM_INACTIVE, "probe_failed"
     elif probe_pass:
