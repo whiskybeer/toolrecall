@@ -105,9 +105,13 @@ class TestEnsureShimRealVenv(unittest.TestCase):
         if self.skip:
             self.skipTest(self.skip_reason)
         venv = self._v()
-        # ensure idempotent double-run
-        self.assertTrue(venv_mod.ensure_shim(venv))
-        self.assertTrue(venv_mod.ensure_shim(venv))
+        # ensure idempotent double-run; the message carries shim_status so a
+        # failure on a foreign machine names the step that broke instead of a
+        # bare "False is not true".
+        ok = venv_mod.ensure_shim(venv)
+        self.assertTrue(ok, f"ensure_shim failed: {venv_mod.shim_status(venv)}")
+        ok2 = venv_mod.ensure_shim(venv)
+        self.assertTrue(ok2, f"ensure_shim (2nd, idempotent) failed: {venv_mod.shim_status(venv)}")
         self.assertTrue(
             os.path.isfile(os.path.join(self.sp, "tr_shim.pth")),
             ".pth must be present after ensure_shim",
@@ -121,8 +125,10 @@ class TestEnsureShimRealVenv(unittest.TestCase):
         if self.skip:
             self.skipTest(self.skip_reason)
         venv = self._v()
-        self.assertTrue(venv_mod.ensure_shim(venv))
-        self.assertTrue(venv_mod.uninstall_shim(venv))
+        ok = venv_mod.ensure_shim(venv)
+        self.assertTrue(ok, f"ensure_shim failed: {venv_mod.shim_status(venv)}")
+        un = venv_mod.uninstall_shim(venv)
+        self.assertTrue(un, f"uninstall_shim failed: {venv_mod.shim_status(venv)}")
         self.assertFalse(
             os.path.exists(os.path.join(self.sp, "tr_shim.pth")),
             ".pth must be gone after uninstall",

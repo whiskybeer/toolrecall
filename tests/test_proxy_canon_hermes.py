@@ -190,6 +190,7 @@ import unittest  # noqa: E402
 import pytest  # noqa: E402
 
 import toolrecall.proxy as proxy_mod  # noqa: E402
+import toolrecall.proxy.server as proxy_server_mod  # noqa: E402
 
 
 class _MockLLMHandler(http.server.BaseHTTPRequestHandler):
@@ -311,8 +312,14 @@ class TestCanonicalizeDefaultHTTP(unittest.TestCase):
         _MockLLMHandler.call_count = 0
         # canonicalize_default=hermes for this test (monkey-patched — the
         # handler calls the module function per request).
-        self._orig_canon_default = proxy_mod._canonicalize_default
-        proxy_mod._canonicalize_default = lambda: "hermes"
+        # Patch the module the HANDLER reads (_canonicalize_default is bound
+        # into proxy.server's namespace at import). Patching the package
+        # attribute left the handler on the config value, so these tests only
+        # passed on a machine whose config sets canonicalize_default="hermes"
+        # — on a clean HOME (every CI runner) the profile was "" and the proxy
+        # bypassed the cache entirely, turning the expected HIT into STREAM.
+        self._orig_canon_default = proxy_server_mod._canonicalize_default
+        proxy_server_mod._canonicalize_default = lambda: "hermes"
         self.addCleanup(self._restore_default)
         # Inter-test hygiene: unittest orders alphabetically and the sibling
         # test above may leave entries under the same canon hash space. A
@@ -331,7 +338,7 @@ class TestCanonicalizeDefaultHTTP(unittest.TestCase):
         assert pong.get("api_entries_cleared") is not None, f"scope=api invalidate failed: {pong}"
 
     def _restore_default(self):
-        proxy_mod._canonicalize_default = self._orig_canon_default
+        proxy_server_mod._canonicalize_default = self._orig_canon_default
 
     def test_headerless_default_profile_replays(self):
         proxy = _HTTPHarness.start_proxy(self)
