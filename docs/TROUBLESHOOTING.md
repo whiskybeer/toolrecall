@@ -317,9 +317,10 @@ toolrecall shim --status --all                  # which venvs drifted
 toolrecall shim --install --venv <path> --yes   # converge it
 ```
 When the running install is a source checkout, `shim --install` overlays the
-venv onto the live tree (`zz_toolrecall_repo.pth` — the same mechanism
-`scripts/repo_overlay.py` uses for the pipx venv), so it imports this tree and
-cannot drift again. On a read-only venv the install reports failure instead of
+venv directly onto the live tree (`00_toolrecall_repo.pth` — sorting before
+`tr_shim.pth`, analogous to `scripts/repo_overlay.py` for the pipx venv),
+replacing any frozen `site-packages/toolrecall` snapshot so it imports this
+tree and cannot drift again. On a read-only venv the install reports failure instead of
 a false ✅; reinstall the package there with `pip install -e /path/to/repo`.
 
 **The pipx venv overlay can be shadowed.** `overlay_state()` used to call any

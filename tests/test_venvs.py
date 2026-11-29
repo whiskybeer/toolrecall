@@ -380,6 +380,56 @@ class TestShimManifestDrift(unittest.TestCase):
         )
         self.assertFalse(os.path.isdir(stale), "shadowing snapshot dir must be removed")
 
+    def test_ensure_shim_source_tree_skips_pip_install(self):
+        """A source-tree install overlays directly without hitting PyPI first."""
+        venv = self._fake_venv()
+        os.makedirs(venv.site_packages, exist_ok=True)
+        real_overlay = venv_mod._overlay_into
+        state = {"present": False}
+
+        def fake_manifest(_python):
+            return "aaa" if state["present"] else None
+
+        def fake_overlay(v, root):
+            state["present"] = True
+            return real_overlay(v, root)
+
+        with (
+            patch.object(venv_mod, "_running_manifest", return_value="aaa"),
+            patch.object(venv_mod, "_venv_manifest", side_effect=fake_manifest),
+            patch.object(venv_mod, "_install_toolrecall") as mock_install,
+            patch.object(venv_mod, "_source_root", return_value=self.tmp),
+            patch.object(venv_mod, "_overlay_into", side_effect=fake_overlay),
+            patch.object(venv_mod, "_pth_source", return_value=os.path.join(self.a, "shim.py")),
+            patch.object(venv_mod, "_importable", return_value=True),
+            patch.object(venv_mod, "_shim_applied", return_value=True),
+        ):
+            self.assertTrue(venv_mod.ensure_shim(venv))
+        mock_install.assert_not_called()
+        self.assertTrue(os.path.isfile(os.path.join(venv.site_packages, venv_mod._OVERLAY_PTH)))
+
+    def test_ensure_shim_source_tree_replaces_matching_snapshot(self):
+        """Even if a frozen snapshot matches today, source-tree install overlays it."""
+        venv = self._fake_venv()
+        os.makedirs(venv.site_packages, exist_ok=True)
+        snap = os.path.join(venv.site_packages, "toolrecall")
+        os.makedirs(snap)
+        with open(os.path.join(snap, "shim.py"), "w") as fh:
+            fh.write("# matches release\n")
+        with (
+            patch.object(venv_mod, "_running_manifest", return_value="aaa"),
+            patch.object(venv_mod, "_venv_manifest", return_value="aaa"),
+            patch.object(venv_mod, "_install_toolrecall") as mock_install,
+            patch.object(venv_mod, "_source_root", return_value=self.tmp),
+            patch.object(venv_mod, "_pth_source", return_value=os.path.join(self.a, "shim.py")),
+            patch.object(venv_mod, "_importable", return_value=True),
+            patch.object(venv_mod, "_shim_applied", return_value=True),
+        ):
+            self.assertTrue(venv_mod.ensure_shim(venv))
+        mock_install.assert_not_called()
+        self.assertFalse(os.path.isdir(snap), "frozen snapshot dir must be replaced by overlay")
+        self.assertTrue(os.path.isfile(os.path.join(venv.site_packages, venv_mod._OVERLAY_PTH)))
+
     def test_uninstall_removes_overlay_pth(self):
         venv = self._fake_venv()
         os.makedirs(venv.site_packages, exist_ok=True)

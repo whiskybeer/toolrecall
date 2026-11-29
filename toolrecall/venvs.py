@@ -655,8 +655,12 @@ def ensure_shim(venv: Venv) -> bool:
          agrees while the code differs — a hand-synced snapshot, an editable
          install whose dist-info lags its tree, or a repo running ahead of an
          unchanged ``__version__`` — which is how shimmed agent venvs silently
-         kept pre-fix shim behaviour. On drift: upgrade from the index, then —
-         when the running install is a source tree — overlay the venv onto it.
+         kept pre-fix shim behaviour. When the running install is a source
+         checkout (``_source_root() is not None``), overlay the venv onto it
+         directly via ``00_toolrecall_repo.pth`` (and replace any frozen
+         ``site-packages/toolrecall`` snapshot even if it matches today's
+         bytes, so later commits cannot re-introduce drift). For release
+         installs (``_source_root() is None``), upgrade from the index.
       2. Copy ``tr_shim.pth`` into ``venv.site_packages``.
       3. Probe ``import toolrecall.shim`` from a neutral cwd and re-read the
          fingerprint.
@@ -669,16 +673,16 @@ def ensure_shim(venv: Venv) -> bool:
     # Step 1: content identity, not version identity.
     running = _running_manifest()
     target = _venv_manifest(venv.python)
-    if target is None or (running is not None and target != running):
-        # Index first: it is the release-tracked path and a no-op when the
-        # index has nothing newer (which is exactly the dev-ahead case).
+    source = _source_root()
+    needs_sync = target is None or (running is not None and target != running)
+    if source is not None:
+        has_snapshot = os.path.isdir(os.path.join(venv.site_packages, "toolrecall"))
+        if needs_sync or has_snapshot:
+            _overlay_into(venv, source)
+            target = _venv_manifest(venv.python)
+    elif needs_sync:
         _install_toolrecall(venv)
         target = _venv_manifest(venv.python)
-        if running is not None and target != running:
-            source = _source_root()
-            if source is not None:
-                _overlay_into(venv, source)
-                target = _venv_manifest(venv.python)
     # Step 2: drop the .pth (idempotent)
     try:
         shutil.copy2(_pth_source(), os.path.join(venv.site_packages, "tr_shim.pth"))

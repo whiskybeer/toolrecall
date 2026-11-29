@@ -26,6 +26,7 @@
 - **Go client resolves the socket like the Python client** (`go-client/main.go`): it skipped `TOOLRECALL_UDS_PATH`, the foreign-uid `XDG_RUNTIME_DIR` guard and the `/run/user/<uid>` step, so in shells without `XDG_RUNTIME_DIR` it dialled a path the systemd daemon was not on.
 - **`[cache].hash_algorithm`:** any value other than `sha256` silently selected md5 (a typo changed every cache key). Unknown values now warn and use sha256; `md5` still works but emits a `FutureWarning` — it was a one-release rollback aid since 0.8.22.
 - **`mypy --check-untyped-defs` is now on** (`make type`, `linux-ci`): the bodies of unannotated functions were never checked. It found 31 errors (reused variable types, `None`-typed attributes, a redefined name, a Windows-only constant); all fixed. One behaviour change: `DaemonServer.stop()` no longer warns "server close failed" when it runs before a socket was bound.
+- **Shim overlay-first for source checkouts (`toolrecall/venvs.py`):** `ensure_shim()` now overlays target venvs onto `_source_root()` directly via `00_toolrecall_repo.pth` (and replaces any frozen `site-packages/toolrecall` snapshot even when bytes match at a release commit) instead of running `pip install --upgrade` first, preventing shimmed venvs from drifting on subsequent commits.
 
 
 ### Performance
