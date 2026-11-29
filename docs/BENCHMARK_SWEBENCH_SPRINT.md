@@ -373,4 +373,52 @@ Run on 2026-11-29 (`bench/commit0-crossover`, `c390e00`) using our Docker-free D
 3. **Reliability & leak audit:** `0` non-empty stderr files (`0` HTTP 400/5xx or proxy errors), `0` `exact_oracle_matches`, and `0` leaks (`leak_mentions=0` on both `working_set` runs and Claude `baseline`; `1` false-positive substring match on Hermes `baseline` from the Python virtualenv directory name).
 
 
+---
+
+## 11. Working-Set Model-Cooperation Prompts & Eager Boundary Evaluation *(Evaluated & Reverted — Net Negative vs. Silent Proxy)*
+
+> **Status: Experimental code evaluated and reverted (2026-11-29).**  
+> Prompt-guided model cooperation (`inject_prompt`, `AGENTS.md`/`CLAUDE.md` guidance, `<!-- ws:task-done -->` / `<!-- ws:release -->` markers, and eager `task-done` boundary cuts) was tested across Hermes (`10`- and `15`-issue sprints) and Claude Code (`10`-issue sprint). Across follow-up runs it proved **net negative vs. silent proxy working-set (`none`)** due to output-token inflation (`+33%–60%` at matched turn counts) and premature boundary cuts triggering extra waves and a page-in. The code was reverted so Working Set remains purely silent.
+
+### 11a. 10-Issue Hermes Smoke (`none` vs. `inject` vs. `agents`)
+
+Run on 2026-11-28 (`working_set_token_savings`, built on `bench/commit0-crossover` @ `463a03b`) on Hermes (`deepseek/deepseek-v4.1-flash-1017` via OpenRouter) across the first `10` verified Django instances in `~/bench-data/swe-dj/inst/` (`django__django-15738, 15851, 15902, 15996, 16041, 16046, 16139, 16229, 16255, 16379`) with `--hermes-spill-max-bytes 16384 --working-set --cleanup-arm-repos`.
+
+| Arm / Prompt Mode | Pass | Cost (`$`) | USD Δ vs Base | USD Δ vs `none` | Prompt Tok | PT Δ vs Base | Peak PT | Cache Read % | Turns | Out Tok | Mean Asst Chars | WS Waves (`Items`, `Est Tok`) | `file_released` | Markers (`td` / `rel`) | `ws_evicted` Page-ins | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|
+| `continuous_baseline` | **10/10** | `$0.0996` | `0.0%` | — | `8,244,664` | `0.0%` | `108,564` | `98.72%` | `125` | `28,787` | `65.3` | `0` (`0`, `0`) | `0` | `0 / 0` | `0` | `748.1s` |
+| `ws (none)` | **10/10** | `$0.0908` | `-8.8%` | `0.0%` | `7,005,595` | `-15.0%` | `85,784` | `98.06%` | `125` | `34,437` | `75.0` | `1` (`79`, `39,071`) | `0` | `0 / 0` | `0` | `783.9s` |
+| `ws (inject)` | **10/10** | `$0.0924` | `-7.3%` | `+1.8%` | `7,299,263` | `-11.5%` | `85,762` | `98.15%` | `134` | `31,744` | **`58.4`** | `1` (`87`, `34,506`) | **`6`** | **`10 / 0`** | `0` | `664.1s` |
+| `ws (agents)` *(1)* | **10/10** | **`$0.0730`** | **`-26.8%`** | **`-19.6%`** | **`5,688,642`** | **`-31.0%`** | `83,297` | `97.86%` | **`106`** | **`25,803`** | `63.7` | `1` (`78`, `35,872`) | `0` | `0 / 0` | `0` | **`466.5s`** |
+| *Ref: `ws (none_rep2)` (2)* | *10/10* | *`$0.0821`* | *`-17.5%`* | *`-9.5%`* | *`6,246,897`* | *`-24.2%`* | *`82,163`* | *`97.78%`* | *`115`* | *`32,152`* | *`79.8`* | *`1` (`67`, `40,284`)* | *`0`* | *`0 / 0`* | *`0`* | *`428.7s`* |
+
+*(1) Loaded from `sprint_root/AGENTS.md` (`Turn 1 PT = 13,268` vs `12,396` in `ws (none)`). (2) Initial `agents` run prior to staging `sprint_root/AGENTS.md`: Hermes ignores `HERMES_HOME/AGENTS.md` (`Turn 1 PT = 12,396`, identical to `ws (none)`), making it a valid second `none` replicate under identical inputs.*
+
+### 11b. 10-Issue Claude Code (`sonnet`) A/B (`none` vs. `inject` + Eager Boundary)
+
+Run on 2026-11-29 on Claude Code (`claude` CLI, `sonnet`, `/tmp/tr-swe10-claude-ws-ab/`) across the same `10` Django issues with `--claude-working-set --max-spend-usd 0` and eager `task-done` boundary triggering enabled.
+
+| Arm / Prompt Mode | Pass | CLI Cost (`$`) | 5m API Est (`$`) | 1h API Est (`$`) | Prompt Tok | Peak PT | Cache Read % | `cw` (`1h`) Tok | Turns | Out Tok | Mean Asst Chars | Markers (`td`) | Eager Checks | WS Waves | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ws (none)` | **8/10** | **`$0.6849`** | **`$1.2324`** | **`$1.3723`** | **`2,364,729`** | **`62,217`** | `97.36%` | `62,215` | **56** | **`20,556`** | **`457.3`** | `0/10` | `0` | `0` | **`432.1s`** |
+| `ws (inject)` | **8/10** | `$0.7127` (`+4.1%`) | `$1.3479` (`+9.4%`) | `$1.4779` (`+7.7%`) | `2,786,484` (`+17.8%`) | `66,639` | **`97.92%`** | **`57,807`** | `61` (`+5`) | `20,836` | `526.4` (`+15.1%`) | **`10/10`** | `8` (`max 14,189 < 15k`) | `0` | `793.5s` |
+
+- Zero HTTP 400/OAuth errors, `0` `is_error`, and `0` `stderr` bytes; static Turn-1 `system[1]` injection (`+256` PT on Turn 1: `20,545` vs `20,289`) preserved Anthropic prefix caching (`Turn 2` `cr = 20,543`, overall `97.92%`), and Sonnet emitted `<!-- ws:task-done -->` on `10/10` issues. However, accumulated evictable context peaked at `14,189` tokens (`< 15,000` `min_batch_tokens`), and `inject` took `+5` extra turns with `+15.1%` longer assistant text (`+4.1%` higher CLI `$`).
+
+### 11c. 15-Issue Hermes Follow-Up (`run1_0_15`, Eager Boundary ON, Issues `1..15`)
+
+Run on 2026-11-29 on Hermes (`deepseek/deepseek-v4.1-flash-1017`, `/tmp/tr-swe15-ws-prompt-n3/run1_0_15/`) across `15` Django issues (`django__django-15738..16485`) with eager `task-done` boundary triggering enabled. Slice 2 (`run2_15_30`) was halted early once the regression mechanism was unambiguous.
+
+| Arm / Prompt Mode | Pass | Cost (`$`) | USD Δ vs `none` | Prompt Tok | Peak PT | Cache Read % | Fresh Input | Turns | Out Tok | Mean Asst Chars | WS Waves (`tb`) | Evicted (`Msgs`, `Est Tok`, `file_rel`) | Markers (`td` / `rel`) | `ws_evicted` Page-ins | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---:|---:|
+| `ws (none)` | **15/15** | **`$0.1033`** | `0.0%` | **`8,372,307`** | **`86,033`** | `98.15%` | **`154,835`** | **149** | **`31,098`** | **`60.3`** | `1` (`0`) | `81`, `37,103`, `0` | `0 / 0` | **`0`** | **`750.5s`** |
+| `ws (inject)` | **15/15** | `$0.1206` | `+16.7%` | `9,560,549` | `98,975` | **`98.29%`** | `163,173` | `155` | `41,494` (`+33.4%`) | `96.3` (`+60%`) | `1` (`0`) | `76`, `39,493`, `0` | `0 / 0` | `0` | `1108.3s` |
+| `ws (agents)` | **15/15** | `$0.1284` | `+24.3%` | `9,752,484` | `106,214` | `97.66%` | `228,388` (`+47.5%`) | `150` | `49,885` (`+60.4%`) | `97.6` (`+62%`) | `3` (`1`) | `137`, `87,019`, **`7`** | **`15 / 0`** | **`1`** | `1104.9s` |
+
+### Why Prompting & Eager Boundary Cuts Lost (and Were Reverted)
+1. **Output-token inflation (`+33%–60%`) erased input savings:** Instructing the model to record `file:line` anchors/conclusions and append `<!-- ws:task-done -->` caused it to generate substantially longer replies at essentially matched turn counts (`150` vs `149` turns in `run1_0_15`: `49,885` vs `31,098` output tokens; `41,494` in `inject`). Because output tokens cost ~10×–50× cached input tokens, extra output spend immediately overwhelmed any working-set prompt shrinkage.
+2. **Eager task-boundary cuts caused extra waves and our first page-in:** In `run1_0_15 / agents`, the eager `[task-boundary]` wave fired early as designed (`43.9k → 14.7k`, `tail=7.6k`, `7` `file_released`), but early eviction led to `3` total waves (`228.4k` fresh input tokens vs `154.8k` in `none`) and the **first observed `ws_evicted` page-in** (`1` vs `0` across all silent runs). Silent `none` waited and performed `1` clean wave at `60k`.
+3. **Engineering takeaways preserved:** Static Turn-1 injection in Anthropic `system[1]` and OpenAI `messages[0]` is mechanically prefix-cache-safe (`97.92%–98.29%` `cr`, `0` API errors), and future Hermes sprint harnesses should note that Hermes reads `AGENTS.md` from `cwd` (`sprint_root`) down from git root rather than `HERMES_HOME/AGENTS.md` (`prompt_builder.py`). Silent proxy Working Set (`none`) remains the clear winner.
+
+
 

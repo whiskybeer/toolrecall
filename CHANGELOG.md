@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Features & Working Set
+- **Unified forward-proxy Working Set Eviction (`toolrecall/working_set.py`, `toolrecall/proxy/working_set_policy.py`):** Replaced the standalone `plugins/hermes-working-set/` plugin with a provider-aware forward-proxy Working Set policy operating on `/v1/chat/completions` and `/v1/messages`:
+  - **Provider-split defaults:** Enabled by default for OpenAI/OpenRouter (`[forward_proxy] working_set = true`, `60k/20k/25k` thresholds) and **opt-in (default `false`)** for Anthropic/Claude (`[forward_proxy] working_set_anthropic`, `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC`, or `"anthropic_enabled": true` in `working_set.json`, with `30k/10k/15k` `5m` and `60k/20k/25k` `ttl: "1h"` thresholds plus 4-slot pinned breakpoints).
+  - **Lossless eviction & pruning:** Evicts superseded file reads and stale `tool` / `tool_result` outputs (including ephemeral `web_search` / `web_extract` results and chunk-level dedup via `TOOLRECALL_DEDUP_CHUNKS`), keeps assistant `tool_calls` input eviction opt-in (`evict_tool_inputs = false` by default) to avoid stub-imitation hallucinations, persists sticky evicted keys + per-conversation Anthropic pin state (`working_set_state.json`), rotates `working_set_decisions.jsonl`, and auto-prunes archived `ws_evicted/` blobs (`7` days / `50 MB` / `2,000` files).
+
 ### Security & Fail-Closed
 - **`cached_shell_exec` now fails closed when the daemon is down** (`toolrecall/client.py`), matching `cached_terminal` instead of bypassing `SecurityGate` via local execution; `refresh_file` fallback now enforces `allowed_paths`.
 - **`SecurityGate.check_ast_injection`** (`toolrecall/daemon.py`) now recurses into nested `dict` and `list` arguments instead of checking only top-level string values.
@@ -39,7 +44,11 @@
 ### Removed
 - Unreferenced code (no caller in the package, tests, docs, scripts or bench): `cache.invalidate_browser_url`, `cli._ensure_shim`, `cli._toolrecall_command_for_hook`, `docs._ensure_meta_table`, `docs_sources._parse_urls`, `replay.active_mode`, `storage.backend_supports_sync`, `toml_serializer._is_inline_compatible`, `odysseus._check_cache`, and the `Config` properties `mcp_allowed_terminal_patterns`, `mcp_require_validator`, `docs_index_ttl`, `terminal_ttl` (callers read `config.get` directly).
 
+### Benchmarks & Tooling
+- **Long-horizon & eval benchmarks (`bench/`):** Added Docker-free DeepSWE v1.1 paired continuous harness (`bench/ab_deepswe.py`), Commit0 crossover harness (`bench/ab_commit0_crossover.py`), Langfuse eval-loop exported-verdict benchmark (`bench/langfuse_verdict_export.py`), and `ws_evicted` DB replay tool (`bench/replay_working_set_db.py`), plus `--issue-offset` / `--shuffle-seed` / `--working-set` support in `bench/ab_swebench_sprint.py`. Standardized benchmark deltas and documentation to use negative percentages (`-X%`) for cost/token reductions and positive (`+X%`) for increases.
+
 ### Docs
+- **Working Set & benchmark documentation (`README.md`, `docs/FORWARD_PROXY.md`, `docs/CLAUDE_CODE_INTEGRATIONS.md`, `docs/AGENT_COMPATIBILITY.md`, `docs/BENCHMARK_SWEBENCH_SPRINT.md`, `docs/BENCHMARK_COMMIT0_CROSSOVER.md`, `docs/COST_SAVINGS.md`):** Documented unified forward-proxy Working Set defaults (OpenAI/OpenRouter default ON, Anthropic/Claude opt-in, `evict_tool_inputs` opt-in), blob pruning, Commit0 crossover findings, 40-issue SWE-bench sprint + reverted prompt/eager-boundary evaluation, and DeepSWE v1.1 results. Completed `docs/CONFIG_REFERENCE.md` coverage for `TOOLRECALL_DEDUP_CHUNKS`, `TOOLRECALL_SPILL_FILE_DIR`, `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC`, and agent compaction env vars.
 - **One story for the `allowed_paths` default** (`README.md`, `SECURITY.md` §1.B, `docs/CONFIG_REFERENCE.md`, packaged `config.toml`, `toml_serializer.DEFAULT_CONFIG`): the packaged base is `["~"]`, `toolrecall init` writes `["/tmp", "~/.toolrecall"]`, and a list in your config replaces the base. The README had quoted a value only `DEFAULT_CONFIG` carried. `DEFAULT_CONFIG` is aligned with the base and a test fails if they drift.
 - **`SECURITY.md` §1.G documents the cognitive and AST argument scans** — what they refuse, that they are on by default, the legitimate calls they also block, that there is no per-tool exemption, and what they miss. Also corrected: the shim row claimed `subprocess` is patched (removed in v0.8.19), and a stale test count.
 - **`docs/ARCHITECTURE.md` §2** now states what the Agnostic, Fail-closed, Transparent and Local principles actually cover, including the agent-specific adapters, the read/management fallbacks, the on-by-default behaviours and the update check; the MCP bridge is no longer described as logic-free.
@@ -84,7 +93,11 @@
   file and never its contents, which `logging_setup`'s sensitive-data policy already excludes.
   The fixture is renamed `env_path`; the operator log keeps its detail.
 
+### Benchmarks & Tooling
+- **Long-horizon & eval benchmarks (`bench/`):** Added Docker-free DeepSWE v1.1 paired continuous harness (`bench/ab_deepswe.py`), Commit0 crossover harness (`bench/ab_commit0_crossover.py`), Langfuse eval-loop exported-verdict benchmark (`bench/langfuse_verdict_export.py`), and `ws_evicted` DB replay tool (`bench/replay_working_set_db.py`), plus `--issue-offset` / `--shuffle-seed` / `--working-set` support in `bench/ab_swebench_sprint.py`. Standardized benchmark deltas and documentation to use negative percentages (`-X%`) for cost/token reductions and positive (`+X%`) for increases.
+
 ### Docs
+- **Working Set & benchmark documentation (`README.md`, `docs/FORWARD_PROXY.md`, `docs/CLAUDE_CODE_INTEGRATIONS.md`, `docs/AGENT_COMPATIBILITY.md`, `docs/BENCHMARK_SWEBENCH_SPRINT.md`, `docs/BENCHMARK_COMMIT0_CROSSOVER.md`, `docs/COST_SAVINGS.md`):** Documented unified forward-proxy Working Set defaults (OpenAI/OpenRouter default ON, Anthropic/Claude opt-in, `evict_tool_inputs` opt-in), blob pruning, Commit0 crossover findings, 40-issue SWE-bench sprint + reverted prompt/eager-boundary evaluation, and DeepSWE v1.1 results. Completed `docs/CONFIG_REFERENCE.md` coverage for `TOOLRECALL_DEDUP_CHUNKS`, `TOOLRECALL_SPILL_FILE_DIR`, `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC`, and agent compaction env vars.
 - **README claims now match the published benchmark page.** The measured section leads with the
   cross-domain suite: billed cost −9.9% to −89.2% across the eight-domain suite, Django 5.1.4
   endurance 12.0–41.3% on realistic `offset`/`limit` reads and 76.6–78.3% on heavy-context reads,
