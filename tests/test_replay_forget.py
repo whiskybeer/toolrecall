@@ -65,12 +65,39 @@ class TestReplayForget(unittest.TestCase):
             self._store_api("trace_h2", "data2")
             self._store_api("trace_other", "data3")
 
-            res = cache.forget_run(tmpdir)
+            # a caller-supplied path is honoured only inside mcp.allowed_paths
+            with patch.dict(os.environ, {"TOOLRECALL_MCP_ALLOWED_PATHS": tmpdir}):
+                res = cache.forget_run(tmpdir)
             self.assertEqual(res["forgotten"], 2)
 
             self.assertFalse(cache.cached_api_check("trace_h1")["cached"])
             self.assertFalse(cache.cached_api_check("trace_h2")["cached"])
             self.assertTrue(cache.cached_api_check("trace_other")["cached"])
+
+    def test_forget_path_outside_allowlist_is_not_read(self):
+        """A caller-supplied path outside `mcp.allowed_paths` is never opened.
+
+        CodeQL py/path-injection: `forget_run` used to read whatever path it was
+        handed, so a socket client could make the daemon open an arbitrary file
+        and mine it for `request_hash` values. Only allowlisted paths count as
+        paths now; anything else is treated as a plain (non-matching) target.
+        """
+        with tempfile.TemporaryDirectory() as fake_home, tempfile.TemporaryDirectory() as outside:
+            allowed = os.path.join(fake_home, "allowed")
+            os.makedirs(allowed)
+            trace = os.path.join(outside, "trace.jsonl")
+            with open(trace, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"request_hash": "outside_h1"}) + "\n")
+
+            self._store_api("outside_h1", "not-to-be-mined")
+            env = {"HOME": fake_home, "TOOLRECALL_MCP_ALLOWED_PATHS": allowed}
+            with patch.dict(os.environ, env):
+                by_file = cache.forget_run(trace)
+                by_dir = cache.forget_run(outside)
+
+            self.assertEqual(by_file["forgotten"], 0)
+            self.assertEqual(by_dir["forgotten"], 0)
+            self.assertTrue(cache.cached_api_check("outside_h1")["cached"])
 
     def test_forget_scenario(self):
         rm = ReplayManager()

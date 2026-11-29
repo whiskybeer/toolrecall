@@ -257,12 +257,52 @@ def _resolve_trace_file(target: str) -> str | None:
     return candidate
 
 
+def _resolve_allowed_trace_path(target: str) -> str | None:
+    """Resolve a caller-supplied trace path, proving it is allowed first.
+
+    ``forget_run`` accepts a run id, a scenario name or a path to a recorded
+    ``trace.jsonl``. Only the last form touches the filesystem, so it passes
+    through ``check_path_allowed`` — the SecurityGate's own rule (realpath
+    containment inside ``mcp.allowed_paths``, default-deny on an empty list,
+    opt-in symlink escapes) — and then an explicit ``realpath`` +
+    ``startswith`` containment test against the matching allowlist root, which
+    is the shape CodeQL's py/path-injection query models as a safe access
+    check. Returns ``None`` when the value is not a readable trace file, so a
+    path outside the allowlist is treated like any other non-path target
+    instead of being opened.
+    """
+    from toolrecall.config import load_config
+    from toolrecall.path_utils import check_path_allowed
+
+    if not target:
+        return None
+    try:
+        cfg = load_config()
+    except Exception:
+        return None
+    allowed = list(cfg.mcp_allowed_paths or [])
+    if not check_path_allowed(target, allowed, getattr(cfg, "mcp_allow_symlink_escapes", False)):
+        return None
+
+    roots = [os.path.realpath(os.path.expanduser(p)) for p in allowed]
+    if not roots:
+        return None
+    candidate = os.path.realpath(os.path.expanduser(target))
+    if os.path.isdir(candidate):
+        candidate = os.path.realpath(os.path.join(candidate, "trace.jsonl"))
+    if not any(candidate == r or candidate.startswith(r + os.sep) for r in roots):
+        return None
+    return candidate if os.path.isfile(candidate) else None
+
+
 def forget_run(target: str) -> dict:
     """Evict cached API responses and scenario records created during a run.
 
     Target can be:
       1. A run_id string (e.g. from TOOLRECALL_RUN_ID or X-ToolRecall-Run-Id)
       2. A path to a key-trace directory containing trace.jsonl, or a trace file
+         — honoured only when the path lives in ``mcp.allowed_paths``, the same
+         rule the SecurityGate applies to reads; anything else is ignored
       3. A scenario name from `toolrecall replay record`
 
     Returns:
@@ -274,28 +314,27 @@ def forget_run(target: str) -> dict:
     hashes = set()
     scenario_deleted = False
 
-    # 1. Check if target is a path to trace dir or file
-    if os.path.exists(target):
-        trace_file = target
-        if os.path.isdir(target):
-            cand = os.path.join(target, "trace.jsonl")
-            if os.path.exists(cand):
-                trace_file = cand
-        if os.path.isfile(trace_file):
-            try:
-                with open(trace_file, "r", encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            d = _json.loads(line)
-                            if isinstance(d, dict) and d.get("request_hash"):
-                                hashes.add(d["request_hash"])
-                        except Exception:
-                            continue
-            except FileNotFoundError:
-                pass
+    # 1. Target may name a recorded trace directory or its trace.jsonl file.
+    #    Callers also pass run ids and scenario names, so a filesystem path is
+    #    honoured only after `_resolve_allowed_trace_path` proves it lives in
+    #    `mcp.allowed_paths` — an un-allowlisted path is treated as a non-path
+    #    target instead of being opened (CodeQL py/path-injection).
+    trace_file = _resolve_allowed_trace_path(target)
+    if trace_file is not None:
+        try:
+            with open(trace_file, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        d = _json.loads(line)
+                        if isinstance(d, dict) and d.get("request_hash"):
+                            hashes.add(d["request_hash"])
+                    except Exception:
+                        continue
+        except FileNotFoundError:
+            pass
 
     try:
         with _engine_db._db() as conn:
