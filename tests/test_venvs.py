@@ -121,6 +121,35 @@ class TestEnsureShimRealVenv(unittest.TestCase):
         self.assertTrue(st["pth_present"])
         self.assertTrue(st["probe_ok"])
 
+    def test_ensure_shim_restores_the_repo_overlay(self):
+        """The overlay .pth is what gives ``tr_shim.pth`` a path to import from.
+
+        A venv created with ``--system-site-packages`` inherits a matching
+        ``toolrecall``, so the content-sync branch is skipped — but the venv
+        processes its own site-packages BEFORE the base interpreter's, so
+        without the ``00_`` overlay the shim import fails at startup and every
+        process runs unshimmed while the fingerprint still reports "in sync".
+        Reproduced on a bare Linux runner (applied=False, manifests equal).
+        """
+        if self.skip:
+            self.skipTest(self.skip_reason)
+        if venv_mod._source_root() is None:
+            self.skipTest("only meaningful for a source checkout")
+        assert self.sp is not None  # narrowed by the skipTest guards above
+        venv = self._v()
+        overlay = os.path.join(self.sp, venv_mod._OVERLAY_PTH)
+        for p in (overlay, os.path.join(self.sp, venv_mod._LEGACY_OVERLAY_PTH)):
+            if os.path.exists(p):
+                os.remove(p)
+        self.assertTrue(venv_mod.ensure_shim(venv), "ensure_shim must re-create the overlay")
+        self.assertTrue(
+            os.path.isfile(overlay),
+            "the repo overlay .pth must be restored even when content matches",
+        )
+        self.assertTrue(
+            venv_mod.shim_status(venv)["applied"], "a fresh interpreter must be shimmed"
+        )
+
     def test_uninstall_shim_removes_pth(self):
         if self.skip:
             self.skipTest(self.skip_reason)
