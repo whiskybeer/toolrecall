@@ -32,16 +32,13 @@ PACKAGE_DIR = pathlib.Path(__file__).resolve().parent.parent / "toolrecall"
 FROZEN_COUNTS = {
     "_db.py": 2,  # 2026-10-15: +1 table-creation migration guard (agent_cache_stats)
     "cache.py": 0,  # 2026-11-08: counter bump logs at debug instead of passing
-    "cli.py": 11,  # 2026-10-20: +3 cleanup guards in _prepare_*_config temp-file unlink
     "client.py": 1,
-    "config.py": 3,
     "daemon.py": 26,  # 2026-10-03: +2 MCP server reap (shutdown/GC); rest socket/PID/refresher fail-softs
     "docs.py": 2,  # 2026-09-17: 3573f4d (agent-agnostic scan_dirs) refactored two swallows away
     "healthcheck.py": 2,
     "mcp_bridge.py": 2,  # 2026-11-08: was 4 — both hint round-trips now log at debug
     "mcp_cache_fs.py": 3,
     "normalizer.py": 1,
-    "proxy.py": 5,  # 2026-09-17: +1 extra_hosts loader (3fc2ca0); SSE usage tail degrades to {}
     "shim.py": 12,  # 2026-11-08: in-process warm-read cache adds tmp-file/atexit cleanup guards (fail-soft, authoritative fallback)
     "shim_stub.py": 0,  # 2026-09-17: env-TTL parse + config resolution now log at debug
     "transport.py": 0,

@@ -50,7 +50,8 @@ class TestDocsReferenceRealModules(unittest.TestCase):
             text = url.sub(" ", md.read_text(encoding="utf-8", errors="replace"))
             for m in _PY_REF.finditer(text):
                 rel = m.group(1)
-                if not (_PKG / rel).exists():
+                pkg_init = _PKG / rel[:-3] / "__init__.py"
+                if not (_PKG / rel).exists() and not pkg_init.exists():
                     stale.append(f"{md.relative_to(_ROOT).as_posix()}: toolrecall/{rel}")
         self.assertEqual(stale, [], f"stale module references: {stale}")
 

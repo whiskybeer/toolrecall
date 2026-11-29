@@ -101,14 +101,17 @@ flowchart TB
 
 | Component | What it does | Key file |
 |-----------|-------------|----------|
-| **Daemon Core** | UDS IPC, request dispatch, singleton DB connection, ThreadPoolExecutor | `daemon.py` |
-| **Cache Storage** | Hybrid in-memory LRU + SQLite WAL. Default: sqlite. Optional: libsql, libsql-sync + Turso | `cache.py`, `storage/` |
-| **Forward Proxy** | Intercepts API calls by URL redirection (`localhost:8569`), caches by body hash, logs usage | `proxy.py` |
-| **MCP Multiplexer** | Keeps persistent MCP server sessions — no cold start per tool call | `daemon.py` (class `MCPMultiplexer`) |
+| **Daemon Core** | UDS IPC, request dispatch, RPC handler mixins, `RuntimeContext` wiring, ThreadPoolExecutor | `daemon.py`, `daemon_handlers/`, `runtime.py` |
+| **Cache Storage** | Hybrid in-memory LRU + SQLite WAL + shared SWR/TTL pipeline + domain facades + telemetry | `engine/` (`pipeline.py`), `caching/`, `telemetry/`, `storage/` (facade: `cache.py`) |
+| **Forward Proxy** | Intercepts API calls by URL redirection (`localhost:8569`), caches by body hash, canonicalizers, usage logging | `proxy/` (`server.py`, `canon.py`, `prefix.py`, `usage.py`, `dedup_policy.py`, `debug.py`) |
+| **MCP Multiplexer** | Keeps persistent MCP server sessions — no cold start per tool call | `mcp/multiplexer.py` (`MCPClientSession`, `MCPMultiplexer`) |
 | **Context Tracker** | Tracks dirty/clean files, auto-hints agents via MCP bridge | `context_tracker.py` |
 | **OS-level Shim** | Patches `builtins.open` in every Python process | `shim.py`, `tr_shim.pth` |
 | **Framework Adapters** | Drop-in wrappers for ADK, LangChain, LangGraph, Langfuse, herdr, Odysseus | `adapters/` |
-| **Security Gate** | Path allowlist, terminal policy, sensitive-file blocklist | (embedded in `daemon.py` + config) |
+| **Security Gate** | Path allowlist, terminal policy, sensitive-file blocklist, cognitive/AST injection scan | `security/gate.py` (`SecurityGate`) |
+| **Configuration** | Layered TOML + `TOOLRECALL_*` env loader + narrow subsystem views | `config/` (`defaults.py`, `storage.py`, `network.py`, `mcp.py`, `runtime.py`, `views.py`) |
+| **CLI** | Setup, daemon lifecycle, stats/trends, indexing, shim, doctor | `cli/` (`setup.py`, `daemon.py`, `stats.py`, `docs.py`, `shim.py`, `doctor.py`) |
+| **Extras** | Optional bundled MCP servers, TUI dashboard, venv helper, and auto-updater | `extras/` (aliased at historical top-level paths) |
 
 ### 3.1 The Problem
 
@@ -261,13 +264,18 @@ flowchart TB
 All shipped modules, grouped by layer — one line each. The module
 docstring is the authoritative detail; `tests/test_module_integrity.py`
 guards both this table's precondition (every module has a docstring) and
-that every `toolrecall/*.py` path cited in `docs/` exists.
+that every `toolrecall/*.py` path cited in `docs/` exists, while
+`tests/test_architecture_boundaries.py` enforces one-way layer imports
+via AST inspection.
 
-**Daemon core & IPC**
+**Daemon core, runtime wiring & IPC**
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/daemon.py` | Daemon core: IPC dispatch, MCP multiplexer, `SecurityGate` |
+| `toolrecall/daemon.py` | Daemon core: UDS/TCP IPC dispatch, single-instance lock, lifecycle |
+| `toolrecall/daemon_handlers/` | Domain-grouped daemon RPC handler mixins (`admin.py`, `cache.py`, `context.py`, `mcp.py`) |
+| `toolrecall/runtime.py` | `RuntimeContext`: explicit dependency container wiring `Config`, narrow config views, `SecurityGate`, `MCPMultiplexer`, and `ContextTracker` |
+| `toolrecall/security/gate.py` | `SecurityGate`: path allowlist, terminal policy, cognitive & AST injection checks (re-exported from `toolrecall.security` and `toolrecall.daemon`) |
 | `toolrecall/client.py` | Daemon-first client with fallback to direct operations |
 | `toolrecall/transport.py` | Platform-agnostic IPC (UDS on POSIX, TCP on Windows) |
 | `toolrecall/resilience.py` | Request coalescing, retry with jitter, circuit breaker |
@@ -275,19 +283,22 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 | `toolrecall/network_auth.py` | HMAC-SHA256 challenge-response for the shared network daemon |
 | `toolrecall/network_tls.py` | Optional TLS for the shared network daemon |
 
-**Storage, keys & config**
+**Layer 0–1: Keys, engine, storage & config**
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/_db.py` | SQLite singleton: connection lifecycle, key hashing, sensitive-path blocklist |
-| `toolrecall/storage/` | Storage backend layer (sqlite, libsql, libsql-sync) |
-| `toolrecall/cache.py` | Hybrid in-memory + SQLite cache core (all cache types) |
 | `toolrecall/keys.py` | Canonical key derivation — the Layer-0 primitive |
 | `toolrecall/normalizer.py` | Deterministic JSON normalization for cache key generation |
 | `toolrecall/jcs.py` | RFC 8785 JSON Canonicalization Scheme (stdlib implementation) |
-| `toolrecall/config.py` | Configuration system |
-| `toolrecall/toml_serializer.py` | Zero-dependency TOML serializer (replaces tomli-w) |
 | `toolrecall/path_utils.py` | Shared path validation (daemon + client) |
+| `toolrecall/_db.py` | SQLite singleton: connection lifecycle, key hashing, sensitive-path blocklist |
+| `toolrecall/storage/` | Storage backend layer (sqlite, libsql, libsql-sync) |
+| `toolrecall/engine/` | Layer-1 local caching engine: `db.py` (schema/recovery/integrity), `lru.py` (RAM LRU), `ttl.py` (SWR/adaptive TTL), `pipeline.py` (shared SWR & adaptive TTL helpers), `gc.py` (invalidation/GC) |
+| `toolrecall/telemetry/` | Hit/miss accounting, agent stats, stat banking, tool usage counters (`stats.py`) |
+| `toolrecall/caching/` | Isolated Layer-2 domain caching facades: `files.py`, `terminal.py`, `mcp.py`, `api.py`, `browser.py`, `work_ledger.py` |
+| `toolrecall/cache.py` | Backwards-compatible facade re-exporting `engine/`, `telemetry/`, and `caching/` with live attribute forwarding |
+| `toolrecall/config/` | Modular configuration subpackage: `defaults.py`, `storage.py`, `network.py`, `mcp.py`, `runtime.py`, `views.py` (`Config`, narrow subsystem views, `load_config`, `save_config`) |
+| `toolrecall/toml_serializer.py` | Zero-dependency TOML serializer (replaces tomli-w) |
 
 **Caching layers, replay & shim**
 
@@ -301,7 +312,7 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 | `toolrecall/shim_stub.py` | Unchanged-file stub state machine for the OS-level shim |
 | `toolrecall/shim_timeouts.py` | Client-side shim read-path timeout accounting (`shim_timeouts.jsonl`) |
 | `toolrecall/lazylog.py` | Deferred `logging.getLogger` so modules loaded into every Python process (the shim) skip the ~35 ms `import logging` until a message is emitted |
-| `toolrecall/venvs.py` | Python venv discovery + `.pth` shim helper (agent-agnostic) |
+| `toolrecall/venvs.py` | Backwards-compatible alias for `toolrecall/extras/venvs.py` (Python venv discovery + `.pth` shim helper) |
 | `toolrecall/home_dirs.py` | Agent home and ToolRecall data-dir resolution (stdlib-only) |
 | `toolrecall/agent_home.py` | Deprecated thin alias re-exporting `toolrecall.home_dirs` |
 
@@ -309,7 +320,7 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/proxy.py` | Forward proxy: cache API responses without touching the provider |
+| `toolrecall/proxy/` | Forward proxy subpackage: `server.py` (`ForwardProxyHandler`), `canon.py` (provider canonicalizers), `prefix.py` (fingerprinting/stabilization), `usage.py` (CSV/SSE usage), `dedup_policy.py`, `debug.py` |
 | `toolrecall/dedup.py` | Request-level duplicate-content dedup (transport-neutral core) |
 | `toolrecall/dedup_stats.py` | Per-tool dedup token savings ledger (`dedup_stats.jsonl`) |
 | `toolrecall/tee_settle.py` | Tee-settle registry: closes the stream-cache store race in-process |
@@ -326,6 +337,7 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 
 | File | Purpose |
 |------|---------|
+| `toolrecall/mcp/multiplexer.py` | Persistent stdio MCP subprocess pool (`MCPClientSession`, `MCPMultiplexer`, scoped env, leak guard) |
 | `toolrecall/mcp_bridge.py` | stdio ↔ UDS protocol adapter, plus bridge-side unchanged-file stubs, incremental reads and context hints |
 | `toolrecall/stub_core.py` | Shared unchanged-file stub and delta diff state machine (bridge + shim surfaces) |
 | `toolrecall/incremental.py` | Session-scoped append-only incremental file read suppression (`incremental_reads`) |
@@ -334,11 +346,12 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 | `toolrecall/mcp_registry.py` | MCP server-name → command registry |
 | `toolrecall/mcp_catalog.py` | Gateway MCP tool catalog builder and exclusion filter |
 | `toolrecall/mcp_cache_fs.py` | Cached read/write MCP server via ToolRecall SQLite |
-| `toolrecall/mcp_fetch.py` | stdlib-only HTTP fetch MCP server |
-| `toolrecall/mcp_github.py` | stdlib-only GitHub MCP server (no npm) |
-| `toolrecall/mcp_seqthink.py` | stdlib-only sequential-thinking MCP server |
-| `toolrecall/mcp_time.py` | stdlib-only time MCP server |
-| `toolrecall/mcp_docs.py` | stdlib-only FTS5 knowledge-search MCP server (docs_search, docs_get_page) |
+| `toolrecall/extras/` | Optional non-core modules: bundled MCP servers (`mcp_docs.py`, `mcp_fetch.py`, `mcp_github.py`, `mcp_seqthink.py`, `mcp_time.py`), `tui_top.py`, `updater.py`, `venvs.py` (each aliased at `toolrecall/<name>.py`) |
+| `toolrecall/mcp_fetch.py` | Backwards-compatible alias for `toolrecall/extras/mcp_fetch.py` (stdlib-only HTTP fetch MCP server) |
+| `toolrecall/mcp_github.py` | Backwards-compatible alias for `toolrecall/extras/mcp_github.py` (stdlib-only GitHub MCP server) |
+| `toolrecall/mcp_seqthink.py` | Backwards-compatible alias for `toolrecall/extras/mcp_seqthink.py` (stdlib-only sequential-thinking MCP server) |
+| `toolrecall/mcp_time.py` | Backwards-compatible alias for `toolrecall/extras/mcp_time.py` (stdlib-only time MCP server) |
+| `toolrecall/mcp_docs.py` | Backwards-compatible alias for `toolrecall/extras/mcp_docs.py` (stdlib-only FTS5 knowledge-search MCP server) |
 
 **Framework adapters**
 
@@ -350,13 +363,13 @@ that every `toolrecall/*.py` path cited in `docs/` exists.
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/cli.py` | CLI entrypoint: setup, daemon lifecycle, cache inspection, indexing |
+| `toolrecall/cli/` | Modular CLI subpackage: `__init__.py` (`main`), `setup.py`, `daemon.py`, `stats.py`, `docs.py`, `shim.py`, `doctor.py` |
 | `toolrecall/__main__.py` | Enables `python -m toolrecall` |
 | `toolrecall/docs.py` | FTS5 knowledge base |
 | `toolrecall/docs_sources.py` | Remote documentation source fetcher and syncer |
-| `toolrecall/tui_top.py` | `toolrecall top` — zero-dependency curses TUI dashboard |
+| `toolrecall/tui_top.py` | Backwards-compatible alias for `toolrecall/extras/tui_top.py` (`toolrecall top` TUI dashboard) |
 | `toolrecall/turso_cli.py` | Turso Cloud integration CLI commands |
-| `toolrecall/updater.py` | Auto-updater — opt-out (default ON) |
+| `toolrecall/updater.py` | Backwards-compatible alias for `toolrecall/extras/updater.py` (auto-updater, opt-out) |
 | `toolrecall/logging_setup.py` | Central stdlib-only logging, zero sensitive data |
 | `toolrecall/__init__.py` | Package marker + public exports |
 
@@ -1013,16 +1026,25 @@ See [Context Tracker](CONTEXT_TRACKER.md) for the full workflow.
 |------|------|
 | `toolrecall/shim.py` | OS-level patch module (patches `builtins.open`) |
 | `toolrecall/tr_shim.pth` | `.pth` file auto-imported by site-packages |
-| `toolrecall/cache.py` | In-memory LRU + SQLite cache backend (all cache types) |
+| `toolrecall/engine/` | Layer-1 local caching engine (`db.py`, `lru.py`, `ttl.py`, `pipeline.py`, `gc.py`) |
+| `toolrecall/caching/` | Layer-2 domain caching facades (`files.py`, `terminal.py`, `mcp.py`, `api.py`, `browser.py`, `work_ledger.py`) |
+| `toolrecall/telemetry/` | Cache hit/miss accounting, agent stats, stat banking (`stats.py`) |
+| `toolrecall/cache.py` | Backwards-compatible facade re-exporting `engine/`, `telemetry/`, and `caching/` |
 | `toolrecall/client.py` | Python client (MCP bridge + direct imports) |
 | `toolrecall/context_tracker.py` | Context Tracker (dirty/clean file state + ctx_dropped_tokens) |
-| `toolrecall/daemon.py` | Daemon core + MCPMultiplexer + IPC dispatch |
-| `toolrecall/proxy.py` | Forward proxy (auth routing, streaming, usage logging) |
+| `toolrecall/daemon.py` | Daemon core + IPC dispatch |
+| `toolrecall/daemon_handlers/` | Domain-grouped RPC handler mixins (`admin.py`, `cache.py`, `context.py`, `mcp.py`) |
+| `toolrecall/runtime.py` | `RuntimeContext` dependency container for daemon services |
+| `toolrecall/security/gate.py` | `SecurityGate` — injection scan (cognitive + AST), read-path/terminal/MCP policy checks |
+| `toolrecall/mcp/multiplexer.py` | `MCPClientSession` + `MCPMultiplexer` — persistent stdio MCP pool |
+| `toolrecall/proxy/` | Forward proxy (`server.py`, `canon.py`, `prefix.py`, `usage.py`, `dedup_policy.py`, `debug.py`) |
+| `toolrecall/cli/` | Modular CLI subcommands (`setup.py`, `daemon.py`, `stats.py`, `docs.py`, `shim.py`, `doctor.py`) |
+| `toolrecall/config/` | Modular configuration (`defaults.py`, `storage.py`, `network.py`, `mcp.py`, `runtime.py`, `views.py`) |
+| `toolrecall/extras/` | Optional bundled MCP servers, TUI, venv helper, and updater (aliased at `toolrecall/<name>.py`) |
 | `toolrecall/mcp_bridge.py` | MCP stdio bridge (JSON-RPC to UDS) |
 | `toolrecall/path_utils.py` | Shared path allowlist validation (daemon + client) |
 | `toolrecall/storage/` | Storage backend layer (sqlite, libsql, libsql-sync) |
 | `toolrecall/transport.py` | UDS transport client/server |
-| `toolrecall/daemon.py` | `SecurityGate` — injection scan (cognitive + AST), read-path/terminal/MCP policy checks |
 | `toolrecall/adapters/` | Framework adapters (ADK, LangChain, LangGraph, Langfuse, herdr, Odysseus) |
 
 ### E. FAQ
