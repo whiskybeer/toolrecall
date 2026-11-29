@@ -28,7 +28,7 @@ The package-default config shipped with ToolRecall. Located at `toolrecall/confi
 | `[sources.memory]` | Agent memory indexing | `enabled` |
 | `[docs]` | Knowledge DB (FTS) index freshness + compaction | `index_ttl` (seconds, default `86400`, `0` = never auto-refresh; env `TOOLRECALL_DOCS_INDEX_TTL`); auto-compact: `compact` (default `true`), `compact_ratio` (default `5.0` — FTS must exceed content × 5), `compact_min_fts_mb` (default `50` — and exceed 50 MB absolute), `compact_vacuum` (default `true`; `false` = rebuild FTS only, file shrinks at the next VACUUM). Env: `TOOLRECALL_DOCS_COMPACT`, `TOOLRECALL_DOCS_COMPACT_RATIO`, `TOOLRECALL_DOCS_COMPACT_MIN_FTS_MB`, `TOOLRECALL_DOCS_COMPACT_VACUUM` |
 | `[recall]` | Recall Tier (lossless-recoverable eviction) | `enabled` (opt-in, default `false`), `summarizer` (Phase 2) |
-| `[forward_proxy]` | Forward proxy port, working-set eviction, request-body dedup + sampling policy | `port` via `TOOLRECALL_FORWARD_PORT` env; `working_set` (default `true`) = lossless batched eviction of old tool results & bulky tool-call inputs once long sessions cross provider/TTL thresholds (`TOOLRECALL_FORWARD_WORKING_SET`, opt-out via `false` or header `X-ToolRecall-No-Working-Set: 1`); `dedup` (default `false`) = stub duplicate large text blocks in message-carrying POST bodies before billing (env `TOOLRECALL_FORWARD_DEDUP`); `bypass_sampled` (default `false`) = bypass cache for requests with explicit `temperature > 0` (env `TOOLRECALL_FORWARD_BYPASS_SAMPLED`, per-request headers `X-ToolRecall-Bypass-Sampled` / `X-ToolRecall-Cache-Sampled`). Request dedup and sampled-bypass stay off by default; only `working_set` and `stabilize_prefix` run by default. |
+| `[forward_proxy]` | Forward proxy port, working-set eviction, request-body dedup + sampling policy | `port` via `TOOLRECALL_FORWARD_PORT` env; `working_set` (default `true`) = lossless batched eviction of stale reads and tool outputs for OpenAI/OpenRouter (`60k/20k/25k`; `TOOLRECALL_FORWARD_WORKING_SET`, opt out via `false` or `X-ToolRecall-No-Working-Set: 1`; assistant `evict_tool_inputs` is opt-in via `working_set.json`); `working_set_anthropic` (default `false`) = opt-in Working Set for Anthropic `/messages` (`TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC`, uses `30k/10k/15k` 5m / `60k/20k/25k` `1h` + 4-slot pinned breakpoints); `dedup` (default `false`) = stub duplicate large text blocks in POST bodies before billing (`TOOLRECALL_FORWARD_DEDUP`); `bypass_sampled` (default `false`) = bypass cache for explicit `temperature > 0` (`TOOLRECALL_FORWARD_BYPASS_SAMPLED`, headers `X-ToolRecall-Bypass-Sampled` / `X-ToolRecall-Cache-Sampled`). Only `working_set` (OpenAI/OpenRouter) and `stabilize_prefix` run by default. |
 
 ### Config Loading Priority
 
@@ -148,8 +148,10 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_DELTA_MIN_SAVING_RATIO` | `cache.delta_min_saving_ratio` | `TOOLRECALL_DELTA_MIN_SAVING_RATIO=0.5` |
 | `TOOLRECALL_FAILURE_LEDGER` | `cache.failure_ledger` | `TOOLRECALL_FAILURE_LEDGER=1` (cross-agent failure ledger, default `true`) |
 | `TOOLRECALL_POST_COMPACTION_WINDOW` | `tracker.post_compaction_window` | `TOOLRECALL_POST_COMPACTION_WINDOW=10` |
-| `TOOLRECALL_FORWARD_WORKING_SET` | `forward_proxy.working_set` | `TOOLRECALL_FORWARD_WORKING_SET=0` (batched lossless proxy eviction, **default `true`**; opt out via `0`/`false`) |
+| `TOOLRECALL_FORWARD_WORKING_SET` | `forward_proxy.working_set` | `TOOLRECALL_FORWARD_WORKING_SET=0` (batched lossless proxy eviction for OpenAI/OpenRouter, **default `true`**; opt out via `0`/`false`) |
+| `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC` | `forward_proxy.working_set_anthropic` | `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=1` (opt-in Working Set for Anthropic `/messages` / Claude Code, **default `false`**) |
 | `TOOLRECALL_STABILIZE_PREFIX` | `forward_proxy.stabilize_prefix` | `TOOLRECALL_STABILIZE_PREFIX=1` (wire prefix stabilization, default `true`) |
+| `TOOLRECALL_SPILL_FILE_DIR` | `spill.file_dir` | `TOOLRECALL_SPILL_FILE_DIR=~/.toolrecall/spilled` (directory for file-backed large tool-output spills) |
 | `TOOLRECALL_EGRESS_MODE` | `security.egress_mode` | `TOOLRECALL_EGRESS_MODE=block` (`off|warn|redact|block`, default `off`) |
 | `TOOLRECALL_EGRESS_ALLOW_RULES` | `security.egress_allow_rules` | `TOOLRECALL_EGRESS_ALLOW_RULES=slack_token` |
 | `AGENT_HOME` | `paths.agent_home` (resolution) | `AGENT_HOME=~/.hermes` |
@@ -192,6 +194,11 @@ These are read directly by the code and have no `config.toml` key.
 | `TOOLRECALL_AGY_WAF` | `0` turns off the Antigravity `PreToolUse` WAF (default on) |
 | `TOOLRECALL_AGY_DAEMON_STALE` | `1` also merges the daemon's stale-file tracker into Antigravity staleness alerts |
 | `TOOLRECALL_DEDUP_DISABLED` | `1` kill switch for the LiteLLM dedup hook |
+| `TOOLRECALL_DEDUP_CHUNKS` | `1` enables chunk-level deduplication in the forward-proxy dedup policy (`0`/unset = off) |
+| `TOOLRECALL_COMPACT_THRESHOLD` / `TOOLRECALL_COMPACT_TARGET` / `TOOLRECALL_COMPACT_FILE_THRESHOLD` | Shared fallback byte/char thresholds for tool-output compaction, compaction target size, and large-file outline compaction |
+| `TOOLRECALL_AGY_COMPACT_RUNNER` / `TOOLRECALL_AGY_COMPACT_THRESHOLD` / `TOOLRECALL_AGY_COMPACT_TARGET` / `TOOLRECALL_AGY_FILE_THRESHOLD` | Antigravity hook compaction runner override and Antigravity-specific compaction/file-outline thresholds |
+| `TOOLRECALL_CC_COMPACT_RUNNER` / `TOOLRECALL_CC_COMPACT_THRESHOLD` / `TOOLRECALL_CC_COMPACT_TARGET` / `TOOLRECALL_CC_FILE_THRESHOLD` | Claude Code hook compaction runner override and Claude Code-specific compaction/file-outline thresholds |
+| `TOOLRECALL_OPENCODE_DIR` / `TOOLRECALL_OPENCODE_COMPACT_THRESHOLD` / `TOOLRECALL_OPENCODE_COMPACT_TARGET` / `TOOLRECALL_OPENCODE_FILE_THRESHOLD` | OpenCode hook state directory and OpenCode-specific compaction/file-outline thresholds |
 | `TOOLRECALL_OPENEVOLVE_MEMO` | Opt-in switch for the OpenEvolve memoization wrapper (otherwise a pass-through) |
 | `TOOLRECALL_PROXY_HOST` / `TOOLRECALL_PROXY_PORT` / `TOOLRECALL_SSE_KEEPALIVE` | Warp edge adapter: upstream proxy address (default `127.0.0.1:8569`) and SSE keep-alive interval in seconds (default `15`) |
 | `TOOLRECALL_EDGE_CAPTURE_DIR` | Warp edge live-test capture: per-request method, path, sha256, length and body. Bodies contain prompts — never web-serve this directory |

@@ -1,4 +1,4 @@
-"""ToolRecall Forward Proxy Lossless Working-Set Policy (default ON; opt-out supported)."""
+"""ToolRecall Forward Proxy Lossless Working-Set Policy (OpenAI/OpenRouter default ON; Anthropic opt-in)."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ log = logging.getLogger("toolrecall.proxy")
 
 _DEFAULTS: dict[str, Any] = {
     "enabled": True,
+    "anthropic_enabled": False,
     "trigger_tokens": 60_000,
     "target_tokens": 20_000,
     "min_batch_tokens": 25_000,
@@ -26,7 +27,7 @@ _DEFAULTS: dict[str, Any] = {
     "expected_turns": 20,
     "evict_ephemeral": True,
     "evict_superseded_files": True,
-    "evict_tool_inputs": True,
+    "evict_tool_inputs": False,
     "min_ephemeral_chars": 384,
     "min_tool_input_chars": 384,
     "pin_anthropic_breakpoint": True,
@@ -69,6 +70,19 @@ def _working_set_enabled() -> bool:
         return False
 
 
+def _working_set_anthropic_enabled() -> bool:
+    """Read ``[forward_proxy] working_set_anthropic`` (default OFF; opt in via ``true``)."""
+    try:
+        from toolrecall.config import load_config
+
+        val = load_config().get("forward_proxy", "working_set_anthropic", default=False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+    except Exception:
+        return False
+
+
 def _resolve_config_path() -> Path:
     explicit = os.environ.get("TOOLRECALL_WORKING_SET_CONFIG")
     if explicit:
@@ -101,6 +115,7 @@ def _resolve_state_path() -> Path:
 
 def _load_ws_config(*, is_anthropic: bool = False, is_1h_ttl: bool = False) -> dict[str, Any]:
     cfg = dict(_DEFAULTS)
+    cfg["anthropic_enabled"] = _working_set_anthropic_enabled()
     if is_anthropic and is_1h_ttl:
         profile = "anthropic_1h"
     elif is_anthropic:
@@ -541,6 +556,8 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
         is_1h_ttl = bool(template_cc and template_cc.get("ttl") == "1h")
         cfg = _load_ws_config(is_anthropic=is_anthropic, is_1h_ttl=is_1h_ttl)
         if not cfg.get("enabled"):
+            return body_bytes, None
+        if is_anthropic and not cfg.get("anthropic_enabled"):
             return body_bytes, None
         pin_enabled = bool(cfg.get("pin_anthropic_breakpoint", True))
         state_path = _resolve_state_path()

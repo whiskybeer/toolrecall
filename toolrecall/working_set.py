@@ -30,12 +30,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+log = logging.getLogger("toolrecall.working_set")
 
 __all__ = [
     "DEFAULT_EVICT_MAX_AGE_DAYS",
@@ -339,16 +342,7 @@ def _build_tool_call_index(
                 continue
             tname = str(fn.get("name") or "")
             raw_args = fn.get("arguments")
-            args: dict[str, Any] = {}
-            if isinstance(raw_args, Mapping):
-                args = dict(raw_args)
-            elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
-                try:
-                    parsed = json.loads(raw_args)
-                    if isinstance(parsed, dict):
-                        args = parsed
-                except (ValueError, TypeError):
-                    pass
+            args = _parse_raw_args(raw_args)
             index[cid] = (tname, args)
         content = msg.get("content")
         if isinstance(content, list):
@@ -523,8 +517,8 @@ def _parse_raw_args(raw_args: Any) -> dict[str, Any]:
             parsed = json.loads(raw_args)
             if isinstance(parsed, dict):
                 return parsed
-        except (ValueError, TypeError):
-            pass
+        except (ValueError, TypeError) as exc:
+            log.debug("working_set: ignoring unparseable tool args JSON: %s", exc)
     return {}
 
 
@@ -1105,8 +1099,8 @@ def _archive_evicted_text(evict_dir: Path | str | None, body: str) -> str | None
     if dest.exists():
         try:
             os.utime(dest, None)
-        except OSError:
-            pass
+        except OSError as exc:
+            log.debug("working_set: failed to refresh mtime for %s: %s", dest, exc)
     else:
         dest.write_text(body, encoding="utf-8")
     return str(dest)
@@ -1166,8 +1160,8 @@ def prune_evicted_blobs(
                 path.unlink()
                 removed_age += 1
                 removed_bytes += size
-            except OSError:
-                pass
+            except OSError as exc:
+                log.debug("working_set: failed to unlink expired blob %s: %s", path, exc)
         else:
             survivors.append((mtime, name, path, size))
 
@@ -1187,8 +1181,8 @@ def prune_evicted_blobs(
             path.unlink()
             removed_quota += 1
             removed_bytes += size
-        except OSError:
-            pass
+        except OSError as exc:
+            log.debug("working_set: failed to unlink over-quota blob %s: %s", path, exc)
         kept_bytes = max(0, kept_bytes - size)
         idx += 1
 

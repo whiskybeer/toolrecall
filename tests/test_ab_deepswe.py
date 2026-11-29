@@ -170,12 +170,16 @@ def test_prepare_arm_env_uses_default_on_without_ws_json_override(tmp_path: Path
     h_base = ds.prepare_deepswe_arm_env("hermes", "baseline", tmp_path / "h_base", proxy_port=19401)
     assert h_base["ws_on"] is False
     assert h_base["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "false"
+    assert h_base["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC"] == "false"
     assert "working_set = false" in Path(h_base["toolrecall_config"]).read_text(encoding="utf-8")
 
     h_ws = ds.prepare_deepswe_arm_env("hermes", "working_set", tmp_path / "h_ws", proxy_port=19402)
     assert h_ws["ws_on"] is True
     assert h_ws["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
-    assert "working_set = true" in Path(h_ws["toolrecall_config"]).read_text(encoding="utf-8")
+    assert h_ws["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC"] == "false"
+    h_ws_toml = Path(h_ws["toolrecall_config"]).read_text(encoding="utf-8")
+    assert "working_set = true" in h_ws_toml
+    assert "working_set_anthropic = false" in h_ws_toml
     assert not Path(h_ws["ws_cfg_path"]).exists()
 
     c_base = ds.prepare_deepswe_arm_env("claude", "baseline", tmp_path / "c_base")
@@ -186,6 +190,10 @@ def test_prepare_arm_env_uses_default_on_without_ws_json_override(tmp_path: Path
     assert c_ws["ws_on"] is True
     assert c_ws["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:19403"
     assert c_ws["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
+    assert c_ws["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC"] == "true"
+    c_ws_toml = Path(c_ws["toolrecall_config"]).read_text(encoding="utf-8")
+    assert "working_set = true" in c_ws_toml
+    assert "working_set_anthropic = true" in c_ws_toml
     assert not Path(c_ws["ws_cfg_path"]).exists()
 
 
@@ -212,6 +220,36 @@ def test_dry_run_and_confirm_spend_gate(tmp_path: Path):
     summary = (out / "summary.md").read_text(encoding="utf-8")
     assert "DRY RUN" in summary
     assert "mock-python-task" in summary
+    # Negative delta = cheaper / fewer tokens than baseline
+    assert "|-22.0%" in summary.replace(" ", "") or "-22.0%" in summary
+    # Synthetic claude working_set: cost $0.92 vs $0.98 (-6.1%), tokens 3.2M vs 4.1M (-22.0%)
+    assert "-6.1%" in summary
+
+    costlier = ds._render_summary(
+        [
+            {
+                "agent": "claude",
+                "arm": "baseline",
+                "cost_usd": 1.0,
+                "prompt_tokens": 1000,
+                "passed_tasks": 1,
+                "total_tasks": 1,
+                "per_task": [],
+            },
+            {
+                "agent": "claude",
+                "arm": "working_set",
+                "cost_usd": 1.1,
+                "prompt_tokens": 800,
+                "passed_tasks": 1,
+                "total_tasks": 1,
+                "per_task": [],
+            },
+        ],
+        "LIVE",
+    )
+    assert "+10.0%" in costlier
+    assert "-20.0%" in costlier
 
     # --live without --confirm-spend must refuse
     rc_live = ds.main(

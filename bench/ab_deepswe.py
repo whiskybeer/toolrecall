@@ -663,6 +663,7 @@ def _build_hermetic_toml(
     agent_home: Path,
     port: int,
     ws_on: bool,
+    ws_anthropic: bool = False,
 ) -> str:
     return "\n".join(
         [
@@ -675,6 +676,7 @@ def _build_hermetic_toml(
             "[forward_proxy]",
             f"port = {port}",
             f"working_set = {'true' if ws_on else 'false'}",
+            f"working_set_anthropic = {'true' if ws_anthropic else 'false'}",
             "dedup = false",
             'canonicalize_default = ""',
             "stabilize_prefix = false",
@@ -699,10 +701,11 @@ def prepare_deepswe_arm_env(
     socket_path: Path | str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Stage isolated runtime configs for ``baseline`` vs default-ON ``working_set`` arm.
+    """Stage isolated runtime configs for ``baseline`` vs ``working_set`` arm.
 
-    Crucially, does NOT write a custom ``working_set.json`` so ToolRecall's built-in
-    provider/TTL defaults (60k OpenAI, 30k Anthropic 5m, 60k Anthropic ttl=1h) and
+    Does NOT write a custom ``working_set.json`` so ToolRecall's built-in
+    provider/TTL defaults (60k OpenAI/OpenRouter default ON; 30k Anthropic 5m /
+    60k Anthropic ttl=1h opt-in via ``working_set_anthropic = true``) and
     default ``ws_evicted/`` archiving + pruning are exercised directly.
     """
     if agent not in AGENTS:
@@ -792,6 +795,7 @@ def prepare_deepswe_arm_env(
                 agent_home=agent_home,
                 port=port,
                 ws_on=ws_on,
+                ws_anthropic=False,
             ),
         )
         env = {
@@ -820,6 +824,7 @@ def prepare_deepswe_arm_env(
             "HOME": str(tr_home),
             "PYTHONPATH": str(REPO_ROOT),
             "TOOLRECALL_FORWARD_WORKING_SET": "true" if ws_on else "false",
+            "TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC": "false",
             "TOOLRECALL_FORWARD_DEDUP": "false",
             "TOOLRECALL_STABILIZE_PREFIX": "false",
         }
@@ -900,7 +905,8 @@ def prepare_deepswe_arm_env(
     for d in (tr_home, tr_data, tr_cfg_dir, daemon_home):
         d.mkdir(parents=True, exist_ok=True)
 
-    # No custom working_set.json: directly tests default-ON Anthropic 1h-TTL 60k/20k/25k tier.
+    # Explicitly opts into Anthropic Working Set without custom working_set.json so
+    # built-in 1h-TTL 60k/20k/25k (and 5m 30k/10k/15k) defaults + pruning apply directly.
     ws_cfg_path = tr_data / "working_set.json"
     ws_decisions_path = tr_data / "working_set_decisions.jsonl"
     ws_state_path = tr_data / "working_set_state.json"
@@ -920,6 +926,7 @@ def prepare_deepswe_arm_env(
             agent_home=daemon_home,
             port=port,
             ws_on=True,
+            ws_anthropic=True,
         ),
     )
     env = {
@@ -944,6 +951,7 @@ def prepare_deepswe_arm_env(
         "AGENT_HOME": str(daemon_home),
         "TOOLRECALL_FORWARD_PORT": str(port),
         "TOOLRECALL_FORWARD_WORKING_SET": "true",
+        "TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC": "true",
         "TOOLRECALL_FORWARD_DEDUP": "false",
         "TOOLRECALL_STABILIZE_PREFIX": "false",
         "TOOLRECALL_CONFIG": str(toml_path),
@@ -1506,8 +1514,14 @@ def _render_summary(records: Sequence[Mapping[str, Any]], mode_label: str) -> st
             pt = int(r.get("prompt_tokens") or 0)
             b_usd = float(base.get("cost_usd") or 0.0) if base else 0.0
             b_pt = int(base.get("prompt_tokens") or 0) if base else 0
-            usd_delta = f"{((b_usd - c_usd) / b_usd * 100):+.1f}%" if b_usd > 0 else "+0.0%"
-            pt_delta = f"{((b_pt - pt) / b_pt * 100):+.1f}%" if b_pt > 0 else "+0.0%"
+            usd_delta = (
+                "0.0%"
+                if arm == "baseline" or b_usd <= 0
+                else f"{((c_usd - b_usd) / b_usd * 100):+.1f}%"
+            )
+            pt_delta = (
+                "0.0%" if arm == "baseline" or b_pt <= 0 else f"{((pt - b_pt) / b_pt * 100):+.1f}%"
+            )
             lines.append(
                 f"| `{arm}` | {r['passed_tasks']}/{r['total_tasks']} | `${c_usd:.4f}` | {usd_delta} "
                 f"| `${float(r.get('api_5m_est_usd') or 0.0):.4f}` | `${float(r.get('api_1h_est_usd') or 0.0):.4f}` "

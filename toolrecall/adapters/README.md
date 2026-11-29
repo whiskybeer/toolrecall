@@ -100,10 +100,12 @@ set_llm_cache(ToolRecallCache())
 from langchain_core.tools import tool
 from toolrecall.adapters.langchain import cached_tool
 
+
 @tool
 def search(query: str) -> str:
     """Search the docs."""
     ...
+
 
 search = cached_tool(search, ttl=300)
 
@@ -234,6 +236,7 @@ deterministically and which were billed.
 
 ```python
 from toolrecall.adapters.langfuse import cached_tool
+
 
 @cached_tool(ttl=300)
 def search_web(query: str) -> dict:
@@ -422,7 +425,9 @@ served from the tree, and only calls the new prompt changed execute for real.
 ```python
 import gepa
 from toolrecall.adapters.gepa import (
-    ToolRecallGepaAdapter, intercept_tool_call, record_tool_response,
+    ToolRecallGepaAdapter,
+    intercept_tool_call,
+    record_tool_response,
 )
 
 
@@ -436,15 +441,23 @@ def read_file(path, ctx):
 
 
 def task(task_input, ctx):  # ctx["candidate"] holds the prompt texts
-    return my_agent(task_input, ctx["candidate"]["system_prompt"],
-                    tools={"read_file": lambda p: read_file(p, ctx)})
+    return my_agent(
+        task_input,
+        ctx["candidate"]["system_prompt"],
+        tools={"read_file": lambda p: read_file(p, ctx)},
+    )
 
 
 adapter = ToolRecallGepaAdapter(task_input_fn=task, scorer=my_score)
 adapter.propose_new_texts = None  # use GEPA's reflection LM (see below)
-result = gepa.optimize(seed_candidate={"system_prompt": "..."},
-                       trainset=train, valset=val, adapter=adapter,
-                       reflection_lm=my_reflection_lm, max_metric_calls=60)
+result = gepa.optimize(
+    seed_candidate={"system_prompt": "..."},
+    trainset=train,
+    valset=val,
+    adapter=adapter,
+    reflection_lm=my_reflection_lm,
+    max_metric_calls=60,
+)
 ```
 
 - **Zero-dep:** the adapter implements GEPA's adapter protocol structurally

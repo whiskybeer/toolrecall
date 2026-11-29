@@ -92,6 +92,7 @@ def _anthropic_payload() -> dict:
 def _clear_ws_env():
     for k in (
         "TOOLRECALL_FORWARD_WORKING_SET",
+        "TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC",
         "TOOLRECALL_WORKING_SET_CONFIG",
         "TOOLRECALL_WORKING_SET_DECISIONS",
         "TOOLRECALL_WORKING_SET_STATE",
@@ -115,6 +116,7 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
             json.dumps(
                 {
                     "enabled": True,
+                    "anthropic_enabled": True,
                     "trigger_tokens": 1_000,
                     "target_tokens": 200,
                     "min_batch_tokens": 500,
@@ -136,19 +138,100 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
         from unittest.mock import patch
         import toolrecall.config as tr_cfg
 
+        # Write a low OpenAI/Anthropic threshold test config WITHOUT anthropic_enabled
+        # so we test provider-split defaults directly.
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "trigger_tokens": 500,
+                    "target_tokens": 100,
+                    "min_batch_tokens": 200,
+                    "cache_ratio": 0.10,
+                    "protect_last": 2,
+                    "expected_turns": 20,
+                    "evict_ephemeral": True,
+                    "evict_superseded_files": True,
+                    "min_ephemeral_chars": 384,
+                }
+            ),
+            encoding="utf-8",
+        )
+        big_cmd = "python3 - << 'EOF'\n" + ("print('x')\n" * 60) + "EOF"
+        oai_raw = json.dumps(
+            {
+                "model": "deepseek/deepseek-v4.1-flash-1017",
+                "messages": [
+                    {"role": "system", "content": "Sys"},
+                    {"role": "user", "content": "Fix."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_t1",
+                                "type": "function",
+                                "function": {
+                                    "name": "terminal",
+                                    "arguments": json.dumps({"command": big_cmd}),
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call_t1",
+                        "tool_name": "terminal",
+                        "content": json.dumps({"output": "PASSED ok\n" * 200}),
+                    },
+                    {"role": "assistant", "content": "Done."},
+                    {"role": "user", "content": "Next."},
+                ],
+            }
+        ).encode("utf-8")
+
         os.environ.pop("TOOLRECALL_FORWARD_WORKING_SET", None)
+        os.environ.pop("TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC", None)
         with patch.object(tr_cfg, "DEFAULT_PATHS", []):
             self.assertTrue(ws_policy._working_set_enabled())
+            self.assertFalse(ws_policy._working_set_anthropic_enabled())
+
+            # OpenAI/OpenRouter IS enabled by default; tool output is evicted while
+            # assistant tool_calls input stays untouched by default (evict_tool_inputs=False).
+            oai_out, oai_st = proxy_mod._maybe_working_set_body(oai_raw)
+            self.assertIsNotNone(oai_st)
+            self.assertLess(len(oai_out), len(oai_raw))
+            oai_sent = json.loads(oai_out.decode("utf-8"))
+            self.assertIn(ws.POINTER_MARKER, oai_sent["messages"][3]["content"])
+            self.assertEqual(
+                json.loads(oai_sent["messages"][2]["tool_calls"][0]["function"]["arguments"])[
+                    "command"
+                ],
+                big_cmd,
+            )
+
+            # Anthropic is OFF by default when neither env/toml nor anthropic_enabled opts in
             raw = json.dumps(_anthropic_payload()).encode("utf-8")
+            anth_off_out, anth_off_st = proxy_mod._maybe_working_set_body(raw)
+            self.assertIsNone(anth_off_st)
+            self.assertEqual(anth_off_out, raw)
+
+            # Explicit Anthropic opt-in enables Anthropic Working Set
+            os.environ["TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC"] = "1"
+            self.assertTrue(ws_policy._working_set_anthropic_enabled())
             out_on, st_on = proxy_mod._maybe_working_set_body(raw)
             self.assertIsNotNone(st_on)
             self.assertLess(len(out_on), len(raw))
 
+            # Master working_set=0 / false disables BOTH OpenAI and Anthropic
             os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "0"
             self.assertFalse(ws_policy._working_set_enabled())
             out_off, st_off = proxy_mod._maybe_working_set_body(raw)
             self.assertIsNone(st_off)
             self.assertEqual(out_off, raw)
+            oai_off_out, oai_off_st = proxy_mod._maybe_working_set_body(oai_raw)
+            self.assertIsNone(oai_off_st)
+            self.assertEqual(oai_off_out, oai_raw)
 
             os.environ["TOOLRECALL_FORWARD_WORKING_SET"] = "false"
             self.assertFalse(ws_policy._working_set_enabled())
@@ -272,11 +355,19 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
 
         with patch.object(tr_cfg, "DEFAULT_PATHS", []):
             raw_1h = json.dumps(_mid_payload({"type": "ephemeral", "ttl": "1h"})).encode("utf-8")
+            raw_5m = json.dumps(_mid_payload({"type": "ephemeral"})).encode("utf-8")
+
+            # Anthropic stays OFF until opted in via working_set_anthropic / anthropic_enabled
+            os.environ.pop("TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC", None)
+            out_disabled, st_disabled = proxy_mod._maybe_working_set_body(raw_5m)
+            self.assertIsNone(st_disabled)
+            self.assertEqual(out_disabled, raw_5m)
+
+            os.environ["TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC"] = "1"
             out_1h, st_1h = proxy_mod._maybe_working_set_body(raw_1h)
             self.assertIsNone(st_1h)
             self.assertEqual(out_1h, raw_1h)
 
-            raw_5m = json.dumps(_mid_payload({"type": "ephemeral"})).encode("utf-8")
             out_5m, st_5m = proxy_mod._maybe_working_set_body(raw_5m)
             self.assertIsNotNone(st_5m)
             assert st_5m is not None
@@ -284,11 +375,13 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
             self.assertGreater(st_5m["evicted_messages"], 0)
             self.assertLess(len(out_5m), len(raw_5m))
 
-            # Explicit working_set.json overrides must still take precedence over 1h defaults
+            # Explicit working_set.json overrides must take precedence over env & 1h defaults
+            os.environ.pop("TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC", None)
             self.cfg_path.write_text(
                 json.dumps(
                     {
                         "enabled": True,
+                        "anthropic_enabled": True,
                         "trigger_tokens": 12_000,
                         "target_tokens": 4_000,
                         "min_batch_tokens": 5_000,
@@ -298,7 +391,11 @@ class TestProxyWorkingSetUnit(unittest.TestCase):
             )
             os.environ["TOOLRECALL_WORKING_SET_CONFIG"] = str(self.cfg_path)
             cfg_override = ws_policy._load_ws_config(is_anthropic=True, is_1h_ttl=True)
+            self.assertTrue(cfg_override["anthropic_enabled"])
             self.assertEqual(cfg_override["trigger_tokens"], 12_000)
+            out_json_optin, st_json_optin = proxy_mod._maybe_working_set_body(raw_1h)
+            self.assertIsNotNone(st_json_optin)
+            self.assertLess(len(out_json_optin), len(raw_1h))
 
     def test_default_evict_dir_and_auto_pruning_on_wave(self):
         import time as _time
@@ -415,6 +512,7 @@ class TestProxyWorkingSetHTTP(unittest.TestCase):
             json.dumps(
                 {
                     "enabled": True,
+                    "anthropic_enabled": True,
                     "trigger_tokens": 1_000,
                     "target_tokens": 200,
                     "min_batch_tokens": 500,
@@ -507,6 +605,7 @@ class TestProxyWorkingSetHTTP(unittest.TestCase):
             json.dumps(
                 {
                     "enabled": True,
+                    "anthropic_enabled": True,
                     "trigger_tokens": 1_200,
                     "target_tokens": 300,
                     "min_batch_tokens": 400,
@@ -671,6 +770,7 @@ class TestProxyWorkingSetHTTP(unittest.TestCase):
             json.dumps(
                 {
                     "enabled": True,
+                    "anthropic_enabled": True,
                     "trigger_tokens": 1_200,
                     "target_tokens": 300,
                     "min_batch_tokens": 400,

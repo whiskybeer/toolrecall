@@ -574,10 +574,10 @@ def summarize_factorial(
         c = stats["cost_usd"]["median"]
         t = stats["prompt_tokens"]["median"]
         stats["cost_delta_vs_baseline_pct"] = (
-            round((base_cost - c) / base_cost * 100.0, 2) if base_cost > 0 else 0.0
+            round((c - base_cost) / base_cost * 100.0, 2) if base_cost > 0 else 0.0
         )
         stats["prompt_tokens_delta_vs_baseline_pct"] = (
-            round((base_tok - t) / base_tok * 100.0, 2) if base_tok > 0 else 0.0
+            round((t - base_tok) / base_tok * 100.0, 2) if base_tok > 0 else 0.0
         )
 
     return {"arms": list(arms), "summary": per_arm}

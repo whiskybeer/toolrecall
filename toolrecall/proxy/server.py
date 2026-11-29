@@ -377,7 +377,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             return None
         body_bytes = self.rfile.read(content_length)
 
-        # ── Lossless working-set eviction ([forward_proxy] working_set, default ON; opt-out via working_set = false or X-ToolRecall-No-Working-Set: 1) ──
+        # ── Lossless working-set eviction ([forward_proxy] working_set, default ON for OpenAI/OpenRouter; Anthropic opt-in via working_set_anthropic = true; opt-out via working_set = false or X-ToolRecall-No-Working-Set: 1) ──
         if (
             method == "POST"
             and body_bytes

@@ -564,7 +564,7 @@ def test_hermes_working_set_sprint_staging(tmp_path: Path):
     assert ws_cfg["min_batch_tokens"] == 25_000
     assert ws_cfg["evict_ephemeral"] is True
     assert ws_cfg["evict_superseded_files"] is True
-    assert ws_cfg["evict_tool_inputs"] is True
+    assert ws_cfg["evict_tool_inputs"] is False
     assert ws_cfg["min_ephemeral_chars"] == 384
     assert comp["env"]["TOOLRECALL_WORKING_SET_CONFIG"] == str(comp["ws_cfg_path"])
     assert comp["env"]["TOOLRECALL_WORKING_SET_DECISIONS"] == str(comp["ws_decisions_path"])
@@ -742,12 +742,15 @@ def test_claude_working_set_sprint_staging(tmp_path: Path):
     assert comp["proxy_port"] == 19222
     assert comp["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:19222"
     assert comp["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
+    assert comp["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC"] == "true"
     assert comp["daemon_env"]["TOOLRECALL_FORWARD_DEDUP"] == "false"
     toml_txt = Path(comp["toolrecall_config"]).read_text(encoding="utf-8")
     assert "working_set = true" in toml_txt
+    assert "working_set_anthropic = true" in toml_txt
     assert "dedup = false" in toml_txt
     ws_cfg = json.loads(Path(comp["ws_cfg_path"]).read_text(encoding="utf-8"))
     assert ws_cfg["enabled"] is True
+    assert ws_cfg["anthropic_enabled"] is True
     assert ws_cfg["trigger_tokens"] == 30_000
     assert ws_cfg["target_tokens"] == 10_000
     assert ws_cfg["min_batch_tokens"] == 15_000

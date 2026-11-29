@@ -34,6 +34,7 @@ def _non_python_vars() -> set[str]:
     files = [
         *sorted((ROOT / "docker").glob("*")),
         *sorted((ROOT / "scripts").glob("*")),
+        *sorted((ROOT / "bench").glob("*.py")),
         ROOT / "Dockerfile",
         ROOT / "docker-compose.yml",
         ROOT / "tests" / "conftest.py",  # test-suite switches, documented in TESTING.md

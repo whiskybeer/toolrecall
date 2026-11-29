@@ -367,12 +367,13 @@ def _working_set_config(
         "expected_turns": 20,
         "evict_ephemeral": True,
         "evict_superseded_files": True,
-        "evict_tool_inputs": True,
+        "evict_tool_inputs": agent == "claude",
         "min_ephemeral_chars": 384,
         "min_tool_input_chars": 384,
         "evict_dir": str(ws_evict_dir),
     }
     if agent == "claude":
+        cfg["anthropic_enabled"] = True
         cfg["pin_anthropic_breakpoint"] = True
     return cfg
 
@@ -709,6 +710,7 @@ def prepare_sprint_arm_env(
                     "[forward_proxy]",
                     f"port = {port}",
                     "working_set = true",
+                    "working_set_anthropic = true",
                     "dedup = false",
                     "stabilize_prefix = false",
                     "",
@@ -753,6 +755,7 @@ def prepare_sprint_arm_env(
             "AGENT_HOME": str(daemon_home),
             "TOOLRECALL_FORWARD_PORT": str(port),
             "TOOLRECALL_FORWARD_WORKING_SET": "true",
+            "TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC": "true",
             "TOOLRECALL_FORWARD_DEDUP": "false",
             "TOOLRECALL_STABILIZE_PREFIX": "false",
             "TOOLRECALL_CONFIG": str(toml_path),
@@ -1355,19 +1358,19 @@ def _annotate_deltas(records: list[dict[str, Any]]) -> None:
 
             if cont_base and float(cont_base[metric_key]) > 0:
                 bval = float(cont_base[metric_key])
-                rec["delta_vs_continuous_pct"] = round((bval - val) / bval * 100.0, 2)
+                rec["delta_vs_continuous_pct"] = round((val - bval) / bval * 100.0, 2)
             else:
                 rec["delta_vs_continuous_pct"] = 0.0
 
             if sep_base and float(sep_base[metric_key]) > 0:
                 sval = float(sep_base[metric_key])
-                rec["delta_vs_separate_pct"] = round((sval - val) / sval * 100.0, 2)
+                rec["delta_vs_separate_pct"] = round((val - sval) / sval * 100.0, 2)
             else:
                 rec["delta_vs_separate_pct"] = 0.0
 
             if cont_base and float(cont_base["prompt_tokens"]) > 0:
                 rec["tok_vs_continuous_pct"] = round(
-                    (cont_base["prompt_tokens"] - rec["prompt_tokens"])
+                    (rec["prompt_tokens"] - cont_base["prompt_tokens"])
                     / cont_base["prompt_tokens"]
                     * 100.0,
                     2,
@@ -1377,7 +1380,7 @@ def _annotate_deltas(records: list[dict[str, Any]]) -> None:
 
             if sep_base and float(sep_base["prompt_tokens"]) > 0:
                 rec["tok_vs_separate_pct"] = round(
-                    (sep_base["prompt_tokens"] - rec["prompt_tokens"])
+                    (rec["prompt_tokens"] - sep_base["prompt_tokens"])
                     / sep_base["prompt_tokens"]
                     * 100.0,
                     2,
@@ -1387,7 +1390,7 @@ def _annotate_deltas(records: list[dict[str, Any]]) -> None:
 
             if sep_base and float(sep_base["total_wall_s"]) > 0:
                 rec["wall_vs_separate_pct"] = round(
-                    (sep_base["total_wall_s"] - rec["total_wall_s"])
+                    (rec["total_wall_s"] - sep_base["total_wall_s"])
                     / sep_base["total_wall_s"]
                     * 100.0,
                     2,
@@ -1479,7 +1482,7 @@ def _write_sprint_checkpoint(
                 md_lines.extend(
                     [
                         "",
-                        "| Turn Bucket | Baseline Cum $ | ToolRecall Cum $ | Delta ($) | Savings % | Base Cache % | TR Cache % | TR Dedup Tok |",
+                        "| Turn Bucket | Baseline Cum $ | ToolRecall Cum $ | Delta ($) | Cost Δ % | Base Cache % | TR Cache % | TR Dedup Tok |",
                         "|---|---:|---:|---:|---:|---:|---:|---:|",
                     ]
                 )

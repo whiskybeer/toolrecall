@@ -877,7 +877,7 @@ def compute_crossover_summary(
         b_cum = float(b_last["cum_cost_usd"]) if b_last else 0.0
         tr_cum = float(tr_last["cum_cost_usd"]) if tr_last else 0.0
         delta = round(tr_cum - b_cum, 6)
-        savings_pct = round(100.0 * (b_cum - tr_cum) / b_cum, 2) if b_cum > 0 else 0.0
+        savings_pct = round(100.0 * (tr_cum - b_cum) / b_cum, 2) if b_cum > 0 else 0.0
 
         b_pt = sum(int(t["prompt_tokens"]) for t in b_slice)
         b_cr = sum(int(t["cache_read_tokens"]) for t in b_slice)
@@ -1491,7 +1491,7 @@ def _write_commit0_outputs(
             md_lines.extend(
                 [
                     "",
-                    "| Turn Bucket | Baseline Cum $ | ToolRecall Cum $ | Delta ($) | Savings % | Base Cache % | TR Cache % | TR Dedup Tok |",
+                    "| Turn Bucket | Baseline Cum $ | ToolRecall Cum $ | Delta ($) | Cost Δ % | Base Cache % | TR Cache % | TR Dedup Tok |",
                     "|---|---:|---:|---:|---:|---:|---:|---:|",
                 ]
             )
