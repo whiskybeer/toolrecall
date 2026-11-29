@@ -225,7 +225,10 @@ class AdminHandlersMixin:
             compact_mode=self.cfg.spill_compact is True,
             command=str(req.get("command") or ""),
             file_path=str(req.get("file_path") or ""),
-            file_dir=req.get("file_dir") or cfg_file_dir,
+            # Config only: a request-supplied directory let any socket client
+            # make the daemon create directories and write files outside
+            # mcp.allowed_paths. No caller sent one.
+            file_dir=cfg_file_dir,
         )
         if res.get("spilled"):
             _cache_record(

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -68,6 +69,8 @@ _WS_LOCK = threading.Lock()
 _STATE_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
 _LAST_REFUSAL: dict[str, str] = {}
 _LAST_PRUNE: dict[str, float] = {}
+_LAST_TOUCH: dict[str, float] = {}
+_ARCHIVE_PATH_RE = re.compile(r"archived at (\S+?\.txt)")
 
 
 def _working_set_enabled() -> bool:
@@ -206,6 +209,39 @@ def _maybe_prune_evicted_blobs(
     except Exception as exc:
         log.debug("proxy working-set: blob prune failed (%s)", exc)
         return None
+
+
+def _touch_referenced_blobs(view: Mapping[str, str], conv_id: str, evict_dir: str | None) -> int:
+    """Refresh the mtime of archived blobs this conversation's pointers still name.
+
+    The age/quota prune removes the oldest blobs first; without this a live
+    session's pointer could name a blob pruned underneath it. Throttled per
+    conversation to once per prune interval; only ``<16-hex>.txt`` files
+    directly inside ``evict_dir`` are touched.
+    """
+    if not evict_dir or not view:
+        return 0
+    now = time.monotonic()
+    if (now - _LAST_TOUCH.get(conv_id, -1e18)) < _PRUNE_INTERVAL_SECONDS:
+        return 0
+    _LAST_TOUCH[conv_id] = now
+    if len(_LAST_TOUCH) > 256:
+        _LAST_TOUCH.pop(next(iter(_LAST_TOUCH)), None)
+    root = Path(os.path.expanduser(evict_dir)).resolve()
+    touched = 0
+    for ptr in view.values():
+        m = _ARCHIVE_PATH_RE.search(ptr)
+        if not m:
+            continue
+        blob = Path(m.group(1))
+        if blob.parent.resolve() != root or not ws._BLOB_FILENAME_RE.match(blob.name):
+            continue
+        try:
+            os.utime(blob, None)
+            touched += 1
+        except OSError as exc:
+            log.debug("proxy working-set: could not refresh %s (%s)", blob, exc)
+    return touched
 
 
 def _load_sticky_state(state_path: Path) -> dict[str, str]:
@@ -603,8 +639,15 @@ def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
     return f"{_PIN_STATE_PREFIX}{digest}"
 
 
-def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | None]:
-    """Apply lossless Tier 1 working-set eviction & sticky replay to a request body.
+def _maybe_working_set_body(
+    body_bytes: bytes, path: str = ""
+) -> tuple[bytes, dict[str, Any] | None]:
+    """Apply reversible Tier 1 working-set eviction & sticky replay to a request body.
+
+    ``path`` is the request path; ``.../messages`` is always the Anthropic wire
+    format. On ``.../chat/completions`` the body decides: Claude models sent
+    through OpenRouter with ``cache_control`` blocks pay Anthropic's
+    cache-write premium, so they follow the Anthropic (opt-in) policy.
 
     Returns ``(body_bytes_out, stats)``. Returns ``(body_bytes, None)`` when disabled,
     not a message-carrying JSON object, failed open, or nothing changed.
@@ -622,6 +665,8 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
         is_anthropic, _total_cc, template_cc, detected_write_ratio = (
             _inspect_anthropic_cache_control(envelope)
         )
+        if (path or "").split("?", 1)[0].endswith("/messages") and not is_anthropic:
+            is_anthropic, template_cc, detected_write_ratio = True, None, 1.25
         is_1h_ttl = bool(template_cc and template_cc.get("ttl") == "1h")
         cfg = _load_ws_config(is_anthropic=is_anthropic, is_1h_ttl=is_1h_ttl)
         if not cfg.get("enabled"):
@@ -644,6 +689,8 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
             sticky = dict(_load_sticky_state(state_path))
             view = _scoped_sticky_view(sticky, conv_id, n_msgs)
             working_msgs, replayed = ws.apply_sticky_evictions(messages, view)
+            if replayed:
+                _touch_referenced_blobs(view, conv_id, str(cfg.get("evict_dir") or "") or None)
             active_pin_hash = _active_pin_hash(sticky, conv_pin_key, n_msgs)
             old_pin_idx: int | None = (
                 _resolve_pin_index(working_msgs, active_pin_hash) if is_anthropic else None

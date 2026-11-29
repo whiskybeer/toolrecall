@@ -449,6 +449,12 @@ def grade_commit0_repo(
     collection_error = (rc in (2, 3, 4)) or (passed == 0 and errors > 0)
     if collection_error:
         passed = 0
+    else:
+        # REPO_EXPECTED_TESTS is the count at the pinned upstream commit; a
+        # local checkout or pytest version can collect more (tinydb gold
+        # collects 201 here). Grade against what pytest actually ran so
+        # pass_pct never exceeds 100% and "N/N" means every test passed.
+        expected_total = max(expected_total, passed + failed + errors + skipped)
     denom = max(1, expected_total)
     pass_pct = round(100.0 * passed / denom, 2)
     return {

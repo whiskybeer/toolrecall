@@ -58,3 +58,13 @@ def test_pointers_do_not_name_an_agent_specific_tool():
     for t in texts:
         assert "read_file" not in t
         assert ws.POINTER_MARKER in t
+
+
+def test_shim_non_context_dirs_match_root_prefixes_only():
+    from toolrecall import shim
+
+    assert shim._is_non_context_path("/etc/hosts")
+    assert shim._is_non_context_path("/opt/tool/lib/x.py")
+    assert shim._is_non_context_path("/home/u/.cargo/bin/rg")
+    assert not shim._is_non_context_path("/home/u/app/etc/settings.py")
+    assert not shim._is_non_context_path("/srv/project/opt/module.py")

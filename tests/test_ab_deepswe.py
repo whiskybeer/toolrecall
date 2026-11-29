@@ -56,8 +56,8 @@ def _make_mock_deepswe_repo(tmp_path: Path) -> tuple[Path, Path, str]:
     )
     (upstream / "test.sh").write_text(
         '#!/bin/bash\nset -e\ncase "$1" in\n'
-        "  base) python -m pytest tests/test_base.py ;;\n"
-        "  new) python -m pytest tests/test_new.py ;;\n"
+        f"  base) {sys.executable} -m pytest tests/test_base.py ;;\n"
+        f"  new) {sys.executable} -m pytest tests/test_new.py ;;\n"
         "esac\n",
         encoding="utf-8",
     )

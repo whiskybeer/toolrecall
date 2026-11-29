@@ -385,7 +385,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             and (self.headers.get("X-ToolRecall-No-Working-Set") or "").strip()
             not in ("1", "true", "yes")
         ):
-            body_bytes, _ws_stats = _maybe_working_set_body(body_bytes)
+            body_bytes, _ws_stats = _maybe_working_set_body(body_bytes, target_path)
 
         # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
         # Rewrites duplicate large text blocks in chat-completions and

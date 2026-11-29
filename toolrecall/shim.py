@@ -610,12 +610,18 @@ _LIBRARY_DIR_MARKERS = (
 # text ever be a tool result the model sees?". A read failing this list
 # must stay source="shim" — tagging it agent_tool books never-sent bytes
 # that were never going to be sent.
-_NON_CONTEXT_DIR_MARKERS = (
+# System directories are matched as ROOT prefixes only: a project's own
+# "etc/" or "opt/" folder (/home/me/app/etc/settings.py) is agent context.
+_NON_CONTEXT_ROOT_PREFIXES = (
     "/etc/",
     "/usr/lib/",
     "/usr/share/",
     "/usr/local/lib/",
     "/opt/",
+)
+# Hidden per-user tool dirs and PEP 582 package dirs: distinctive enough to
+# match anywhere in the path.
+_NON_CONTEXT_DIR_MARKERS = (
     "/.local/bin/",
     "/.cargo/bin/",
     "/.npm/",
@@ -807,7 +813,9 @@ def _looks_like_library_path(path: str) -> bool:
 
 def _is_non_context_path(path: str) -> bool:
     """True when the path's content can never be a model context."""
-    norm = path.replace(os.sep, "/")
+    norm = os.path.abspath(path).replace(os.sep, "/")
+    if norm.startswith(_NON_CONTEXT_ROOT_PREFIXES):
+        return True
     return any(marker in norm for marker in _NON_CONTEXT_DIR_MARKERS)
 
 

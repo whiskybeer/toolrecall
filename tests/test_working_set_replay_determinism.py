@@ -159,3 +159,32 @@ def test_identical_anthropic_rerun_sends_identical_bodies_every_turn(tmp_path: P
     run2 = [_send(t) for t in turns]
     for idx, (a, b) in enumerate(zip(run1, run2)):
         assert a == b, f"turn {idx + 1}: rerun body differs from run 1"
+
+
+def test_messages_path_is_anthropic_even_without_anthropic_markers():
+    env = _openai_turn(25)
+    raw = json.dumps(env).encode("utf-8")
+    # Anthropic is opt-in: on /v1/messages the body must be left alone ...
+    out, stats = ws_policy._maybe_working_set_body(raw, "/v1/messages")
+    assert stats is None and out == raw
+    # ... while the same body on chat/completions follows the OpenAI default.
+    _, stats = ws_policy._maybe_working_set_body(raw, "/v1/chat/completions")
+    assert stats is not None and stats["evicted_messages"] > 0
+
+
+def test_replay_refreshes_archived_blobs_the_conversation_still_names(tmp_path: Path):
+    import os
+    import time
+
+    for n in range(1, 26):
+        _send(_openai_turn(n))
+    blob_dir = tmp_path / "data" / "ws_evicted"
+    blobs = sorted(blob_dir.glob("*.txt"))
+    assert blobs
+    old = time.time() - 6 * 86400
+    for b in blobs:
+        os.utime(b, (old, old))
+    ws_policy._LAST_TOUCH.clear()
+    _send(_openai_turn(26))
+    refreshed = [b for b in blobs if b.stat().st_mtime > old + 86400]
+    assert refreshed, "no referenced blob had its mtime refreshed"
