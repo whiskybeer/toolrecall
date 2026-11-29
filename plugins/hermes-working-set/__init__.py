@@ -41,6 +41,7 @@ DEFAULTS: dict[str, Any] = {
     "uds_timeout_s": 0.6,
     "evict_ephemeral": False,
     "evict_superseded_files": False,
+    "evict_tool_inputs": False,
     "min_ephemeral_chars": 1024,
     "evict_dir": "",
 }
@@ -301,11 +302,13 @@ class WorkingSetEngine(ContextCompressor):
             self._refresh_clean()
             evict_eph = bool(self._cfg.get("evict_ephemeral"))
             evict_sup = bool(self._cfg.get("evict_superseded_files"))
+            evict_inputs = bool(self._cfg.get("evict_tool_inputs"))
+            min_eph = int(self._cfg.get("min_ephemeral_chars") or 1024)
             tx_clean = (
                 ws.transcript_clean_paths(working_msgs) - self._local_dirty - self._daemon_dirty
             )
             eff_clean = self._clean | tx_clean
-            if not eff_clean and not evict_eph and not evict_sup:
+            if not eff_clean and not evict_eph and not evict_sup and not evict_inputs:
                 return working_msgs if replayed > 0 else None
             target = int(self._cfg["target_tokens"] or 0) or None
             if budget_tokens and budget_tokens > 0:
@@ -323,8 +326,10 @@ class WorkingSetEngine(ContextCompressor):
                 protect_last=int(self._cfg["protect_last"]),
                 expected_turns=int(self._cfg["expected_turns"]),
                 evict_ephemeral=evict_eph,
-                min_ephemeral_chars=int(self._cfg.get("min_ephemeral_chars") or 1024),
+                min_ephemeral_chars=min_eph,
                 evict_superseded_files=evict_sup,
+                evict_tool_inputs=evict_inputs,
+                min_tool_input_chars=int(self._cfg.get("min_ephemeral_chars") or 384),
             )
             if not plan.allowed:
                 self._log_decision(None, plan.reason)

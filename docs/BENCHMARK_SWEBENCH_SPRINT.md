@@ -182,3 +182,119 @@ Run on 2026-11-27 (`bench/commit0-crossover`) on Hermes (`deepseek/deepseek-v4.1
 1. **Peak context drops reliably (`3/3` runs, `-32.3% ± 17.5%`):** Even in Run 2 where the agent took `+59` more turns, Working Set held Peak PT `22.7k` lower than baseline (`136.3k` vs `159.1k`).
 2. **Offline counterfactual replay predicts turn-matched runs accurately:** In Run 1 (`+39.8%` USD / `+45.1%` PT) and Run 3 (`+47.6%` USD / `+50.9%` PT), live savings matched the `+36%–51%` Tier 1 replay forecast, with zero re-read loops (`0` `ws_evicted` page-ins) and `97.7%–98.7%` cache read ratio.
 3. **LLM trajectory variance dominates `n=1` cost on DeepSeek Flash (`SD ≈ ±46pp`):** In Run 2 (`run2_ba_20_40`), ToolRecall suffered `+62%` more output tokens (`74,736` vs `46,081`) and `238` vs `179` turns; forensically, issues `3/20` (`django__django-16631`, the sole `f2p=1` miss at `cum_turns=40`) and `7/20` had already added `+12` turns *before* Wave 1 ever fired (mid-issue `8/20`), and `16816`/`16820` (`33`/`24` vs `11`/`9` baseline turns) showed zero `ws_evicted` or `compact_out` re-reads. Pooling all 60 issues gives **`+23.1%` USD** (`$0.5247` vs `$0.6823`), **`+28.0%` prompt tokens**, **`-32.3%` mean peak PT**, **`59/60` vs `60/60` passed**, and **`+2.8%` faster wall time** at `$1.2070` total spend.
+
+---
+
+## 7. 40-Issue Continuous SWE-bench Benchmark — Claude Code (`sonnet`) + Proxy Tier 1 Working Set
+
+Run on 2026-11-28 (`bench/commit0-crossover`, `1a9a866`) using Claude Code (`sonnet` via subscription credentials routed through ToolRecall's opt-in HTTP forward proxy `ANTHROPIC_BASE_URL` for `continuous_compact`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/`. The `continuous_compact` arm paired Claude's `PreToolUse` compaction hook (`compacted_count=8`) with proxy Tier 1 Working Set eviction (`--claude-working-set`: `trigger=25,000`, `target=10,000`, `min_batch=10,000`, `cache_ratio=0.10`, `protect_last=6`, `expected_turns=20`, `evict_ephemeral=true`, `evict_superseded_files=true`, `min_ephemeral_chars=384`, sticky state enabled).
+
+```bash
+.venv/bin/python bench/ab_swebench_sprint.py \
+  --agents claude --arms continuous_baseline,continuous_compact --issues 40 \
+  --live --confirm-spend --max-spend-usd 0 --cleanup-arm-repos \
+  --claude-working-set \
+  --swe-dir ~/bench-data/swe-dj --out-dir /tmp/tr-swe40-claude-ws
+```
+
+### Summary Comparison (`40` Issues, `claude` / `sonnet`)
+
+| Run / Arm | Pass | CLI Cost (`$`) | API List Est (`$`) | Prompt Tok | Cache Read % | Cache Write Tok | Peak PT | Turns | Out Tok | Hook Comp | WS Evictions (Blocks, Est Tok) | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline (`2026-11-28`)** `continuous_baseline` | **36/40** | `$3.0272` | `$6.8016` | `17,699,845` | `99.07%` | `164,207` | `173,658` | `186` | `61,611` | `0` | `0` (`0`, `0`) | `1607.7s` |
+| **WS + Hook (`2026-11-28`)** `continuous_compact` | **36/40** | `$4.4759` (`-47.9%`) | `$8.1973` (`-20.5%`) | `17,736,060` (`-0.2%`) | `97.23%` | `490,379` | **`140,443`** (**`-19.1%`**) | `219` (`+33`) | `78,884` (`+28.0%`) | `8` | `4` (`109`, `41,082`) | `1780.3s` |
+| *Ref (Sec 5, `2026-11-26`)* `continuous_compact` *(hook only)* | *33/40* | *`$3.1270`* | *`$7.0204`* | *`18,206,312`* | *`99.08%`* | — | *`176,526`* | *`189`* | *`65,391`* | *`4`* | *`0`* | *`2634.9s`* |
+
+- **Pass parity & reliability:** Both arms passed **`36/40`** (`django__django-16816` & `16820` passed only in ToolRecall; `15738` & `15996` passed only in baseline; `16502` & `16667` failed in both). Zero timeouts (`0/80` runs), `0` `stderr` bytes, `0` HTTP 400/422/proxy errors across all `220` proxied requests in `proxy_usage.csv`, **`0` `ws_evicted` page-ins**, and `109/109` evicted blocks matched 1:1 with `working_set_state.json`.
+
+### Turn Buckets & Wave Telemetry (`continuous_compact` Sustained Crossover: None Observed)
+
+| Turn Bucket | Base Cum `$` | TR Cum `$` | CLI Δ (`$`) | Base API Est `$` | TR API Est `$` | Base Cache % | TR Cache % | TR `cw` Tok |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1-50` | `$0.4498` | `$0.6091` | `+$0.1593` (`-35.4%`) | `$1.0106` | `$1.1155` | `97.6%` | `96.1%` | `75,709` |
+| `51-100` | `$1.1479` | `$1.3657` | `+$0.2178` (`-19.0%`) | `$2.5792` | `$2.5012` | `98.9%` | `98.6%` | `42,407` |
+| `101-150` | `$2.1359` | `$2.4242` | `+$0.2883` (`-13.5%`) | `$4.7991` | `$4.4397` (`+7.5%`) | `99.3%` | `97.7%` | `104,444` |
+| `151-200` | `$3.0272` | `$3.7638` | `+$0.7366` (`-24.3%`) | `$6.8016` | `$6.8932` | `99.5%` | `97.6%` | `134,436` |
+| `201+` *(19 turns)* | `$3.0272` | `$4.4759` | `+$1.4487` (`-47.9%`) | `$6.8016` | `$8.1973` | — | `94.7%` | `133,383` |
+
+| Wave | Turn | JSONL Msg Slice | Blocks Evicted | PT Drop (`[t-1] → [t]`) | Proxy Est `tail_tokens` | Actual Anthropic `cr` | Actual Anthropic `cw` (`1.25×`) | Turn CLI `$` / API Est `$` |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| `1` | `49` | `3..114` | `27` | `54,658 → 40,547` (`-14,111`) | `8,146` | `11,014` | `29,529` | `$0.0632` / `$0.1158` |
+| `2` | `123` | `128..309` | `29` | `98,609 → 81,459` (`-17,150`) | `22,303` | `11,014` | `70,443` | `$0.1498` / `$0.2743` |
+| `3` | `172` | `313..422` | `25` | `118,822 → 105,806` (`-13,016`) | `14,720` | `11,014` | `94,788` | `$0.1968` / `$0.3605` |
+| `4` | `214` | `433..536` | `28` | `140,443 → 127,307` (`-13,136`) | `9,631` | `11,014` | `116,291` | `$0.2408` / `$0.4411` |
+
+### Honest Takeaways & Root Cause of Cost Regression
+1. **Peak context fell `-19.1%` without harming pass rate or cache-hit mechanics:** Working Set cut `Max PT` from `173,658` to `140,443`, held `36/40` pass parity, required `0` `ws_evicted` page-ins, and kept `0` HTTP/schema errors across `109` Anthropic `tool_result` block replacements.
+2. **Anthropic explicit `cache_control` breakpoints broke the `tail_tokens` cost model on Waves 2–4:** Unlike OpenRouter/DeepSeek's positional KV prefix caching (Section 6, where Waves 2+ retain cached blocks up to `first_cut` with no `1.25×` write tax), Claude Code only places `cache_control: {"type": "ephemeral"}` at `tools + static system` (`11,014` tokens) and the sliding tail — not at mid-history wave boundaries. Consequently, mutating *any* later slice (`msg 128..309`, `313..422`, `433..536`) forced Anthropic `cache_read` all the way back to **`11,014`** on **all 4 waves**, charging **`311,051` `cache_write` tokens at `1.25×` (`$1.17` API list est for `cw` alone; `$1.19` total across those 4 turns)** vs the **`54,800` `tail_tokens`** assumed by `plan_eviction()`! Wave 4 alone paid `116,291` `cw` tokens at Turn `214` with only `5` turns remaining.
+3. **Stochastic turn variance compounded the cache-write tax:** Before Wave 1 even fired at Turn `49`, `continuous_compact` had already taken `+10` turns (`48` vs `38`) and `+3,983` output tokens on issues `1..4`, finishing at `219` vs `186` turns (`+33` turns, `+17,273` output tokens). Between Turns `51` and `150`, working-set shrinkage temporarily pushed ToolRecall ahead of baseline in API list-rate spend (`$4.4397` vs `$4.7991`, `+7.5%`), before Wave 3 (`94.8k cw`), Wave 4 (`116.3k cw`), and late turn growth reversed it.
+4. **Implication for Anthropic proxy eviction:** On providers using explicit `cache_control` breakpoints and `1.25×` cache-write billing (without rolling mid-history breakpoints injected right before `first_cut`), multi-wave proxy eviction must budget `tail_tokens ≈ resident_after - static_prefix` rather than `resident - prefix_before_cut` — otherwise Waves 2+ repeatedly re-bill the entire conversation prefix!
+
+---
+
+## 8. 40-Issue Continuous SWE-bench Benchmark — Claude Code (`sonnet`) v2: Pinned Breakpoints + `tool_use` Eviction
+
+Run on 2026-11-28 (`bench/commit0-crossover`, `7c8e305`) on Claude Code (`claude-sonnet-5-5` via subscription credentials routed through ToolRecall's forward proxy `ANTHROPIC_BASE_URL`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/`.
+
+- **What changed from Section 7 (v1 → v2):**
+  1. **Assistant `tool_use` input eviction (`evict_tool_inputs=true`, `min_tool_input_chars=384`):** Losslessly evicts bulky string fields (mainly long `Bash` heredoc commands) while keeping keys, paths, and `thinking` blocks + signatures untouched.
+  2. **4-slot Anthropic pinned breakpoint (`pin_anthropic_breakpoint=true`):** Relocates Claude Code's redundant `messages[-2]` cache slot (`{"type": "ephemeral", "ttl": "1h"}`) to the frozen prior-wave boundary (`messages[pin_idx]`) so Wave 2+ hits the prior compacted prefix cleanly instead of falling back to `11k`.
+  3. **Calibrated `2.0×` 1h-TTL cost gate & thresholds:** `trigger=30,000`, `target=10,000`, `min_batch=15,000`, `cache_ratio=0.10`, `protect_last=6`, `expected_turns=20`, paired with Claude `PreToolUse` compaction hooks (`compacted_count=11`).
+- **Execution note:** Both arms ran at `7c8e305` on the same day. The initial paired run completed `continuous_baseline` cleanly (`35/40`) and aborted `continuous_compact` mid-issue `8` upon hitting the 5-hour subscription limit (`16:30 UTC` reset); `continuous_compact` was re-run completely fresh across all `40` issues immediately after the `16:30 UTC` reset.
+
+```bash
+# Baseline (7c8e305, /tmp/tr-swe40-claude-ws-v2)
+.venv/bin/python bench/ab_swebench_sprint.py \
+  --agents claude --arms continuous_baseline --issues 40 \
+  --live --confirm-spend --max-spend-usd 0 --cleanup-arm-repos \
+  --swe-dir ~/bench-data/swe-dj --out-dir /tmp/tr-swe40-claude-ws-v2
+
+# Compact v2 (7c8e305, /tmp/tr-swe40-claude-ws-v2-compact, post-16:30 UTC reset)
+.venv/bin/python bench/ab_swebench_sprint.py \
+  --agents claude --arms continuous_compact --issues 40 \
+  --live --confirm-spend --max-spend-usd 0 --cleanup-arm-repos \
+  --claude-working-set \
+  --swe-dir ~/bench-data/swe-dj --out-dir /tmp/tr-swe40-claude-ws-v2-compact
+```
+
+### Summary Comparison (`40` Issues, `claude` / `sonnet`)
+
+| Run / Arm | Pass | CLI Cost (`$`) *(1)* | 5m API Est (`$`) | 1h API Est (`$`) *(2)* | Prompt Tok | Cache Read % | `cw` (`1h`) Tok | Peak PT | Turns | Out Tok | WS Evictions (Items, Est Tok) | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline v2 (`7c8e305`)** | 35/40 | **`$3.3099`** | `$7.4540` | `$7.8557` | `19,450,720` | `99.08%` | `178,522` | `187,973` | `191` | `66,790` | `0` (`0`, `0`) | `1616.3s` |
+| **WS v2 + Hook (`7c8e305`)** | **36/40** | `$3.4588` (`-4.5%`) | **`$6.8872`** (**`+7.6%`**) | **`$7.5366`** (**`+4.1%`**) | **`15,313,198`** (**`-21.3%`**) | `98.19%` | `288,589` | **`131,367`** (**`-30.1%`**) | `207` (`+16`) | `73,791` (`+10.5%`) | `3` (`139`: `54` `ti:` + `85` `tr`, `50,011`) | `2343.5s` |
+| *Ref: WS v1 (Sec 7)* | *36/40* | *`$4.4759`* | *`$8.1973`* | — | *`17,736,060`* | *`97.23%`* | *`490,379`* | *`140,443`* | *`219`* | *`78,884`* | *`4` (`109`, `41,082`)* | *`1780.3s`* |
+| *Ref: 3-Baseline Mean (Nov 26–28)* | *35.0/40* | *`$3.3288`* | *`$7.5123`* | *`$7.9112`* | *`18,713,445`* | *`99.08%`* | *`177,248`* | *`186,699`* | *`194.0`* | *`67,374`* | *`0`* | — |
+
+*(1) Claude CLI `modelUsage["claude-sonnet-5-5"]` effective rates solved exactly from all 4 Nov-28 runs: `~$0.10/M` cache read, `~$4.00/M` 1h cache write (`40:1` ratio), `~$10.00/M` output. (2) Standard Sonnet 4.x 1h-TTL list pricing: `$3/M` input, `$6.00/M` 1h cache write (`20:1` ratio), `$0.30/M` cache read, `$15/M` output.*
+
+- **Reliability & pass diff:** ToolRecall v2 passed **`36/40`** vs **`35/40`** baseline (`16229`, `16910` compact-only pass; `15738` base-only pass; `16502`, `16667`, `16816` failed in both). Zero timeouts (`0/40`), `0` `stderr` bytes, `0` `is_error` tickets, `0` unexpected warnings/errors in `toolrecall.log`, **`0` `ws_evicted` page-ins**, and all `139` evicted items (`54` `tool_use` inputs + `85` `tool_result` blocks) matched `working_set_state.json`.
+
+### Pinned Breakpoint & Wave Verification (`proxy_usage.csv` & `working_set_decisions.jsonl`)
+
+| Wave | Proxy Req | Items (`54` `ti:` + `85` `tr` total) | PT Drop (`prev_pt → pt`) | Pin Msg Idx | Actual Anthropic `cr` | Actual Anthropic `cw` (`1h`) | Post-Wave `cr %` |
+|---:|---:|---|---:|---:|---:|---:|---|
+| `1` | `req 84` | `56` (`18,979` est tok) | `85,637 → 56,880` (`-28,757`) | — | `11,020` *(static sys+tools)* | `45,858` | `req 85`: `56,878` (`98.0%`) |
+| `2` | `req 146` | `41` (`15,496` est tok) | `107,379 → 88,227` (`-19,152`) | `175` | **`56,878`** *(exact Wave 1 hit!)* | `31,345` | `req 147`: `88,223` (`99.3%`) |
+| `3` | `req 194` | `42` (`15,536` est tok) | `131,367 → 109,677` (`-21,690`) | `303` | **`88,223`** *(exact Wave 2 hit!)* | `21,452` | `req 195`: `109,675` (`99.8%`) |
+
+- Total `cache_write` across the 3 wave turns fell to **`98,655`** tokens vs **`311,051`** across 4 waves in v1 (**`-68.3%`**).
+
+### Turn Buckets (`baseline` vs `compact_v2`)
+
+| Turn Bucket | Base CLI `$` | TR v2 CLI `$` | CLI Δ | Base 1h API `$` | TR v2 1h API `$` | 1h API Δ | Base Cache % | TR Cache % | TR `cw` Tok |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1-50` | `$0.4717` | `$0.4981` | `-5.6%` | `$1.1754` | `$1.1120` | `+5.4%` | `97.6%` | `97.1%` | `53,443` |
+| `51-100` | `$1.1932` | `$1.2875` | `-7.9%` | `$2.8957` | `$2.8817` | `+0.5%` | `99.0%` | `97.4%` | `87,931` |
+| `101-150` | `$2.2436` | `$2.2171` | `+1.2%` | `$5.3712` | `$4.8990` | **`+8.8%`** | `99.2%` | `98.3%` | `73,847` |
+| `151-200` | `$3.3099` | `$3.3114` | `-0.0%` | `$7.8557` | `$7.2308` | **`+8.0%`** | `99.5%` | `98.8%` | `67,935` |
+| `201+` *(7 turns)* | `$3.3099` | `$3.4588` | `-4.5%` | `$7.8557` | `$7.5366` | **`+4.1%`** | — | `99.3%` | `5,433` |
+
+### Honest Takeaways
+1. **Both v2 fixes worked as engineered:** Pinned mid-history breakpoints eliminated the `11k` full-history cache cliff (`cr = 56,878` on Wave 2 and `88,223` on Wave 3, cutting total `cw` from `490.4k` in v1 to `288.6k`), and `tool_use` eviction safely removed `54` bulky command/edit inputs alongside `thinking` blocks with `0` API errors, **`-21.3%` prompt tokens** (`15.31M` vs `19.45M`), **`-30.1%` peak context** (`131.4k` vs `188.0k`), and **`36/40`** pass rate.
+2. **Why CLI `cost_usd` (`+4.5%`) differed from standard Sonnet 4.x API savings (`+7.6%` 5m / `+4.1%` 1h):**
+   - Claude Code CLI bills `claude-sonnet-5-5` with `ttl: "1h"` at an empirical **`40:1` write-to-read ratio** (`$4.00/M` `cw1h` vs `$0.10/M` `cr`, vs `$10.00/M` output). At `40:1`, saving `3.62M` cached reads (`-$0.3610`) was slightly outweighed by `+110.1k` extra 1h cache writes (`+$0.4399` → `+$0.0789` net input) plus `+7,001` extra output tokens across `+16` extra turns (`+$0.0705`) for `+$0.1489` total.
+   - Against standard Sonnet 4.x API list rates (`12.5:1` 5m / `20:1` 1h), v2 turned v1's `-20.5%` loss into **`+7.6%`** (5m) and **`+4.1%`** (1h) net dollar savings *even with* `+16` extra turns.
+3. **Practical implication for Anthropic `1h`-TTL sessions:** A single wave busting `20k–45k` tail tokens at `40:1` write/read cost needs ~40 post-wave turns per cut just to break even on cached reads alone unless the session is already very large/long (`> 100k–200k` PT, where preventing native auto-compaction or staying under `200k` long-context tiers dominates) — on short `~200`-turn `1h`-TTL sprints, `1` large mid-sprint wave or `cache_ratio = 0.025` gating is optimal for CLI `$` while `30k/10k/15k` wins on peak context (`-30%`), prompt tokens (`-21%`), and standard 5m/20:1 list pricing.
+
+

@@ -265,6 +265,7 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
                 "port",
                 "extra_hosts",
                 "dedup",
+                "working_set",
                 "canonicalize_default",
                 "bypass_sampled",
                 "stabilize_prefix",

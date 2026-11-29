@@ -43,12 +43,15 @@ __all__ = [
     "apply_sticky_evictions",
     "estimate_tokens",
     "eviction_key_for",
+    "eviction_key_for_block",
+    "eviction_key_for_tool_input",
     "find_file_bodies",
     "normalize_path",
     "plan_eviction",
     "pointer_for",
     "pointer_for_ephemeral",
     "pointer_for_superseded_file",
+    "pointer_for_tool_input",
     "resident_tokens",
     "transcript_clean_paths",
 ]
@@ -61,7 +64,9 @@ _DEFAULT_CONTENT_KEYS = ("content", "text")
 # a ``skill_view`` result is the common case. Callers gate eviction on the clean
 # set anyway, so a name collision cannot evict something they did not vouch for.
 _DEFAULT_PATH_KEYS = ("path", "file_path", "filename", "name")
-_FILE_READ_TOOLS = frozenset({"read_file", "Read", "cached_read", "read", "view_file"})
+_FILE_READ_TOOLS = frozenset(
+    {"read_file", "Read", "NotebookRead", "cached_read", "read", "view_file"}
+)
 _EDIT_RESULT_TOOLS = frozenset({"patch", "write_file", "edit_file", "Write", "Edit", "MultiEdit"})
 _WEB_TOOLS = frozenset({"web_search", "web_extract", "WebSearch", "WebFetch", "fetch_url"})
 _EPHEMERAL_TOOLS = frozenset(
@@ -72,6 +77,7 @@ _EPHEMERAL_TOOLS = frozenset(
         "search_files",
         "grep",
         "Grep",
+        "Glob",
         "execute_code",
         "process_manage",
         *_WEB_TOOLS,
@@ -79,6 +85,21 @@ _EPHEMERAL_TOOLS = frozenset(
     }
 )
 _EPHEMERAL_BODY_KEYS = ("output", "stdout", "diff", "result", "content", "text")
+_TOOL_INPUT_EVICT_FIELDS = frozenset(
+    {
+        "command",
+        "cmd",
+        "content",
+        "old_string",
+        "new_string",
+        "patch",
+        "diff",
+        "code",
+        "script",
+        "text",
+        "body",
+    }
+)
 
 
 def estimate_tokens(text: str) -> int:
@@ -137,9 +158,32 @@ def pointer_for_ephemeral(kind: str, label: str, tokens: int, saved_path: str | 
     )
 
 
+def pointer_for_tool_input(
+    tool_name: str,
+    field_name: str,
+    preview: str,
+    tokens: int,
+    saved_path: str | None = None,
+) -> str:
+    """Compact pointer replacing a bulky assistant tool-call input argument string."""
+    first_line = next((ln.strip() for ln in preview.splitlines() if ln.strip()), "") or field_name
+    desc = first_line[:80]
+    loc = f" Full verbatim input archived at {saved_path}." if saved_path else ""
+    return (
+        f"{POINTER_MARKER} Prior {tool_name} `{field_name}` input evicted "
+        f"({desc!r}, ~{tokens} tokens).{loc}"
+    )
+
+
+def eviction_key_for_tool_input(call_id: str, field_name: str, raw_value: str) -> str:
+    """Stable content-addressed key identifying a bulky assistant tool-input field."""
+    digest = hashlib.sha256(raw_value.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"ti:{call_id}:{field_name}:{digest}"
+
+
 @dataclass(frozen=True)
 class EvictionCandidate:
-    """One message that holds a file or ephemeral body eligible for eviction."""
+    """One message (or Anthropic ``tool_result`` / assistant ``tool_use`` field) eligible for eviction."""
 
     index: int
     path: str
@@ -147,6 +191,8 @@ class EvictionCandidate:
     clean: bool
     kind: str = "file"
     label: str = ""
+    block_index: int | None = None
+    field_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -161,10 +207,67 @@ class EvictionPlan:
     reason: str = ""
     cache_ratio: float = 0.0
     candidates: tuple[EvictionCandidate, ...] = field(default=())
+    evict_blocks: tuple[tuple[int, int | None], ...] = ()
+    evict_targets: tuple[tuple[int, int | None, str], ...] = ()
 
     @property
     def evicted_count(self) -> int:
-        return len(self.evict)
+        if self.evict_targets:
+            return len(self.evict_targets)
+        return len(self.evict_blocks) if self.evict_blocks else len(self.evict)
+
+
+def _anthropic_tool_result_text(block: Mapping[str, Any]) -> str | None:
+    """Return evictable plain text of an Anthropic ``tool_result`` block, or None.
+
+    Returns ``None`` if the block carries any non-text item (e.g., base64 ``image``
+    or ``document``), is empty, or already contains ``POINTER_MARKER``.
+    """
+    if not isinstance(block, Mapping) or block.get("type") != "tool_result":
+        return None
+    c = block.get("content")
+    if isinstance(c, str):
+        return c if (c and POINTER_MARKER not in c) else None
+    if isinstance(c, list) and c:
+        text_parts: list[str] = []
+        for item in c:
+            if not (isinstance(item, Mapping) and item.get("type") == "text"):
+                return None
+            txt = item.get("text")
+            if not isinstance(txt, str):
+                return None
+            text_parts.append(txt)
+        joined = "\n".join(text_parts)
+        return joined if (joined and POINTER_MARKER not in joined) else None
+    return None
+
+
+def _synthetic_tool_msg_from_block(block: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Build an OpenAI-equivalent tool message dict from an Anthropic ``tool_result`` block."""
+    text = _anthropic_tool_result_text(block)
+    if text is None:
+        return None
+    return {
+        "role": "tool",
+        "tool_call_id": str(block.get("tool_use_id") or ""),
+        "content": text,
+    }
+
+
+def eviction_key_for_block(block: Mapping[str, Any]) -> str:
+    """Stable content-addressed key identifying an Anthropic ``tool_result`` block."""
+    uid = str(block.get("tool_use_id") or "")
+    text = _anthropic_tool_result_text(block)
+    if text is None:
+        c = block.get("content")
+        if isinstance(c, str):
+            text = c
+        elif c is None:
+            text = ""
+        else:
+            text = json.dumps(c, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{uid}:{digest}"
 
 
 def _message_text(msg: Mapping[str, Any]) -> str:
@@ -172,11 +275,28 @@ def _message_text(msg: Mapping[str, Any]) -> str:
     if isinstance(content, str):
         base_text = content
     elif isinstance(content, list):
-        # Anthropic-style content blocks: concatenate text parts.
+        # Anthropic-style content blocks: extract text, tool_result bodies, and tool_use inputs.
         parts: list[str] = []
         for block in content:
             if isinstance(block, dict):
-                if isinstance(block.get("text"), str):
+                btype = block.get("type")
+                if btype == "tool_result":
+                    bc = block.get("content")
+                    if isinstance(bc, str):
+                        parts.append(bc)
+                    elif isinstance(bc, list):
+                        for item in bc:
+                            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                                parts.append(item["text"])
+                elif btype == "tool_use":
+                    if isinstance(block.get("text"), str):
+                        parts.append(block["text"])
+                    inp = block.get("input")
+                    if inp is not None:
+                        parts.append(
+                            inp if isinstance(inp, str) else json.dumps(inp, ensure_ascii=False)
+                        )
+                elif isinstance(block.get("text"), str):
                     parts.append(block["text"])
                 elif isinstance(block.get("content"), str):
                     parts.append(block["content"])
@@ -348,7 +468,7 @@ def _ephemeral_body_of(
 
     is_web = eff_tool in _WEB_TOOLS
     is_edit = eff_tool in _EDIT_RESULT_TOOLS
-    is_search = eff_tool in ("search_files", "grep", "Grep") or (
+    is_search = eff_tool in ("search_files", "grep", "Grep", "Glob") or (
         isinstance(payload, dict) and "matches" in payload
     )
     kind = "web" if is_web else ("edit" if is_edit else ("search" if is_search else "terminal"))
@@ -369,6 +489,7 @@ def _ephemeral_body_of(
         args.get("command")
         or args.get("cmd")
         or args.get("pattern")
+        or (args.get("path") if is_search else None)
         or args.get("url")
         or urls_label
         or args.get("query")
@@ -453,6 +574,15 @@ def _latest_read_indices(
         found = _file_body_of(msg, tool_call_index=tool_call_index)
         if found is not None:
             latest[normalize_path(found[0])] = i
+            continue
+        if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+            for blk in msg["content"]:
+                synth = _synthetic_tool_msg_from_block(blk) if isinstance(blk, Mapping) else None
+                if synth is None:
+                    continue
+                blk_found = _file_body_of(synth, tool_call_index=tool_call_index)
+                if blk_found is not None:
+                    latest[normalize_path(blk_found[0])] = i
     return latest
 
 
@@ -491,6 +621,107 @@ def apply_sticky_evictions(
         content = msg.get("content")
         if isinstance(content, str) and POINTER_MARKER in content:
             continue
+        if msg.get("role") == "user" and isinstance(content, list):
+            new_blocks: list[Any] | None = None
+            for bidx, blk in enumerate(content):
+                if not isinstance(blk, Mapping) or _anthropic_tool_result_text(blk) is None:
+                    continue
+                bkey = eviction_key_for_block(blk)
+                ptr = sticky_map.get(bkey)
+                if ptr:
+                    if new_blocks is None:
+                        new_blocks = list(content)
+                    blk_copy = dict(blk)
+                    blk_copy["content"] = ptr
+                    new_blocks[bidx] = blk_copy
+                    replayed += 1
+            if new_blocks is not None:
+                m_copy = dict(msg)
+                m_copy["content"] = new_blocks
+                out[i] = m_copy
+            continue
+        if msg.get("role") == "assistant":
+            asst_copy: dict[str, Any] | None = None
+            if isinstance(content, list):
+                new_blocks = None
+                for bidx, blk in enumerate(content):
+                    if not isinstance(blk, Mapping) or blk.get("type") != "tool_use":
+                        continue
+                    cid = str(blk.get("id") or "")
+                    inp = blk.get("input")
+                    if not isinstance(inp, Mapping):
+                        continue
+                    new_inp: dict[str, Any] | None = None
+                    for fk, fv in inp.items():
+                        if (
+                            fk not in _TOOL_INPUT_EVICT_FIELDS
+                            or not isinstance(fv, str)
+                            or POINTER_MARKER in fv
+                        ):
+                            continue
+                        tkey = eviction_key_for_tool_input(cid, fk, fv)
+                        ptr = sticky_map.get(tkey)
+                        if ptr:
+                            if new_inp is None:
+                                new_inp = dict(inp)
+                            new_inp[fk] = ptr
+                            replayed += 1
+                    if new_inp is not None:
+                        if new_blocks is None:
+                            new_blocks = list(content)
+                        blk_copy = dict(blk)
+                        blk_copy["input"] = new_inp
+                        new_blocks[bidx] = blk_copy
+                if new_blocks is not None:
+                    asst_copy = dict(msg)
+                    asst_copy["content"] = new_blocks
+            tcalls = msg.get("tool_calls")
+            if isinstance(tcalls, list) and tcalls:
+                new_tcs: list[Any] | None = None
+                for tc_idx, tc in enumerate(tcalls):
+                    if not isinstance(tc, Mapping):
+                        continue
+                    fn = tc.get("function")
+                    if not isinstance(fn, Mapping):
+                        continue
+                    cid = str(tc.get("id") or tc.get("call_id") or "")
+                    raw_args = fn.get("arguments")
+                    args = _parse_raw_args(raw_args)
+                    if not args:
+                        continue
+                    changed_tc = False
+                    for fk, fv in list(args.items()):
+                        if (
+                            fk not in _TOOL_INPUT_EVICT_FIELDS
+                            or not isinstance(fv, str)
+                            or POINTER_MARKER in fv
+                        ):
+                            continue
+                        tkey = eviction_key_for_tool_input(cid, fk, fv)
+                        ptr = sticky_map.get(tkey)
+                        if ptr:
+                            args[fk] = ptr
+                            changed_tc = True
+                            replayed += 1
+                    if changed_tc:
+                        if new_tcs is None:
+                            new_tcs = list(tcalls)
+                        tc_copy = dict(tc)
+                        fn_copy = dict(fn)
+                        fn_copy["arguments"] = (
+                            json.dumps(args, ensure_ascii=False)
+                            if isinstance(raw_args, str)
+                            else args
+                        )
+                        tc_copy["function"] = fn_copy
+                        new_tcs[tc_idx] = tc_copy
+                if new_tcs is not None:
+                    if asst_copy is None:
+                        asst_copy = dict(msg)
+                    asst_copy["tool_calls"] = new_tcs
+            if asst_copy is not None:
+                out[i] = asst_copy
+            continue
         key = eviction_key_for(msg)
         ptr = sticky_map.get(key)
         if ptr:
@@ -501,6 +732,134 @@ def apply_sticky_evictions(
     return out, replayed
 
 
+def _candidate_from_tool_msg(
+    msg: Mapping[str, Any],
+    *,
+    index: int,
+    block_index: int | None,
+    clean: set[str],
+    tc_idx: Mapping[str, tuple[str, dict[str, Any]]],
+    estimator: Callable[[str], int],
+    evict_ephemeral: bool,
+    min_ephemeral_chars: int,
+    evict_superseded_files: bool,
+    latest_write: Mapping[str, int],
+    latest_read: Mapping[str, int],
+) -> EvictionCandidate | None:
+    found = _file_body_of(msg, tool_call_index=tc_idx)
+    if found is not None:
+        path, body = found
+        norm = normalize_path(path)
+        is_superseded = evict_superseded_files and (
+            latest_write.get(norm, -1) > index or latest_read.get(norm, -1) > index
+        )
+        return EvictionCandidate(
+            index=index,
+            path=norm,
+            tokens=estimator(body),
+            clean=True if is_superseded else (bool(clean) and norm in clean),
+            kind="file_superseded" if is_superseded else "file",
+            label=norm,
+            block_index=block_index,
+        )
+    if evict_ephemeral:
+        eph = _ephemeral_body_of(msg, tool_call_index=tc_idx, min_chars=min_ephemeral_chars)
+        if eph is not None:
+            kind, label, body = eph
+            return EvictionCandidate(
+                index=index,
+                path=f"{kind}:{label}",
+                tokens=estimator(body),
+                clean=True,
+                kind=kind,
+                label=label,
+                block_index=block_index,
+            )
+    return None
+
+
+def _tool_input_preview(inp: Mapping[str, Any], raw_val: str) -> str:
+    first_ln = next((ln.strip() for ln in raw_val.splitlines() if ln.strip()), "")
+    fpath = inp.get("file_path") or inp.get("path") or inp.get("filename")
+    if isinstance(fpath, str) and fpath.strip():
+        norm_p = normalize_path(fpath)
+        return f"{norm_p}: {first_ln}" if first_ln else norm_p
+    return first_ln
+
+
+def _find_tool_input_candidates(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    estimator: Callable[[str], int],
+    min_chars: int,
+) -> list[EvictionCandidate]:
+    """Locate bulky string fields inside assistant ``tool_use`` / ``tool_calls`` arguments."""
+    out: list[EvictionCandidate] = []
+    for i, msg in enumerate(messages):
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for bidx, blk in enumerate(content):
+                if not isinstance(blk, Mapping) or blk.get("type") != "tool_use":
+                    continue
+                tname = str(blk.get("name") or "tool")
+                inp = blk.get("input")
+                if not isinstance(inp, Mapping):
+                    continue
+                for fk, fv in inp.items():
+                    if (
+                        fk in _TOOL_INPUT_EVICT_FIELDS
+                        and isinstance(fv, str)
+                        and len(fv) >= min_chars
+                        and POINTER_MARKER not in fv
+                    ):
+                        out.append(
+                            EvictionCandidate(
+                                index=i,
+                                path=f"tool_input:{tname}.{fk}",
+                                tokens=estimator(fv),
+                                clean=True,
+                                kind="tool_input",
+                                label=_tool_input_preview(inp, fv),
+                                block_index=bidx,
+                                field_name=fk,
+                            )
+                        )
+        tcalls = msg.get("tool_calls")
+        if isinstance(tcalls, list):
+            for tc_idx, tc in enumerate(tcalls):
+                if not isinstance(tc, Mapping):
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, Mapping):
+                    continue
+                tname = str(fn.get("name") or "tool")
+                args = _parse_raw_args(fn.get("arguments"))
+                if not args:
+                    continue
+                for fk, fv in args.items():
+                    if (
+                        fk in _TOOL_INPUT_EVICT_FIELDS
+                        and isinstance(fv, str)
+                        and len(fv) >= min_chars
+                        and POINTER_MARKER not in fv
+                    ):
+                        out.append(
+                            EvictionCandidate(
+                                index=i,
+                                path=f"tool_input:{tname}.{fk}",
+                                tokens=estimator(fv),
+                                clean=True,
+                                kind="tool_input",
+                                label=_tool_input_preview(args, fv),
+                                block_index=tc_idx,
+                                field_name=fk,
+                            )
+                        )
+    return out
+
+
 def find_file_bodies(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -509,11 +868,14 @@ def find_file_bodies(
     evict_ephemeral: bool = False,
     min_ephemeral_chars: int = 1024,
     evict_superseded_files: bool = False,
+    evict_tool_inputs: bool = False,
+    min_tool_input_chars: int = 384,
 ) -> list[EvictionCandidate]:
-    """Locate evictable file bodies (and optionally stale ephemeral/superseded outputs).
+    """Locate evictable file bodies (and optionally stale ephemeral/superseded/tool-input payloads).
 
     ``clean_paths=None`` marks non-superseded file candidates as not clean (nothing
-    evicted unless ``evict_ephemeral=True`` or ``evict_superseded_files=True``).
+    evicted unless ``evict_ephemeral=True``, ``evict_superseded_files=True``, or
+    ``evict_tool_inputs=True``).
     """
     clean = {normalize_path(p) for p in (clean_paths or ())}
     tc_idx = _build_tool_call_index(messages)
@@ -521,38 +883,50 @@ def find_file_bodies(
     latest_read = _latest_read_indices(messages, tc_idx) if evict_superseded_files else {}
     out: list[EvictionCandidate] = []
     for i, msg in enumerate(messages):
-        found = _file_body_of(msg, tool_call_index=tc_idx)
-        if found is not None:
-            path, body = found
-            norm = normalize_path(path)
-            is_superseded = evict_superseded_files and (
-                latest_write.get(norm, -1) > i or latest_read.get(norm, -1) > i
-            )
-            out.append(
-                EvictionCandidate(
+        if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+            for bidx, blk in enumerate(msg["content"]):
+                synth = _synthetic_tool_msg_from_block(blk) if isinstance(blk, Mapping) else None
+                if synth is None:
+                    continue
+                cand = _candidate_from_tool_msg(
+                    synth,
                     index=i,
-                    path=norm,
-                    tokens=estimator(body),
-                    clean=True if is_superseded else (bool(clean) and norm in clean),
-                    kind="file_superseded" if is_superseded else "file",
-                    label=norm,
+                    block_index=bidx,
+                    clean=clean,
+                    tc_idx=tc_idx,
+                    estimator=estimator,
+                    evict_ephemeral=evict_ephemeral,
+                    min_ephemeral_chars=min_ephemeral_chars,
+                    evict_superseded_files=evict_superseded_files,
+                    latest_write=latest_write,
+                    latest_read=latest_read,
                 )
-            )
+                if cand is not None:
+                    out.append(cand)
             continue
-        if evict_ephemeral:
-            eph = _ephemeral_body_of(msg, tool_call_index=tc_idx, min_chars=min_ephemeral_chars)
-            if eph is not None:
-                kind, label, body = eph
-                out.append(
-                    EvictionCandidate(
-                        index=i,
-                        path=f"{kind}:{label}",
-                        tokens=estimator(body),
-                        clean=True,
-                        kind=kind,
-                        label=label,
-                    )
-                )
+        cand = _candidate_from_tool_msg(
+            msg,
+            index=i,
+            block_index=None,
+            clean=clean,
+            tc_idx=tc_idx,
+            estimator=estimator,
+            evict_ephemeral=evict_ephemeral,
+            min_ephemeral_chars=min_ephemeral_chars,
+            evict_superseded_files=evict_superseded_files,
+            latest_write=latest_write,
+            latest_read=latest_read,
+        )
+        if cand is not None:
+            out.append(cand)
+    if evict_tool_inputs:
+        out.extend(
+            _find_tool_input_candidates(
+                messages,
+                estimator=estimator,
+                min_chars=min_tool_input_chars,
+            )
+        )
     return out
 
 
@@ -579,8 +953,12 @@ def plan_eviction(
     evict_ephemeral: bool = False,
     min_ephemeral_chars: int = 1024,
     evict_superseded_files: bool = False,
+    evict_tool_inputs: bool = False,
+    min_tool_input_chars: int = 384,
+    cache_write_ratio: float = 1.0,
+    prefix_breakpoint_index: int | None = None,
 ) -> EvictionPlan:
-    """Decide which clean file (and optional stale ephemeral/superseded) bodies to evict."""
+    """Decide which clean file (and optional stale ephemeral/superseded/tool-input) bodies to evict."""
     resident = resident_tokens(messages, estimator=estimator)
     if trigger_tokens is not None and resident < int(trigger_tokens):
         return EvictionPlan(
@@ -595,6 +973,8 @@ def plan_eviction(
         evict_ephemeral=evict_ephemeral,
         min_ephemeral_chars=min_ephemeral_chars,
         evict_superseded_files=evict_superseded_files,
+        evict_tool_inputs=evict_tool_inputs,
+        min_tool_input_chars=min_tool_input_chars,
     )
     eligible = [c for c in candidates if c.clean]
     if not eligible:
@@ -615,9 +995,16 @@ def plan_eviction(
             candidates=tuple(candidates),
         )
 
+    if prefix_breakpoint_index is not None and prefix_breakpoint_index >= 0:
+        after_bp = [c for c in eligible if c.index > prefix_breakpoint_index]
+        if sum(c.tokens for c in after_bp) >= min_batch_tokens:
+            eligible = after_bp
+
     # Oldest first: those bodies have been re-sent most and sit deepest in the
     # cached prefix, so removing them saves the most tokens per turn.
-    eligible.sort(key=lambda c: c.index)
+    eligible.sort(
+        key=lambda c: (c.index, -1 if c.block_index is None else c.block_index, c.field_name)
+    )
 
     if target_tokens is not None:
         need = max(0, resident - max(0, target_tokens))
@@ -639,11 +1026,17 @@ def plan_eviction(
         chosen.append(cand)
         saved += cand.tokens
 
-    # Only content AFTER the first evicted message is invalidated: the prefix
-    # before it stays cached. Charging the whole request would refuse profitable
-    # late cuts (prefix caching is positional).
+    # Determine how much prefix actually remains cached on this cut:
+    # positional-KV providers cache up to first_cut; explicit cache_control
+    # providers cache up to prefix_breakpoint_index (or 0 if invalidated before it).
     first_cut = chosen[0].index
-    prefix_before = sum(estimator(_message_text(m)) for m in messages[:first_cut])
+    if prefix_breakpoint_index is None:
+        cached_prefix_end = first_cut
+    elif prefix_breakpoint_index >= 0 and first_cut > prefix_breakpoint_index:
+        cached_prefix_end = prefix_breakpoint_index + 1
+    else:
+        cached_prefix_end = 0
+    prefix_before = sum(estimator(_message_text(m)) for m in messages[:cached_prefix_end])
     tail = max(0, resident - prefix_before - saved)
     if saved < min_batch_tokens:
         return EvictionPlan(
@@ -658,9 +1051,10 @@ def plan_eviction(
         )
 
     r = max(0.0, float(cache_ratio))
+    w = max(r, float(cache_write_ratio))
     if r > 0.0:
         payback = saved * r * max(1, int(expected_turns))
-        bust = tail * (1.0 - r)
+        bust = tail * (w - r)
         if payback < bust:
             return EvictionPlan(
                 resident_before=resident,
@@ -669,13 +1063,13 @@ def plan_eviction(
                 reason=(
                     f"cache-unprofitable: saves {saved:,} tok x r={r:.2f} x "
                     f"{max(1, int(expected_turns))} turn(s) vs "
-                    f"{tail:,} tail tok x (1-r); needs a bigger cut or more turns"
+                    f"{tail:,} tail tok x ({w:.2f}-r); needs a bigger cut or more turns"
                 ),
                 candidates=tuple(candidates),
             )
 
     return EvictionPlan(
-        evict=tuple(c.index for c in chosen),
+        evict=tuple(dict.fromkeys(c.index for c in chosen)),
         saved_tokens=saved,
         tail_tokens=tail,
         resident_before=resident,
@@ -683,6 +1077,8 @@ def plan_eviction(
         reason=f"evict {len(chosen)} clean body/bodies ({saved:,} tokens)",
         cache_ratio=r,
         candidates=tuple(candidates),
+        evict_blocks=tuple((c.index, c.block_index) for c in chosen),
+        evict_targets=tuple((c.index, c.block_index, c.field_name) for c in chosen),
     )
 
 
@@ -714,20 +1110,117 @@ def apply_eviction(
     """
     new_messages: list[dict[str, Any]] = copy.deepcopy(list(messages))
     tc_idx = _build_tool_call_index(new_messages)
-    cand_by_idx = {c.index: c for c in plan.candidates}
+    cand_by_pos = {(c.index, c.block_index, c.field_name): c for c in plan.candidates}
     evicted_map: dict[str, str] = {}
     evicted = 0
     saved = 0
-    for idx in plan.evict:
+    if plan.evict_targets:
+        targets = plan.evict_targets
+    elif plan.evict_blocks:
+        targets = tuple((idx, bidx, "") for idx, bidx in plan.evict_blocks)
+    else:
+        targets = tuple((idx, None, "") for idx in plan.evict)
+
+    for idx, bidx, fname in targets:
         if not (0 <= idx < len(new_messages)):
             continue
         msg = new_messages[idx]
+        cand = cand_by_pos.get((idx, bidx, fname))
+        if fname:
+            if bidx is None or msg.get("role") != "assistant":
+                continue
+            content = msg.get("content")
+            if isinstance(content, list) and 0 <= bidx < len(content):
+                blk = content[bidx]
+                if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                    inp = blk.get("input")
+                    if isinstance(inp, dict):
+                        raw_val = inp.get(fname)
+                        if isinstance(raw_val, str) and POINTER_MARKER not in raw_val:
+                            tname = str(blk.get("name") or "tool")
+                            cid = str(blk.get("id") or "")
+                            tokens = estimator(raw_val)
+                            saved_path = _archive_evicted_text(evict_dir, raw_val)
+                            preview = cand.label if cand is not None and cand.label else raw_val
+                            ptr = pointer_for_tool_input(
+                                tname, fname, preview, tokens, saved_path=saved_path
+                            )
+                            inp[fname] = ptr
+                            evicted_map[eviction_key_for_tool_input(cid, fname, raw_val)] = ptr
+                            evicted += 1
+                            saved += tokens
+                            continue
+            tcalls = msg.get("tool_calls")
+            if isinstance(tcalls, list) and 0 <= bidx < len(tcalls):
+                tc = tcalls[bidx]
+                if isinstance(tc, dict):
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        raw_args = fn.get("arguments")
+                        args = _parse_raw_args(raw_args)
+                        raw_val = args.get(fname) if args else None
+                        if isinstance(raw_val, str) and POINTER_MARKER not in raw_val:
+                            tname = str(fn.get("name") or "tool")
+                            cid = str(tc.get("id") or tc.get("call_id") or "")
+                            tokens = estimator(raw_val)
+                            saved_path = _archive_evicted_text(evict_dir, raw_val)
+                            preview = cand.label if cand is not None and cand.label else raw_val
+                            ptr = pointer_for_tool_input(
+                                tname, fname, preview, tokens, saved_path=saved_path
+                            )
+                            args[fname] = ptr
+                            fn["arguments"] = (
+                                json.dumps(args, ensure_ascii=False)
+                                if isinstance(raw_args, str)
+                                else args
+                            )
+                            evicted_map[eviction_key_for_tool_input(cid, fname, raw_val)] = ptr
+                            evicted += 1
+                            saved += tokens
+            continue
+
+        if bidx is not None:
+            content = msg.get("content")
+            if not isinstance(content, list) or not (0 <= bidx < len(content)):
+                continue
+            blk = content[bidx]
+            if not isinstance(blk, dict):
+                continue
+            synth = _synthetic_tool_msg_from_block(blk)
+            if synth is None:
+                continue
+            sticky_key = eviction_key_for_block(blk)
+            found = _file_body_of(synth, tool_call_index=tc_idx)
+            if found is not None:
+                path, body = found
+                tokens = estimator(body)
+                ptr = (
+                    pointer_for_superseded_file(path, tokens)
+                    if cand is not None and cand.kind == "file_superseded"
+                    else pointer_for(path, tokens)
+                )
+                blk["content"] = ptr
+                evicted_map[sticky_key] = ptr
+                evicted += 1
+                saved += tokens
+                continue
+            eph = _ephemeral_body_of(synth, tool_call_index=tc_idx, min_chars=0)
+            if eph is not None:
+                kind, label, body = eph
+                tokens = estimator(body)
+                saved_path = _archive_evicted_text(evict_dir, body)
+                ptr = pointer_for_ephemeral(kind, label, tokens, saved_path=saved_path)
+                blk["content"] = ptr
+                evicted_map[sticky_key] = ptr
+                evicted += 1
+                saved += tokens
+            continue
+
         sticky_key = eviction_key_for(msg)
         found = _file_body_of(msg, tool_call_index=tc_idx)
         if found is not None:
             path, body = found
             tokens = estimator(body)
-            cand = cand_by_idx.get(idx)
             ptr = (
                 pointer_for_superseded_file(path, tokens)
                 if cand is not None and cand.kind == "file_superseded"

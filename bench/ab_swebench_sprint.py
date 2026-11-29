@@ -17,6 +17,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -340,6 +341,42 @@ def prepare_sprint_workspaces(
     return repos_root, specs
 
 
+_DEFAULT_WS_THRESHOLDS: Mapping[str, tuple[int, int, int]] = {
+    "hermes": (60_000, 20_000, 25_000),
+    "claude": (30_000, 10_000, 15_000),
+}
+
+
+def _working_set_config(
+    agent: str,
+    ws_evict_dir: Path,
+    *,
+    trigger_tokens: int | None = None,
+    target_tokens: int | None = None,
+    min_batch_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Build ``working_set.json`` config using agent-calibrated defaults and optional overrides."""
+    def_trig, def_tgt, def_batch = _DEFAULT_WS_THRESHOLDS[agent]
+    cfg: dict[str, Any] = {
+        "enabled": True,
+        "trigger_tokens": int(trigger_tokens) if trigger_tokens is not None else def_trig,
+        "target_tokens": int(target_tokens) if target_tokens is not None else def_tgt,
+        "min_batch_tokens": int(min_batch_tokens) if min_batch_tokens is not None else def_batch,
+        "cache_ratio": 0.10,
+        "protect_last": 6,
+        "expected_turns": 20,
+        "evict_ephemeral": True,
+        "evict_superseded_files": True,
+        "evict_tool_inputs": True,
+        "min_ephemeral_chars": 384,
+        "min_tool_input_chars": 384,
+        "evict_dir": str(ws_evict_dir),
+    }
+    if agent == "claude":
+        cfg["pin_anthropic_breakpoint"] = True
+    return cfg
+
+
 def prepare_sprint_arm_env(
     agent: str,
     arm: str,
@@ -353,6 +390,10 @@ def prepare_sprint_arm_env(
     hermes_spill_max_bytes: int = 4096,
     hermes_dedup: bool = False,
     hermes_working_set: bool = False,
+    claude_working_set: bool = False,
+    ws_trigger_tokens: int | None = None,
+    ws_target_tokens: int | None = None,
+    ws_min_batch_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Create isolated per-arm configs, hook files, and env vars for ``agent`` & ``arm``."""
     if agent not in AGENTS:
@@ -445,19 +486,13 @@ def prepare_sprint_arm_env(
         ws_state_path = tr_data / "working_set_state.json"
         ws_evict_dir = tr_data / "ws_evicted"
         if ws_on:
-            ws_cfg: dict[str, Any] = {
-                "enabled": True,
-                "trigger_tokens": 60_000,
-                "target_tokens": 20_000,
-                "min_batch_tokens": 25_000,
-                "cache_ratio": 0.10,
-                "protect_last": 6,
-                "expected_turns": 20,
-                "evict_ephemeral": True,
-                "evict_superseded_files": True,
-                "min_ephemeral_chars": 384,
-                "evict_dir": str(ws_evict_dir),
-            }
+            ws_cfg = _working_set_config(
+                "hermes",
+                ws_evict_dir,
+                trigger_tokens=ws_trigger_tokens,
+                target_tokens=ws_target_tokens,
+                min_batch_tokens=ws_min_batch_tokens,
+            )
         else:
             ws_cfg = {"enabled": False}
         base_ab._write_text(ws_cfg_path, json.dumps(ws_cfg, indent=2) + "\n")
@@ -639,6 +674,7 @@ def prepare_sprint_arm_env(
     else:
         settings_path.write_text(json.dumps({"hooks": {}}, indent=2) + "\n", encoding="utf-8")
 
+    ws_on = bool(claude_working_set and compact_on)
     env = {
         "PYTHONPATH": str(REPO_ROOT),
         "TOOLRECALL_CC_HOOK_DIR": str(cc_state),
@@ -652,6 +688,112 @@ def prepare_sprint_arm_env(
         "TOOLRECALL_NO_AUTOSTART": "1",
         "TOOLRECALL_HERMETIC": "1",
     }
+    extra_ctx: dict[str, Any] = {"ws_on": ws_on}
+    if ws_on:
+        port = proxy_port if proxy_port is not None else base_ab.pick_free_port()
+        tr_home = base / "tr_home"
+        tr_data = tr_home / ".toolrecall"
+        tr_cfg_dir = base / "toolrecall_cfg"
+        daemon_home = base / "daemon_home"
+        ws_evict_dir = tr_data / "ws_evicted"
+        for d in (tr_home, tr_data, tr_cfg_dir, daemon_home, ws_evict_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        ws_cfg_path = tr_data / "working_set.json"
+        ws_decisions_path = tr_data / "working_set_decisions.jsonl"
+        ws_state_path = tr_data / "working_set_state.json"
+        toml_path = tr_cfg_dir / "toolrecall.toml"
+        proxy_csv = tr_data / "proxy_usage.csv"
+        cache_db = tr_data / "cache.db"
+        knowledge_db = tr_data / "knowledge.db"
+        log_file = tr_data / "toolrecall.log"
+
+        base_ab._write_text(
+            toml_path,
+            "\n".join(
+                [
+                    "[paths]",
+                    f"data_dir = {json.dumps(str(tr_data))}",
+                    f"cache_db = {json.dumps(str(cache_db))}",
+                    f"knowledge_db = {json.dumps(str(knowledge_db))}",
+                    f"agent_home = {json.dumps(str(daemon_home))}",
+                    "",
+                    "[forward_proxy]",
+                    f"port = {port}",
+                    "working_set = true",
+                    "dedup = false",
+                    "stabilize_prefix = false",
+                    "",
+                    "[update]",
+                    "enabled = false",
+                    "",
+                    "[spill]",
+                    "enabled = false",
+                    "",
+                ]
+            ),
+        )
+        base_ab._write_text(
+            ws_cfg_path,
+            json.dumps(
+                _working_set_config(
+                    "claude",
+                    ws_evict_dir,
+                    trigger_tokens=ws_trigger_tokens,
+                    target_tokens=ws_target_tokens,
+                    min_batch_tokens=ws_min_batch_tokens,
+                ),
+                indent=2,
+            )
+            + "\n",
+        )
+        env.update(
+            {
+                "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{port}",
+                "TOOLRECALL_DATA_DIR": str(tr_data),
+                "TOOLRECALL_CACHE_DB": str(cache_db),
+                "TOOLRECALL_KNOWLEDGE_DB": str(knowledge_db),
+                "TOOLRECALL_WORKING_SET_CONFIG": str(ws_cfg_path),
+                "TOOLRECALL_WORKING_SET_DECISIONS": str(ws_decisions_path),
+                "TOOLRECALL_WORKING_SET_STATE": str(ws_state_path),
+            }
+        )
+        daemon_env = {
+            "HOME": str(tr_home),
+            "PYTHONPATH": str(REPO_ROOT),
+            "HERMES_HOME": str(daemon_home),
+            "AGENT_HOME": str(daemon_home),
+            "TOOLRECALL_FORWARD_PORT": str(port),
+            "TOOLRECALL_FORWARD_WORKING_SET": "true",
+            "TOOLRECALL_FORWARD_DEDUP": "false",
+            "TOOLRECALL_STABILIZE_PREFIX": "false",
+            "TOOLRECALL_CONFIG": str(toml_path),
+            "TOOLRECALL_DATA_DIR": str(tr_data),
+            "TOOLRECALL_CACHE_DB": str(cache_db),
+            "TOOLRECALL_KNOWLEDGE_DB": str(knowledge_db),
+            "TOOLRECALL_TRANSPORT": str(sock_path),
+            "TOOLRECALL_LOG_FILE": str(log_file),
+            "TOOLRECALL_WORKING_SET_CONFIG": str(ws_cfg_path),
+            "TOOLRECALL_WORKING_SET_DECISIONS": str(ws_decisions_path),
+            "TOOLRECALL_WORKING_SET_STATE": str(ws_state_path),
+            "TOOLRECALL_NO_AUTOSTART": "1",
+            "TOOLRECALL_UPDATE_CHECK": "0",
+            "TOOLRECALL_HERMETIC": "1",
+        }
+        base_ab.assert_hermetic_isolation(daemon_env, port)
+        extra_ctx.update(
+            {
+                "proxy_port": port,
+                "socket_path": sock_path,
+                "daemon_env": daemon_env,
+                "proxy_usage_csv": proxy_csv,
+                "ws_cfg_path": ws_cfg_path,
+                "ws_decisions_path": ws_decisions_path,
+                "ws_state_path": ws_state_path,
+                "toolrecall_config": toml_path,
+            }
+        )
+
     return {
         "agent": agent,
         "arm": arm,
@@ -664,6 +806,7 @@ def prepare_sprint_arm_env(
         "claude_settings": settings_path,
         "model": model or DEFAULT_CLAUDE_MODEL,
         "env": env,
+        **extra_ctx,
     }
 
 
@@ -1018,68 +1161,72 @@ def _run_claude_sprint_live(
     logs_dir = Path(arm_ctx["arm_dir"]) / "logs"
     out_root = Path(arm_ctx["cc_state"]) / "out"
 
-    for idx, task in enumerate(tasks):
-        prompt = _issue_prompt(task, "claude", arm, idx, len(tasks))
-        cmd = [
-            claude_bin,
-            "-p",
-            prompt,
-            "--output-format",
-            "json",
-            "--dangerously-skip-permissions",
-            "--strict-mcp-config",
-            "--mcp-config",
-            '{"mcpServers":{}}',
-            "--settings",
-            str(arm_ctx["claude_settings"]),
-            "--model",
-            str(arm_ctx.get("model") or DEFAULT_CLAUDE_MODEL),
-        ]
-        if per_issue_budget is not None and per_issue_budget > 0:
-            cmd.extend(["--max-budget-usd", f"{per_issue_budget:.2f}"])
-        if arm_ctx["isolation_on"]:
-            cmd.extend(["--append-system-prompt", delegation_prompt_for("claude")])
-        if continuous and session_id:
-            cmd.extend(["--resume", session_id])
+    with contextlib.ExitStack() as stack:
+        if arm_ctx.get("ws_on"):
+            stack.enter_context(base_ab.HermeticToolRecallStack(arm_ctx))
 
-        print(f"[claude:{arm}] issue {idx + 1}/{len(tasks)} {task.task_id} start", flush=True)
-        t_i0 = time.monotonic()
-        stdout_txt, _, timed_out = _run_logged_subprocess(
-            cmd,
-            cwd=sprint_root,
-            env=env,
-            timeout=issue_timeout,
-            logs_dir=logs_dir,
-            idx=idx,
-            task_id=task.task_id,
-        )
-        elapsed = round(time.monotonic() - t_i0, 3)
-        if timed_out:
-            timeouts += 1
-        per_issue_wall_s.append(elapsed)
-        print(
-            f"[claude:{arm}] issue {idx + 1}/{len(tasks)} {task.task_id} done in "
-            f"{elapsed:.1f}s{' TIMEOUT' if timed_out else ''}",
-            flush=True,
-        )
+        for idx, task in enumerate(tasks):
+            prompt = _issue_prompt(task, "claude", arm, idx, len(tasks))
+            cmd = [
+                claude_bin,
+                "-p",
+                prompt,
+                "--output-format",
+                "json",
+                "--dangerously-skip-permissions",
+                "--strict-mcp-config",
+                "--mcp-config",
+                '{"mcpServers":{}}',
+                "--settings",
+                str(arm_ctx["claude_settings"]),
+                "--model",
+                str(arm_ctx.get("model") or DEFAULT_CLAUDE_MODEL),
+            ]
+            if per_issue_budget is not None and per_issue_budget > 0:
+                cmd.extend(["--max-budget-usd", f"{per_issue_budget:.2f}"])
+            if arm_ctx["isolation_on"]:
+                cmd.extend(["--append-system-prompt", delegation_prompt_for("claude")])
+            if continuous and session_id:
+                cmd.extend(["--resume", session_id])
 
-        _snapshot_out_files(out_root, compacted_files_seen)
-        parsed = parse_claude_json_output(stdout_txt)
-        sid = str(parsed["session_id"] or "")
-        if sid and sid not in seen_session_ids:
-            seen_session_ids.append(sid)
-        if continuous and not session_id and sid:
-            session_id = sid
-        total_inp += parsed["input_tokens"]
-        total_cr += parsed["cache_read_tokens"]
-        total_fresh += parsed["fresh_input_tokens"]
-        total_out += parsed["output_tokens"]
-        total_weighted += parsed["weighted_tokens"]
-        cost_key = sid or f"_anon_{idx}"
-        cost_by_session[cost_key] = max(
-            cost_by_session.get(cost_key, 0.0), float(parsed["cost_usd"])
-        )
-        total_turns += parsed["turns"]
+            print(f"[claude:{arm}] issue {idx + 1}/{len(tasks)} {task.task_id} start", flush=True)
+            t_i0 = time.monotonic()
+            stdout_txt, _, timed_out = _run_logged_subprocess(
+                cmd,
+                cwd=sprint_root,
+                env=env,
+                timeout=issue_timeout,
+                logs_dir=logs_dir,
+                idx=idx,
+                task_id=task.task_id,
+            )
+            elapsed = round(time.monotonic() - t_i0, 3)
+            if timed_out:
+                timeouts += 1
+            per_issue_wall_s.append(elapsed)
+            print(
+                f"[claude:{arm}] issue {idx + 1}/{len(tasks)} {task.task_id} done in "
+                f"{elapsed:.1f}s{' TIMEOUT' if timed_out else ''}",
+                flush=True,
+            )
+
+            _snapshot_out_files(out_root, compacted_files_seen)
+            parsed = parse_claude_json_output(stdout_txt)
+            sid = str(parsed["session_id"] or "")
+            if sid and sid not in seen_session_ids:
+                seen_session_ids.append(sid)
+            if continuous and not session_id and sid:
+                session_id = sid
+            total_inp += parsed["input_tokens"]
+            total_cr += parsed["cache_read_tokens"]
+            total_fresh += parsed["fresh_input_tokens"]
+            total_out += parsed["output_tokens"]
+            total_weighted += parsed["weighted_tokens"]
+            cost_key = sid or f"_anon_{idx}"
+            cost_by_session[cost_key] = max(
+                cost_by_session.get(cost_key, 0.0), float(parsed["cost_usd"])
+            )
+            total_turns += parsed["turns"]
 
     total_cost = sum(cost_by_session.values())
     jsonl_m = _read_claude_session_jsonl_metrics(sprint_root, seen_session_ids)
@@ -1093,6 +1240,11 @@ def _run_claude_sprint_live(
     comp_count, _ = _count_files_and_bytes(out_root)
     compacted_count = max(len(compacted_files_seen), comp_count)
     ratio = (total_cr / total_inp) if total_inp > 0 else 0.0
+    ws_stats = (
+        fac.read_working_set_decisions(Path(arm_ctx["ws_decisions_path"]))
+        if arm_ctx.get("ws_decisions_path")
+        else {}
+    )
     return {
         "bootstrap_s": 0.0,
         "per_issue_wall_s": per_issue_wall_s,
@@ -1117,6 +1269,7 @@ def _run_claude_sprint_live(
         "jsonl_fresh_input_tokens": int(jsonl_m["jsonl_fresh_input_tokens"]),
         "jsonl_cache_read_tokens": int(jsonl_m["jsonl_cache_read_tokens"]),
         "jsonl_output_tokens": int(jsonl_m["jsonl_output_tokens"]),
+        **ws_stats,
         "_turn_series": turn_series,
     }
 
@@ -1382,6 +1535,10 @@ def run_sprint_benchmark(
     hermes_spill_max_bytes: int = 4096,
     hermes_dedup: bool = False,
     hermes_working_set: bool = False,
+    claude_working_set: bool = False,
+    ws_trigger_tokens: int | None = None,
+    ws_target_tokens: int | None = None,
+    ws_min_batch_tokens: int | None = None,
     issue_offset: int = 0,
     shuffle_seed: int | None = None,
 ) -> dict[str, Any]:
@@ -1464,6 +1621,10 @@ def run_sprint_benchmark(
                     hermes_spill_max_bytes=hermes_spill_max_bytes,
                     hermes_dedup=hermes_dedup,
                     hermes_working_set=hermes_working_set,
+                    claude_working_set=claude_working_set,
+                    ws_trigger_tokens=ws_trigger_tokens,
+                    ws_target_tokens=ws_target_tokens,
+                    ws_min_batch_tokens=ws_min_batch_tokens,
                 )
                 for task in tasks:
                     fac.apply_swebench_gold_patch(task.task_id, task.workspace_dir, swe_dir=swe_dir)
@@ -1491,6 +1652,9 @@ def run_sprint_benchmark(
                             hermes_spill_max_bytes=hermes_spill_max_bytes,
                             hermes_dedup=hermes_dedup,
                             hermes_working_set=hermes_working_set,
+                            ws_trigger_tokens=ws_trigger_tokens,
+                            ws_target_tokens=ws_target_tokens,
+                            ws_min_batch_tokens=ws_min_batch_tokens,
                         )
                         telemetry = _run_hermes_sprint_live(
                             arm_ctx, tasks, sprint_root, arm, issue_timeout=issue_timeout
@@ -1508,26 +1672,52 @@ def run_sprint_benchmark(
                         arm_ctx, tasks, sprint_root, arm, issue_timeout=issue_timeout
                     )
                 else:
-                    arm_ctx = prepare_sprint_arm_env(
-                        agent,
-                        arm,
-                        arm_dir,
-                        sprint_root,
-                        issue_dirs,
-                        model=model_map.get(agent),
-                    )
                     per_issue_budget: float | None = None
                     if max_spend_usd > 0:
                         remaining = max(0.25, max_spend_usd - cumulative_cost)
                         per_issue_budget = max(0.10, remaining / max(1, len(tasks)))
-                    telemetry = _run_claude_sprint_live(
-                        arm_ctx,
-                        tasks,
-                        sprint_root,
-                        arm,
-                        per_issue_budget=per_issue_budget,
-                        issue_timeout=issue_timeout,
-                    )
+                    if claude_working_set:
+                        with tempfile.TemporaryDirectory(prefix="tr_spr_c_") as sock_dir:
+                            sock_path = Path(sock_dir) / "tr.sock"
+                            arm_ctx = prepare_sprint_arm_env(
+                                agent,
+                                arm,
+                                arm_dir,
+                                sprint_root,
+                                issue_dirs,
+                                proxy_port=base_ab.pick_free_port(),
+                                socket_path=sock_path,
+                                model=model_map.get(agent),
+                                claude_working_set=True,
+                                ws_trigger_tokens=ws_trigger_tokens,
+                                ws_target_tokens=ws_target_tokens,
+                                ws_min_batch_tokens=ws_min_batch_tokens,
+                            )
+                            telemetry = _run_claude_sprint_live(
+                                arm_ctx,
+                                tasks,
+                                sprint_root,
+                                arm,
+                                per_issue_budget=per_issue_budget,
+                                issue_timeout=issue_timeout,
+                            )
+                    else:
+                        arm_ctx = prepare_sprint_arm_env(
+                            agent,
+                            arm,
+                            arm_dir,
+                            sprint_root,
+                            issue_dirs,
+                            model=model_map.get(agent),
+                        )
+                        telemetry = _run_claude_sprint_live(
+                            arm_ctx,
+                            tasks,
+                            sprint_root,
+                            arm,
+                            per_issue_budget=per_issue_budget,
+                            issue_timeout=issue_timeout,
+                        )
 
             popped_series = telemetry.pop("_turn_series", None)
             if isinstance(popped_series, list) and popped_series:
@@ -1626,6 +1816,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--hermes-spill-max-bytes", type=int, default=4096)
     parser.add_argument("--hermes-dedup", action="store_true")
     parser.add_argument("--hermes-working-set", action="store_true")
+    parser.add_argument("--claude-working-set", action="store_true")
+    parser.add_argument("--ws-trigger-tokens", type=int, default=None)
+    parser.add_argument("--ws-target-tokens", type=int, default=None)
+    parser.add_argument("--ws-min-batch-tokens", type=int, default=None)
     parser.add_argument("--out-dir", default="/tmp/tr-sprint-out")
     parser.add_argument("--swe-dir", default=str(fac.DEFAULT_SWEBENCH_DIR))
     parser.add_argument("--hermes-model", default=None)
@@ -1661,6 +1855,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             hermes_spill_max_bytes=max(512, int(args.hermes_spill_max_bytes)),
             hermes_dedup=bool(args.hermes_dedup),
             hermes_working_set=bool(args.hermes_working_set),
+            claude_working_set=bool(args.claude_working_set),
+            ws_trigger_tokens=args.ws_trigger_tokens,
+            ws_target_tokens=args.ws_target_tokens,
+            ws_min_batch_tokens=args.ws_min_batch_tokens,
             issue_offset=max(0, int(args.issue_offset)),
             shuffle_seed=args.shuffle_seed,
         )

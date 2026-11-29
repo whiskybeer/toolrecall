@@ -127,6 +127,9 @@ from toolrecall.proxy.usage import (  # noqa: F401
     _try_parse_usage,
     summarize_prefix_busts,
 )
+from toolrecall.proxy.working_set_policy import (  # noqa: F401
+    _maybe_working_set_body,
+)
 
 _FORWARDED_ATTRS: dict[str, types.ModuleType] = {
     "_USAGE_LOG_PATH": _usage,

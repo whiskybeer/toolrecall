@@ -646,3 +646,91 @@ def test_sprint_issue_offset_shuffle_and_ba_arm_order(tmp_path: Path):
     ]
     assert len(shuf_rows[0]["instances"]) == 2
     assert shuf_rows[0]["instances"] != inst1
+
+
+def test_claude_working_set_sprint_staging(tmp_path: Path):
+    sprint_root = tmp_path / "repos"
+    sprint_root.mkdir()
+
+    base = sprint.prepare_sprint_arm_env(
+        "claude",
+        "continuous_baseline",
+        tmp_path / "cbase",
+        sprint_root,
+        [],
+        proxy_port=19221,
+        claude_working_set=True,
+    )
+    assert base["ws_on"] is False
+    assert "ANTHROPIC_BASE_URL" not in base["env"]
+    assert "daemon_env" not in base
+
+    comp = sprint.prepare_sprint_arm_env(
+        "claude",
+        "continuous_compact",
+        tmp_path / "ccomp",
+        sprint_root,
+        [],
+        proxy_port=19222,
+        claude_working_set=True,
+    )
+    assert comp["ws_on"] is True
+    assert comp["proxy_port"] == 19222
+    assert comp["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:19222"
+    assert comp["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
+    assert comp["daemon_env"]["TOOLRECALL_FORWARD_DEDUP"] == "false"
+    toml_txt = Path(comp["toolrecall_config"]).read_text(encoding="utf-8")
+    assert "working_set = true" in toml_txt
+    assert "dedup = false" in toml_txt
+    ws_cfg = json.loads(Path(comp["ws_cfg_path"]).read_text(encoding="utf-8"))
+    assert ws_cfg["enabled"] is True
+    assert ws_cfg["trigger_tokens"] == 30_000
+    assert ws_cfg["target_tokens"] == 10_000
+    assert ws_cfg["min_batch_tokens"] == 15_000
+    assert ws_cfg["evict_ephemeral"] is True
+    assert ws_cfg["evict_superseded_files"] is True
+    assert ws_cfg["evict_tool_inputs"] is True
+    assert ws_cfg["pin_anthropic_breakpoint"] is True
+    assert ws_cfg["min_ephemeral_chars"] == 384
+    assert comp["env"]["TOOLRECALL_WORKING_SET_CONFIG"] == str(comp["ws_cfg_path"])
+    assert comp["env"]["TOOLRECALL_WORKING_SET_DECISIONS"] == str(comp["ws_decisions_path"])
+    assert comp["env"]["TOOLRECALL_WORKING_SET_STATE"] == str(comp["ws_state_path"])
+
+    # Verify explicit --ws-* overrides propagate for both Claude and Hermes
+    c_ovr = sprint.prepare_sprint_arm_env(
+        "claude",
+        "continuous_compact",
+        tmp_path / "covr",
+        sprint_root,
+        [],
+        proxy_port=19223,
+        claude_working_set=True,
+        ws_trigger_tokens=12_000,
+        ws_target_tokens=4_000,
+        ws_min_batch_tokens=5_000,
+    )
+    c_ovr_cfg = json.loads(Path(c_ovr["ws_cfg_path"]).read_text(encoding="utf-8"))
+    assert (
+        c_ovr_cfg["trigger_tokens"],
+        c_ovr_cfg["target_tokens"],
+        c_ovr_cfg["min_batch_tokens"],
+    ) == (12_000, 4_000, 5_000)
+
+    h_ovr = sprint.prepare_sprint_arm_env(
+        "hermes",
+        "continuous_compact",
+        tmp_path / "hovr",
+        sprint_root,
+        [],
+        proxy_port=19224,
+        hermes_working_set=True,
+        ws_trigger_tokens=12_000,
+        ws_target_tokens=4_000,
+        ws_min_batch_tokens=5_000,
+    )
+    h_ovr_cfg = json.loads(Path(h_ovr["ws_cfg_path"]).read_text(encoding="utf-8"))
+    assert (
+        h_ovr_cfg["trigger_tokens"],
+        h_ovr_cfg["target_tokens"],
+        h_ovr_cfg["min_batch_tokens"],
+    ) == (12_000, 4_000, 5_000)

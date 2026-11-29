@@ -41,6 +41,7 @@ from toolrecall.proxy.usage import (
     _parse_sse_usage_tail,
     _try_parse_usage,
 )
+from toolrecall.proxy.working_set_policy import _maybe_working_set_body
 from toolrecall.transport import TransportClient
 
 log = logging.getLogger("toolrecall.proxy")
@@ -375,6 +376,16 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"error":"Request too large"}')
             return None
         body_bytes = self.rfile.read(content_length)
+
+        # ── Lossless working-set eviction ([forward_proxy] working_set, default OFF) ──
+        if (
+            method == "POST"
+            and body_bytes
+            and _is_dedup_path(target_path)
+            and (self.headers.get("X-ToolRecall-No-Working-Set") or "").strip()
+            not in ("1", "true", "yes")
+        ):
+            body_bytes, _ws_stats = _maybe_working_set_body(body_bytes)
 
         # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
         # Rewrites duplicate large text blocks in chat-completions and

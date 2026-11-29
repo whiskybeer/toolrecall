@@ -638,3 +638,408 @@ def test_working_set_sticky_persistence_across_turns_and_resume(
         assert len(events_after) >= decisions_before
     finally:
         sys.modules.pop("hermes_ws_sticky_test", None)
+
+
+def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
+    clean_text = "def helper():\n    return " + ("c" * 3_500)
+    pre_edit = "def v1():\n    return " + ("x" * 3_500)
+    post_edit = "def v2():\n    return " + ("y" * 3_500)
+    bash_out = "PASSED test_something\n" * 80
+    edit_out = "Updated /repo/edited.py cleanly\n" * 20
+    glob_out = "\n".join(f"/repo/pkg/mod_{i:02d}.py" for i in range(40))
+    web_out = "Documentation page contents " * 40
+    big_b64 = "A" * 4_000
+
+    msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "Inspect the repo."}]},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_clean",
+                    "name": "Read",
+                    "input": {"file_path": "/repo/clean.py"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_pre",
+                    "name": "Read",
+                    "input": {"file_path": "/repo/edited.py"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_bash",
+                    "name": "Bash",
+                    "input": {"command": "pytest -q"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_glob",
+                    "name": "Glob",
+                    "input": {"pattern": "**/*.py", "path": "/repo/pkg"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_web",
+                    "name": "WebFetch",
+                    "input": {"url": "https://docs.example.com"},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_img",
+                    "name": "Read",
+                    "input": {"file_path": "/repo/diagram.png"},
+                },
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_clean",
+                    "content": [{"type": "text", "text": clean_text}],
+                    "cache_control": {"type": "ephemeral"},
+                },
+                {"type": "tool_result", "tool_use_id": "tu_pre", "content": pre_edit},
+                {"type": "tool_result", "tool_use_id": "tu_bash", "content": bash_out},
+                {"type": "tool_result", "tool_use_id": "tu_glob", "content": glob_out},
+                {"type": "tool_result", "tool_use_id": "tu_web", "content": web_out},
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "tu_img",
+                    "content": [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": big_b64,
+                            },
+                        }
+                    ],
+                },
+                {"type": "text", "text": "Sibling user note must survive."},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_edit",
+                    "name": "Edit",
+                    "input": {"file_path": "/repo/edited.py", "old_string": "x", "new_string": "y"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tu_edit", "content": edit_out}],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_post",
+                    "name": "Read",
+                    "input": {"file_path": "/repo/edited.py"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tu_post", "content": post_edit}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+        {"role": "user", "content": [{"type": "text", "text": "Final check?"}]},
+    ]
+
+    # resident_tokens counts Anthropic tool_use input + tool_result blocks
+    assert ws.resident_tokens([msgs[1]]) > 50
+
+    clean = ws.transcript_clean_paths(msgs)
+    assert clean == {"/repo/clean.py"}
+
+    cands = ws.find_file_bodies(
+        msgs,
+        clean_paths=clean,
+        evict_ephemeral=True,
+        min_ephemeral_chars=384,
+        evict_superseded_files=True,
+    )
+    # tu_img must NOT appear as a candidate because its content includes an image block
+    uids_found = []
+    for c in cands:
+        if c.block_index is not None:
+            uids_found.append(msgs[c.index]["content"][c.block_index]["tool_use_id"])
+    assert "tu_img" not in uids_found
+    assert uids_found == [
+        "tu_clean",
+        "tu_pre",
+        "tu_bash",
+        "tu_glob",
+        "tu_web",
+        "tu_edit",
+        "tu_post",
+    ]
+    by_uid = {uids_found[k]: cands[k] for k in range(len(cands))}
+    assert (by_uid["tu_clean"].kind, by_uid["tu_clean"].clean) == ("file", True)
+    assert (by_uid["tu_pre"].kind, by_uid["tu_pre"].clean) == ("file_superseded", True)
+    assert (by_uid["tu_glob"].kind, by_uid["tu_glob"].clean) == ("search", True)
+    assert (by_uid["tu_web"].kind, by_uid["tu_web"].clean) == ("web", True)
+    assert (by_uid["tu_edit"].kind, by_uid["tu_edit"].clean) == ("edit", True)
+    assert (by_uid["tu_post"].kind, by_uid["tu_post"].clean) == ("file", False)
+
+    plan = ws.plan_eviction(
+        msgs,
+        clean_paths=clean,
+        target_tokens=500,
+        min_batch_tokens=100,
+        protect_last=2,
+        expected_turns=10,
+        evict_ephemeral=True,
+        min_ephemeral_chars=384,
+        evict_superseded_files=True,
+    )
+    assert plan.allowed
+    assert plan.evict_blocks == ((2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (4, 0))
+
+    evict_dir = tmp_path / "ws_evicted"
+    out, stats = ws.apply_eviction(msgs, plan, evict_dir=evict_dir)
+    assert stats["evicted_messages"] == 6
+    assert out[2]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert out[2]["content"][0]["tool_use_id"] == "tu_clean"
+    assert "[toolrecall working-set] File body evicted" in out[2]["content"][0]["content"]
+    assert (
+        "[toolrecall working-set] Superseded file snapshot evicted"
+        in out[2]["content"][1]["content"]
+    )
+    assert "Stale glob/search" not in out[2]["content"][3]["content"]
+    assert "Stale search output evicted" in out[2]["content"][3]["content"]
+    assert "Stale web output evicted" in out[2]["content"][4]["content"]
+    assert "Stale edit output evicted" in out[4]["content"][0]["content"]
+    # Media & sibling text & post-edit Read untouched
+    assert out[2]["content"][5]["content"][0]["source"]["data"] == big_b64
+    assert out[2]["content"][6]["text"] == "Sibling user note must survive."
+    assert out[6]["content"][0]["content"] == post_edit
+
+    # Sticky replay on unmutated canonical copy
+    replayed_msgs, replayed_cnt = ws.apply_sticky_evictions(msgs, stats["evicted_map"])
+    assert replayed_cnt == 6
+    assert replayed_msgs[2] == out[2]
+    assert replayed_msgs[4] == out[4]
+    assert ws.find_file_bodies(
+        replayed_msgs,
+        clean_paths=ws.transcript_clean_paths(replayed_msgs),
+        evict_ephemeral=True,
+        min_ephemeral_chars=384,
+        evict_superseded_files=True,
+    ) == [
+        ws.find_file_bodies(
+            out,
+            clean_paths=ws.transcript_clean_paths(out),
+            evict_ephemeral=True,
+            min_ephemeral_chars=384,
+            evict_superseded_files=True,
+        )[0]
+    ]
+
+
+def test_tool_input_eviction_anthropic_and_openai_preserves_thinking_and_paths(tmp_path: Path):
+    big_cmd = "python3 - << 'EOF'\n" + ("print('step line')\n" * 60) + "EOF"
+    big_patch_old = "def foo():\n" + ("    x = 1\n" * 80)
+    big_patch_new = "def foo():\n" + ("    x = 2\n" * 80)
+    thinking_sig = "sig_opaque_123"
+    thinking_txt = "Need to inspect the migration bug carefully."
+
+    anth_msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "Fix ticket."}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": thinking_txt, "signature": thinking_sig},
+                {
+                    "type": "tool_use",
+                    "id": "tu_bash",
+                    "name": "Bash",
+                    "input": {"command": big_cmd},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_edit",
+                    "name": "Edit",
+                    "input": {
+                        "file_path": "/repo/mod.py",
+                        "old_string": big_patch_old,
+                        "new_string": big_patch_new,
+                    },
+                },
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "tu_bash", "content": "ok"},
+                {"type": "tool_result", "tool_use_id": "tu_edit", "content": "edited"},
+            ],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Done"}]},
+        {"role": "user", "content": [{"type": "text", "text": "Next"}]},
+    ]
+
+    plan = ws.plan_eviction(
+        anth_msgs,
+        clean_paths=ws.transcript_clean_paths(anth_msgs),
+        target_tokens=50,
+        min_batch_tokens=200,
+        cache_ratio=0.10,
+        expected_turns=30,
+        protect_last=2,
+        evict_tool_inputs=True,
+        min_tool_input_chars=384,
+    )
+    assert plan.allowed
+    assert plan.evicted_count == 3
+    evict_dir = tmp_path / "ti_archive"
+    out_a, st_a = ws.apply_eviction(anth_msgs, plan, evict_dir=evict_dir)
+    assert st_a["evicted_messages"] == 3
+    # Thinking block & signature and Edit.file_path MUST stay verbatim
+    asst_blks = out_a[1]["content"]
+    assert asst_blks[0] == {"type": "thinking", "thinking": thinking_txt, "signature": thinking_sig}
+    assert ws.POINTER_MARKER in asst_blks[1]["input"]["command"]
+    assert "Full verbatim input archived at" in asst_blks[1]["input"]["command"]
+    assert asst_blks[2]["input"]["file_path"] == "/repo/mod.py"
+    assert ws.POINTER_MARKER in asst_blks[2]["input"]["old_string"]
+    assert ws.POINTER_MARKER in asst_blks[2]["input"]["new_string"]
+    # Sticky replay reproduces exact same assistant message
+    rep_a, rep_cnt_a = ws.apply_sticky_evictions(anth_msgs, st_a["evicted_map"])
+    assert rep_cnt_a == 3
+    assert rep_a[1] == out_a[1]
+
+    # OpenAI tool_calls format with multiple fields in one tool_call
+    oai_msgs = [
+        {"role": "user", "content": "Fix ticket."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_bash_1",
+                    "type": "function",
+                    "function": {
+                        "name": "terminal",
+                        "arguments": json.dumps({"command": big_cmd}),
+                    },
+                },
+                {
+                    "id": "call_patch_1",
+                    "type": "function",
+                    "function": {
+                        "name": "patch",
+                        "arguments": json.dumps(
+                            {
+                                "path": "/repo/mod.py",
+                                "old_string": big_patch_old,
+                                "new_string": big_patch_new,
+                            }
+                        ),
+                    },
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_bash_1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "call_patch_1", "content": "ok"},
+        {"role": "assistant", "content": "Done"},
+        {"role": "user", "content": "Next"},
+    ]
+    plan_o = ws.plan_eviction(
+        oai_msgs,
+        clean_paths=ws.transcript_clean_paths(oai_msgs),
+        target_tokens=50,
+        min_batch_tokens=200,
+        cache_ratio=0.10,
+        expected_turns=30,
+        protect_last=2,
+        evict_tool_inputs=True,
+        min_tool_input_chars=384,
+    )
+    assert plan_o.allowed
+    out_o, st_o = ws.apply_eviction(oai_msgs, plan_o, evict_dir=evict_dir)
+    assert st_o["evicted_messages"] == 3
+    patch_args = json.loads(out_o[1]["tool_calls"][1]["function"]["arguments"])
+    assert patch_args["path"] == "/repo/mod.py"
+    assert ws.POINTER_MARKER in patch_args["old_string"]
+    assert ws.POINTER_MARKER in patch_args["new_string"]
+    rep_o, rep_cnt_o = ws.apply_sticky_evictions(oai_msgs, st_o["evicted_map"])
+    assert rep_cnt_o == 3
+    assert rep_o[1] == out_o[1]
+
+
+def test_plan_eviction_cache_write_ratio_and_prefix_breakpoint_index():
+    # Two waves worth of content; pin sits at index 3 so post-pin slice [5] avoids full bust.
+    big_early = "def early():\n    return " + ("e" * 8_000)
+    big_late = "def late():\n    return " + ("l" * 8_000)
+    big_tail = "tail line " * 400
+    msgs = [
+        {"role": "user", "content": "Start"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "/r/e.py"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "r1", "content": big_early}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "Early note."}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": "/r/l.py"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "r2", "content": big_late}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": big_tail}]},
+        {"role": "user", "content": [{"type": "text", "text": "Continue"}]},
+    ]
+    clean = ws.transcript_clean_paths(msgs)
+
+    # With prefix_breakpoint_index=3, planner selects index 5 (strictly after pin) instead of 2!
+    pinned_plan = ws.plan_eviction(
+        msgs,
+        clean_paths=clean,
+        target_tokens=500,
+        min_batch_tokens=1_000,
+        cache_ratio=0.10,
+        cache_write_ratio=2.0,
+        expected_turns=25,
+        protect_last=2,
+        prefix_breakpoint_index=3,
+    )
+    assert pinned_plan.allowed
+    assert pinned_plan.evict == (5,)
+    # tail counts only post-pin remaining messages (~1k), NOT pre-pin index 2 (~2k)!
+    assert pinned_plan.tail_tokens < ws.resident_tokens(msgs[6:]) + 50
+
+    # When tail stays big and cache_write_ratio=2.0 (1h TTL), small payback is refused!
+    refused = ws.plan_eviction(
+        msgs,
+        clean_paths=clean,
+        target_tokens=500,
+        min_batch_tokens=1_000,
+        cache_ratio=0.10,
+        cache_write_ratio=2.0,
+        expected_turns=2,
+        protect_last=2,
+        prefix_breakpoint_index=-1,
+    )
+    assert refused.allowed is False
+    assert "cache-unprofitable" in refused.reason
+    assert "2.00-r" in refused.reason

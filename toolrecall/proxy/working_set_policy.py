@@ -1,0 +1,570 @@
+"""ToolRecall Forward Proxy Lossless Working-Set Policy (opt-in, default OFF)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from toolrecall import working_set as ws
+
+log = logging.getLogger("toolrecall.proxy")
+
+_DEFAULTS: dict[str, Any] = {
+    "enabled": True,
+    "trigger_tokens": 60_000,
+    "target_tokens": 20_000,
+    "min_batch_tokens": 25_000,
+    "cache_ratio": 0.10,
+    "protect_last": 6,
+    "expected_turns": 20,
+    "evict_ephemeral": True,
+    "evict_superseded_files": True,
+    "evict_tool_inputs": True,
+    "min_ephemeral_chars": 384,
+    "min_tool_input_chars": 384,
+    "pin_anthropic_breakpoint": True,
+    "evict_dir": "",
+}
+
+_PIN_STATE_KEY = "__ws_pin_msg_key__"
+_PIN_STATE_PREFIX = "__ws_pin__:"
+_MAX_PIN_ENTRIES = 64
+_MAX_ANTHROPIC_CACHE_CONTROL = 4
+_NON_PINNABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+_WS_LOCK = threading.Lock()
+_STATE_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+_LAST_REFUSAL: dict[str, str] = {}
+
+
+def _working_set_enabled() -> bool:
+    """Read the ``[forward_proxy] working_set`` flag (default OFF — opt-in only)."""
+    try:
+        from toolrecall.config import load_config
+
+        val = load_config().get("forward_proxy", "working_set", default=False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+    except Exception:
+        return False
+
+
+def _resolve_config_path() -> Path:
+    explicit = os.environ.get("TOOLRECALL_WORKING_SET_CONFIG")
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
+    if data_dir:
+        return Path(os.path.expanduser(data_dir)) / "working_set.json"
+    return Path(os.path.expanduser("~/.toolrecall/working_set.json"))
+
+
+def _resolve_decisions_path() -> Path:
+    explicit = os.environ.get("TOOLRECALL_WORKING_SET_DECISIONS")
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
+    if data_dir:
+        return Path(os.path.expanduser(data_dir)) / "working_set_decisions.jsonl"
+    return Path(os.path.expanduser("~/.toolrecall/working_set_decisions.jsonl"))
+
+
+def _resolve_state_path() -> Path:
+    explicit = os.environ.get("TOOLRECALL_WORKING_SET_STATE")
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
+    if data_dir:
+        return Path(os.path.expanduser(data_dir)) / "working_set_state.json"
+    return _resolve_decisions_path().with_name("working_set_state.json")
+
+
+def _load_ws_config() -> dict[str, Any]:
+    cfg = dict(_DEFAULTS)
+    cfg_path = _resolve_config_path()
+    loaded: dict[str, Any] | None = None
+    try:
+        with cfg_path.open(encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            loaded = raw
+            cfg.update({k: v for k, v in raw.items() if k in _DEFAULTS})
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        log.debug("proxy working-set: config unreadable (%s); using defaults", exc)
+
+    if not cfg.get("evict_dir") and not (loaded and "evict_dir" in loaded):
+        data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
+        if data_dir:
+            cfg["evict_dir"] = str(Path(os.path.expanduser(data_dir)) / "ws_evicted")
+    return cfg
+
+
+def _load_sticky_state(state_path: Path) -> dict[str, str]:
+    key = str(state_path.resolve())
+    cached_mtime, sticky = _STATE_CACHE.get(key, (-1.0, {}))
+    try:
+        st = state_path.stat()
+    except OSError:
+        return sticky
+    if st.st_mtime != cached_mtime:
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return sticky
+        if isinstance(loaded, dict):
+            merged = dict(sticky)
+            for k, v in loaded.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    merged[k] = v
+            sticky = merged
+        _STATE_CACHE[key] = (st.st_mtime, sticky)
+        if len(_STATE_CACHE) > 32:
+            oldest = next(iter(_STATE_CACHE))
+            if oldest != key:
+                _STATE_CACHE.pop(oldest, None)
+    return sticky
+
+
+def _save_sticky_state(state_path: Path, sticky: dict[str, str]) -> None:
+    key = str(state_path.resolve())
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        if len(sticky) > 4000:
+            pin_items = [(k, v) for k, v in sticky.items() if k.startswith(_PIN_STATE_PREFIX)][
+                -_MAX_PIN_ENTRIES:
+            ]
+            keep_other = max(0, 4000 - len(pin_items))
+            other_items = [
+                (k, v) for k, v in sticky.items() if not k.startswith(_PIN_STATE_PREFIX)
+            ][-keep_other:]
+            sticky = dict(other_items + pin_items)
+        tmp_path = state_path.with_name(
+            f"{state_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        tmp_path.write_text(json.dumps(sticky, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, state_path)
+        _STATE_CACHE[key] = (state_path.stat().st_mtime, sticky)
+    except (OSError, TypeError, ValueError) as exc:
+        log.debug("proxy working-set: could not persist sticky state (%s)", exc)
+
+
+def _log_decision(stats: dict[str, Any] | None, reason: str) -> None:
+    try:
+        decisions_path = _resolve_decisions_path()
+        dkey = str(decisions_path.resolve())
+        decisions_path.parent.mkdir(parents=True, exist_ok=True)
+        if stats is None:
+            if reason == _LAST_REFUSAL.get(dkey):
+                return
+            _LAST_REFUSAL[dkey] = reason
+            if len(_LAST_REFUSAL) > 32:
+                oldest = next(iter(_LAST_REFUSAL))
+                if oldest != dkey:
+                    _LAST_REFUSAL.pop(oldest, None)
+            record: dict[str, Any] = {
+                "ts": round(time.time(), 3),
+                "source": "proxy",
+                "pid": os.getpid(),
+                "allowed": False,
+                "reason": reason,
+            }
+        else:
+            _LAST_REFUSAL[dkey] = ""
+            record = {
+                "ts": round(time.time(), 3),
+                "source": "proxy",
+                "pid": os.getpid(),
+                "allowed": True,
+                **stats,
+            }
+        with decisions_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, TypeError, ValueError) as exc:
+        log.debug("proxy working-set: could not write decision log (%s)", exc)
+
+
+def _collect_cache_controls(node: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if isinstance(node, Mapping):
+        cc = node.get("cache_control")
+        if isinstance(cc, Mapping):
+            found.append(dict(cc))
+        for k, v in node.items():
+            if k != "cache_control":
+                found.extend(_collect_cache_controls(v))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_collect_cache_controls(item))
+    return found
+
+
+def _inspect_anthropic_cache_control(
+    envelope: Mapping[str, Any],
+) -> tuple[bool, int, dict[str, Any] | None, float]:
+    """Detect Anthropic prompt-caching metadata, template ``cache_control``, and write price multiplier."""
+    ccs = (
+        _collect_cache_controls(envelope.get("tools"))
+        + _collect_cache_controls(envelope.get("system"))
+        + _collect_cache_controls(envelope.get("messages"))
+    )
+    has_anth_blocks = False
+    if not ccs and "system" not in envelope:
+        for m in envelope.get("messages") or ():
+            if isinstance(m, Mapping) and isinstance(m.get("content"), list):
+                for b in m["content"]:
+                    if isinstance(b, Mapping) and b.get("type") in (
+                        "tool_use",
+                        "tool_result",
+                        "thinking",
+                        "redacted_thinking",
+                    ):
+                        has_anth_blocks = True
+                        break
+            if has_anth_blocks:
+                break
+    is_anthropic = bool(ccs) or ("system" in envelope) or has_anth_blocks
+    if not is_anthropic:
+        return False, 0, None, 1.0
+
+    has_1h = any(cc.get("ttl") == "1h" for cc in ccs)
+    if has_1h:
+        return True, len(ccs), {"type": "ephemeral", "ttl": "1h"}, 2.0
+    if ccs:
+        return True, len(ccs), {"type": "ephemeral"}, 1.25
+    return True, 0, None, 1.25
+
+
+def _message_pin_key(msg: Mapping[str, Any]) -> str:
+    """Stable hash of ``role`` + message text, invariant to ``cache_control`` edits."""
+    role = str(msg.get("role") or "")
+    body = ws._message_text(msg)
+    raw = f"{role}\n{body}"
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def _pinnable_block_index(content: list[Any]) -> int | None:
+    """Return index of the last valid non-thinking, non-empty block in a message content list."""
+    for bidx in range(len(content) - 1, -1, -1):
+        blk = content[bidx]
+        if not isinstance(blk, Mapping):
+            continue
+        btype = str(blk.get("type") or "")
+        if btype in _NON_PINNABLE_BLOCK_TYPES:
+            continue
+        if btype == "text" and not str(blk.get("text") or ""):
+            continue
+        if btype == "tool_result" and not blk.get("content"):
+            continue
+        return bidx
+    return None
+
+
+def _count_envelope_cache_controls(
+    envelope: Mapping[str, Any],
+) -> tuple[int, list[tuple[int, int]]]:
+    """Return ``(sys_plus_tools_cc, message_cc_positions)``."""
+    sys_tools_cc = len(_collect_cache_controls(envelope.get("tools"))) + len(
+        _collect_cache_controls(envelope.get("system"))
+    )
+    msg_locs: list[tuple[int, int]] = []
+    for midx, m in enumerate(envelope.get("messages") or ()):
+        if not isinstance(m, Mapping):
+            continue
+        if "cache_control" in m:
+            msg_locs.append((midx, -1))
+        c = m.get("content")
+        if isinstance(c, list):
+            for bidx, blk in enumerate(c):
+                if isinstance(blk, Mapping) and "cache_control" in blk:
+                    msg_locs.append((midx, bidx))
+    return sys_tools_cc, msg_locs
+
+
+def _apply_pinned_breakpoint(
+    envelope: dict[str, Any],
+    pin_idx: int,
+    template_cc: dict[str, Any],
+) -> bool:
+    """Attach ``template_cc`` at ``pin_idx`` while keeping total ``cache_control`` blocks <= 4."""
+    messages = envelope.get("messages")
+    if not isinstance(messages, list) or not (0 <= pin_idx < len(messages) - 2):
+        return False
+
+    target_idx = -1
+    target_blk: int | None = None
+    convert_str = False
+    for j in range(pin_idx, max(-1, pin_idx - 5), -1):
+        m = messages[j]
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            if "cache_control" in m or any(
+                isinstance(b, Mapping) and "cache_control" in b for b in c
+            ):
+                return j == pin_idx
+            bidx = _pinnable_block_index(c)
+            if bidx is not None:
+                target_idx = j
+                target_blk = bidx
+                break
+        elif isinstance(c, str) and c:
+            if "cache_control" in m:
+                return j == pin_idx
+            target_idx = j
+            convert_str = True
+            break
+
+    if target_idx < 0:
+        return False
+
+    sys_tools_cc, msg_locs = _count_envelope_cache_controls(envelope)
+    total_cc = sys_tools_cc + len(msg_locs)
+
+    drop_loc: tuple[int, int] | None = None
+    if total_cc >= _MAX_ANTHROPIC_CACHE_CONTROL:
+        # Preserve the very last message breakpoint (messages[-1]); relocate the redundant [-2] slot.
+        if len(msg_locs) >= 2 and msg_locs[-2][0] != target_idx:
+            drop_loc = msg_locs[-2]
+            if (total_cc - 1) >= _MAX_ANTHROPIC_CACHE_CONTROL:
+                return False
+        else:
+            return False
+
+    if drop_loc is not None:
+        d_midx, d_bidx = drop_loc
+        d_msg = messages[d_midx]
+        if d_bidx == -1:
+            d_msg.pop("cache_control", None)
+        else:
+            d_msg["content"][d_bidx].pop("cache_control", None)
+
+    t_msg = messages[target_idx]
+    if convert_str:
+        t_msg["content"] = [{"type": "text", "text": str(t_msg["content"])}]
+        target_blk = 0
+    assert target_blk is not None
+    t_msg["content"][target_blk]["cache_control"] = dict(template_cc)
+
+    post_sys_tools, post_msgs = _count_envelope_cache_controls(envelope)
+    if post_sys_tools + len(post_msgs) > _MAX_ANTHROPIC_CACHE_CONTROL:
+        t_msg["content"][target_blk].pop("cache_control", None)
+        if convert_str:
+            t_msg["content"] = str(t_msg["content"][0]["text"])
+        if drop_loc is not None:
+            d_midx, d_bidx = drop_loc
+            d_msg = messages[d_midx]
+            if d_bidx == -1:
+                d_msg["cache_control"] = dict(template_cc)
+            else:
+                d_msg["content"][d_bidx]["cache_control"] = dict(template_cc)
+        return False
+    return True
+
+
+def _message_has_cache_control(msg: Any) -> bool:
+    if not isinstance(msg, Mapping):
+        return False
+    if "cache_control" in msg:
+        return True
+    c = msg.get("content")
+    if isinstance(c, list):
+        return any(isinstance(b, Mapping) and "cache_control" in b for b in c)
+    return False
+
+
+def _find_post_cut_cached_boundary(
+    messages: Sequence[Mapping[str, Any]],
+    evicted_indices: Sequence[int],
+) -> Mapping[str, Any] | None:
+    """Return the last message strictly after the wave cut that carries ``cache_control``."""
+    max_evicted = max(evicted_indices) if evicted_indices else -1
+    for i in range(len(messages) - 1, max_evicted, -1):
+        if _message_has_cache_control(messages[i]):
+            return messages[i]
+    return None
+
+
+def _resolve_pin_index(
+    messages: list[dict[str, Any]],
+    pin_key: str,
+) -> int:
+    if not pin_key:
+        return -1
+    limit = len(messages) - 1
+    for i in range(max(0, limit)):
+        if _message_pin_key(messages[i]) == pin_key:
+            return i
+    return -1
+
+
+def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
+    """Stable per-conversation state key isolating concurrent session pin anchors."""
+    parts: list[str] = []
+    if messages:
+        m0 = messages[0]
+        parts.append(f"{m0.get('role') or ''}:{ws._message_text(m0)[:512]}")
+    if len(messages) > 1:
+        m1 = messages[1]
+        ids: list[str] = []
+        c1 = m1.get("content")
+        if isinstance(c1, list):
+            for blk in c1:
+                if isinstance(blk, Mapping) and blk.get("type") == "tool_use":
+                    bid = str(blk.get("id") or "")
+                    if bid:
+                        ids.append(bid)
+        for tc in m1.get("tool_calls") or ():
+            if isinstance(tc, Mapping):
+                tid = str(tc.get("id") or tc.get("call_id") or "")
+                if tid:
+                    ids.append(tid)
+        if ids:
+            parts.append("ids:" + ",".join(ids))
+        else:
+            parts.append(f"{m1.get('role') or ''}:{ws._message_text(m1)[:256]}")
+    digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{_PIN_STATE_PREFIX}{digest}"
+
+
+def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | None]:
+    """Apply lossless Tier 1 working-set eviction & sticky replay to a request body.
+
+    Returns ``(body_bytes_out, stats)``. Returns ``(body_bytes, None)`` when disabled,
+    not a message-carrying JSON object, failed open, or nothing changed.
+    """
+    if not _working_set_enabled():
+        return body_bytes, None
+    try:
+        cfg = _load_ws_config()
+        if not cfg.get("enabled"):
+            return body_bytes, None
+        envelope = json.loads(body_bytes.decode("utf-8"))
+        if not isinstance(envelope, dict):
+            return body_bytes, None
+        messages = envelope.get("messages")
+        if not isinstance(messages, list) or len(messages) < 3:
+            return body_bytes, None
+
+        is_anthropic, _total_cc, template_cc, detected_write_ratio = (
+            _inspect_anthropic_cache_control(envelope)
+        )
+        pin_enabled = bool(cfg.get("pin_anthropic_breakpoint", True))
+        state_path = _resolve_state_path()
+        target_raw = cfg.get("target_tokens")
+        target = int(target_raw) if target_raw not in (None, "", 0) else None
+        trig_raw = cfg.get("trigger_tokens")
+        trig = int(trig_raw) if trig_raw not in (None, "", 0) else None
+        min_eph = int(cfg.get("min_ephemeral_chars") or 384)
+        min_ti = int(cfg.get("min_tool_input_chars") or min_eph)
+
+        with _WS_LOCK:
+            sticky = dict(_load_sticky_state(state_path))
+            working_msgs, replayed = ws.apply_sticky_evictions(messages, sticky)
+            conv_pin_key = _conversation_pin_state_key(working_msgs)
+            active_pin_hash = sticky.get(conv_pin_key) or sticky.get(_PIN_STATE_KEY, "")
+            old_pin_idx: int | None = (
+                _resolve_pin_index(working_msgs, active_pin_hash) if is_anthropic else None
+            )
+            clean_paths = ws.transcript_clean_paths(working_msgs)
+            plan = ws.plan_eviction(
+                working_msgs,
+                target_tokens=target,
+                trigger_tokens=trig,
+                clean_paths=clean_paths,
+                cache_ratio=float(cfg["cache_ratio"]),
+                min_batch_tokens=int(cfg["min_batch_tokens"]),
+                protect_last=int(cfg["protect_last"]),
+                expected_turns=int(cfg["expected_turns"]),
+                evict_ephemeral=bool(cfg.get("evict_ephemeral")),
+                min_ephemeral_chars=min_eph,
+                evict_superseded_files=bool(cfg.get("evict_superseded_files")),
+                evict_tool_inputs=bool(cfg.get("evict_tool_inputs")),
+                min_tool_input_chars=min_ti,
+                cache_write_ratio=detected_write_ratio,
+                prefix_breakpoint_index=old_pin_idx,
+            )
+            if not plan.allowed:
+                _log_decision(None, plan.reason)
+                pinned = False
+                envelope["messages"] = working_msgs
+                if (
+                    is_anthropic
+                    and pin_enabled
+                    and template_cc is not None
+                    and old_pin_idx is not None
+                    and old_pin_idx >= 0
+                ):
+                    pinned = _apply_pinned_breakpoint(envelope, old_pin_idx, template_cc)
+                if replayed > 0 or pinned:
+                    out = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+                    return out, {
+                        "replayed": replayed,
+                        "pinned": pinned,
+                        "evicted_messages": 0,
+                        "saved_tokens": 0,
+                    }
+                return body_bytes, None
+
+            evict_dir = str(cfg.get("evict_dir") or "").strip() or None
+            new_msgs, stats = ws.apply_eviction(working_msgs, plan, evict_dir=evict_dir)
+            evicted_map = stats.pop("evicted_map", {})
+            sticky_changed = False
+            if isinstance(evicted_map, dict) and evicted_map:
+                sticky.update(
+                    {
+                        k: v
+                        for k, v in evicted_map.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    }
+                )
+                sticky_changed = True
+
+            envelope["messages"] = new_msgs
+            pinned_on_wave = False
+            if is_anthropic and pin_enabled and template_cc is not None:
+                if (
+                    old_pin_idx is not None
+                    and old_pin_idx >= 0
+                    and plan.evict
+                    and min(plan.evict) > old_pin_idx
+                ):
+                    pinned_on_wave = _apply_pinned_breakpoint(envelope, old_pin_idx, template_cc)
+                anchor_msg = _find_post_cut_cached_boundary(new_msgs, plan.evict)
+                if anchor_msg is not None:
+                    sticky[conv_pin_key] = _message_pin_key(anchor_msg)
+                    sticky_changed = True
+
+            if sticky_changed:
+                _save_sticky_state(state_path, sticky)
+            if replayed > 0:
+                stats["replayed"] = replayed
+            stats["cache_write_ratio"] = detected_write_ratio
+            if old_pin_idx is not None and old_pin_idx >= 0:
+                stats["pinned_breakpoint_idx"] = old_pin_idx
+            if pinned_on_wave:
+                stats["pinned_on_wave"] = True
+            _log_decision(stats, plan.reason)
+
+        out = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        log.info(
+            "WORKING_SET: evicted %d body/bodies (~%d tok saved, replayed %d, pin=%s)",
+            int(stats.get("evicted_messages") or 0),
+            int(stats.get("saved_tokens") or 0),
+            replayed,
+            stats.get("pinned_breakpoint_idx"),
+        )
+        return out, stats
+    except Exception:
+        log.warning("proxy working-set: internal error — forwarding original body", exc_info=True)
+        return body_bytes, None
