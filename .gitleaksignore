@@ -18,3 +18,96 @@ tests/test_langfuse_adapter.py:generic-api-key:369
 tests/test_langfuse_adapter.py:generic-api-key:382
 tests/test_langfuse_adapter.py:generic-api-key:392
 tests/test_langfuse_adapter.py:generic-api-key:401
+
+# Langfuse adapter (this change): verdict-metadata cache-key fixtures
+# ("abc", 12-16 hex chars) and the fake SDK keys pk-lf-e2e/sk-lf-e2e used with
+# a dead-host (127.0.0.1:9) export sink — literals in test fixtures, no
+# external system accepts them. Fingerprints from: gitleaks detect --no-git
+bench/litellm_dedup/run_accumulate.sh:curl-auth-header:48
+docs/langfuse-adapter.md:generic-api-key:57
+tests/test_e2e_langfuse_adapter.py:generic-api-key:121
+tests/test_langfuse_adapter.py:generic-api-key:298
+tests/test_langfuse_adapter.py:generic-api-key:367
+tests/test_langfuse_adapter.py:generic-api-key:377
+tests/test_langfuse_adapter.py:generic-api-key:390
+tests/test_langfuse_adapter.py:generic-api-key:400
+tests/test_langfuse_adapter.py:generic-api-key:409
+
+# Langfuse adapter (langfuse-sdk-claims): verdict-metadata cache-key
+# fixtures ("abc", 12-16 hex chars) and the fake SDK keys pk-lf-e2e/
+# sk-lf-e2e used with a dead-host (127.0.0.1:9) export sink — test
+# fixture literals, no external system accepts them.
+# Fingerprints from: gitleaks detect --no-git
+tests/test_e2e_langfuse_adapter.py:generic-api-key:121
+tests/test_langfuse_adapter.py:generic-api-key:298
+tests/test_langfuse_adapter.py:generic-api-key:367
+tests/test_langfuse_adapter.py:generic-api-key:377
+tests/test_langfuse_adapter.py:generic-api-key:390
+tests/test_langfuse_adapter.py:generic-api-key:400
+tests/test_langfuse_adapter.py:generic-api-key:409
+
+# Langfuse verdict-export bench: pk-lf-bench / sk-lf-bench are literal
+# placeholders for the local OTLP sink (binds 127.0.0.1 only; the export
+# host is the bench's own sink port). No external system accepts them.
+# Fingerprints from: gitleaks detect --no-git
+tests/test_e2e_langfuse_adapter.py:generic-api-key:124
+# gitleaks baseline — findings verified as NON-secrets (2026-09-18).
+#
+# bench/litellm_dedup/run_accumulate.sh:48 — `Authorization: Bearer sk-bench`
+# is a LITERAL PLACEHOLDER for the local LiteLLM bench proxy (binds
+# localhost only, virtual-key style token defined in the same bench config;
+# no external system accepts it). gitleaks flags the `sk-` prefix pattern.
+# Fingerprint from: gitleaks detect --source . --no-git --redact
+bench/litellm_dedup/run_accumulate.sh:curl-auth-header:48
+
+# Langfuse adapter (0.8.23): the flagged values are ToolRecall cache-key
+# hashes in verdict-metadata fixtures (12-16 hex chars) — the
+# word "key" trips generic-api-key; none is a credential.
+# Fingerprint from: gitleaks detect --source . --no-git --redact
+docs/langfuse-adapter.md:generic-api-key:57
+tests/test_langfuse_adapter.py:generic-api-key:292
+tests/test_langfuse_adapter.py:generic-api-key:359
+tests/test_langfuse_adapter.py:generic-api-key:369
+tests/test_langfuse_adapter.py:generic-api-key:382
+tests/test_langfuse_adapter.py:generic-api-key:392
+tests/test_langfuse_adapter.py:generic-api-key:401
+
+# Langfuse adapter (this change): verdict-metadata cache-key fixtures
+# ("abc", 12-16 hex chars) and the fake SDK keys pk-lf-e2e/sk-lf-e2e used with
+# a dead-host (127.0.0.1:9) export sink — literals in test fixtures, no
+# external system accepts them. Fingerprints from: gitleaks detect --no-git
+bench/litellm_dedup/run_accumulate.sh:curl-auth-header:48
+docs/langfuse-adapter.md:generic-api-key:57
+tests/test_e2e_langfuse_adapter.py:generic-api-key:121
+tests/test_langfuse_adapter.py:generic-api-key:298
+tests/test_langfuse_adapter.py:generic-api-key:367
+tests/test_langfuse_adapter.py:generic-api-key:377
+tests/test_langfuse_adapter.py:generic-api-key:390
+tests/test_langfuse_adapter.py:generic-api-key:400
+tests/test_langfuse_adapter.py:generic-api-key:409
+
+# Langfuse adapter (langfuse-sdk-claims): verdict-metadata cache-key
+# fixtures ("abc", 12-16 hex chars) and the fake SDK keys pk-lf-e2e/
+# sk-lf-e2e used with a dead-host (127.0.0.1:9) export sink — test
+# fixture literals, no external system accepts them.
+# Fingerprints from: gitleaks detect --no-git
+tests/test_e2e_langfuse_adapter.py:generic-api-key:121
+tests/test_langfuse_adapter.py:generic-api-key:298
+tests/test_langfuse_adapter.py:generic-api-key:367
+tests/test_langfuse_adapter.py:generic-api-key:377
+tests/test_langfuse_adapter.py:generic-api-key:390
+tests/test_langfuse_adapter.py:generic-api-key:400
+tests/test_langfuse_adapter.py:generic-api-key:409
+
+# Langfuse verdict-export bench: pk-lf-bench / sk-lf-bench are literal
+# placeholders for the local OTLP sink (binds 127.0.0.1 only; the export
+# host is the bench's own sink port). No external system accepts them.
+# Fingerprints from: gitleaks detect --no-git
+tests/test_e2e_langfuse_adapter.py:generic-api-key:124
+
+# Langfuse adapter tests: verdict-metadata fixture dicts whose KEY
+# NAMES contain "key" (user_key, key) with non-credential values,
+# exported to the E2E's dead-port (127.0.0.1:9) sink; the bench's
+# pk-lf-bench/sk-lf-bench placeholders bind 127.0.0.1 only. No
+# external system accepts any of these.
+# Fingerprints from: gitleaks detect --no-git

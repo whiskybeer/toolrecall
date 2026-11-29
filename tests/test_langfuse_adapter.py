@@ -7,9 +7,15 @@ exercise the REAL cache code path.
 The langfuse SDK is NOT installed in the repo venv — every test here runs
 with it absent, proving the adapter is importable and functional without
 it (verdict reporting silently skips).
+
+The real-SDK contract (metadata flattening/merge, verdict landing, slot-cap
+skip) lives in tests/test_e2e_langfuse_adapter.py, which importorskips
+langfuse and runs only where the SDK is installed.
 """
 
 import asyncio
+import sys
+import types
 
 import pytest
 
@@ -340,7 +346,9 @@ class TestVerdictShape:
 
 
 class TestMetadataCap:
-    def test_cap_constant_matches_langfuse_doc(self):
+    def test_cap_constant_is_public_api_compat(self):
+        """9216 is public since 0.8.22 and kept — the SDK enforces no byte
+        cap on metadata (verified 4.18.0/5.2.0); it is payload hygiene only."""
         mod = langfuse_mod()
         assert mod.OBSERVATION_METADATA_CAP_BYTES == 9216
 
@@ -477,3 +485,79 @@ class TestInvalidate:
         mod.invalidate_langfuse_cache()
         tool("a")  # re-executes after invalidation
         assert calls == ["a", "a"]
+
+
+# ---- Slot-headroom guard ---------------------------------------------------------
+
+
+class _FakeLangfuseSpan:
+    """Minimal stand-in for the OTel span the langfuse SDK keeps active."""
+
+    def __init__(self, max_attrs, n_attrs):
+        self.attributes = {f"k{i}": str(i) for i in range(n_attrs)}
+        if max_attrs is not None:
+            self._limits = types.SimpleNamespace(max_span_attributes=max_attrs)
+
+
+class _FakeLangfuseClient:
+    def __init__(self, span):
+        self._span = span
+        self.written = []
+
+    def _get_current_otel_span(self):
+        return self._span
+
+    def update_current_span(self, *, metadata=None, **_kw):
+        self.written.append(metadata)
+
+
+def _install_fake_langfuse(monkeypatch, client):
+    """The adapter lazy-imports `langfuse.get_client` inside the call — a
+    sys.modules fake is the only hermetic way to reach it without the SDK."""
+    fake = types.SimpleNamespace(get_client=lambda: client)
+    monkeypatch.setitem(sys.modules, "langfuse", fake)
+
+
+class TestSlotHeadroom:
+    """A full span gets new metadata keys dropped by the SDK from the tail
+    (verified langfuse 4.18.0/5.2.0) — the verdict must skip the doomed
+    write and log instead of relying on the SDK's silent drop."""
+
+    def test_full_span_skips_write(self, monkeypatch):
+        mod = langfuse_mod()
+        client = _FakeLangfuseClient(_FakeLangfuseSpan(128, 128))
+        _install_fake_langfuse(monkeypatch, client)
+
+        mod._report_verdict({"hit": True, "key": "abc"})
+
+        assert client.written == []  # doomed write skipped
+
+    def test_span_with_headroom_writes(self, monkeypatch):
+        mod = langfuse_mod()
+        client = _FakeLangfuseClient(_FakeLangfuseSpan(128, 120))
+        _install_fake_langfuse(monkeypatch, client)
+
+        mod._report_verdict({"hit": True, "key": "abc"})
+
+        assert len(client.written) == 1
+        assert client.written[0]["toolrecall"]["hit"] is True
+
+    def test_unknown_limits_write(self, monkeypatch):
+        """No _limits attribute (non-recording span, older SDK) → write."""
+        mod = langfuse_mod()
+        client = _FakeLangfuseClient(_FakeLangfuseSpan(None, 5))
+        _install_fake_langfuse(monkeypatch, client)
+
+        mod._report_verdict({"hit": True, "key": "abc"})
+
+        assert len(client.written) == 1
+
+    def test_no_active_span_is_silent(self, monkeypatch):
+        """No span → no headroom check; the write call still cannot raise."""
+        mod = langfuse_mod()
+        client = _FakeLangfuseClient(None)
+        _install_fake_langfuse(monkeypatch, client)
+
+        mod._report_verdict({"hit": True, "key": "abc"})
+
+        assert len(client.written) == 1  # SDK no-ops without a current span

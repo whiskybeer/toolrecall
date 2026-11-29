@@ -64,19 +64,24 @@ Span metadata on the cached observation:
 Miss verdicts are reported too (`"hit": false`) — so the trace shows which
 tool observations were billed and which were served deterministically.
 
-## Merging with your own span metadata
+## Metadata behaviour (verified live on SDK 4.18.0 / 5.2.0)
 
-Langfuse v4's `update_current_span(metadata=...)` replaces the whole metadata
-object — merge before it is written (the adapter does this internally; use
-the same pattern when reporting manually):
+Metadata is flattened to per-key attributes (`langfuse.observation.metadata.<key>`)
+and `update_current_span(metadata=...)` **merges** with the span's existing
+metadata — it does not replace it, and there is no byte-size ceiling. The real
+constraint is the OTel span attribute-count cap (default 128): when a span is
+full, the SDK drops *new* metadata keys from the tail with a warning. The
+adapter skips its own write (and logs) when the active span has no free slot,
+so a missing verdict is diagnosable instead of silent:
 
 ```python
 from langfuse import get_client
 from toolrecall.adapters.langfuse import cache_verdict_metadata
 
-meta = {"step": "retrieval", "attempt": 2}
+# Merging your own metadata into the payload is unnecessary on 4.18.0/5.2.0 —
+# the SDK merges. Pass the verdict payload directly:
 get_client().update_current_span(
-    metadata={**meta, **cache_verdict_metadata({"hit": True, "key": "abc"})}
+    metadata=cache_verdict_metadata({"hit": True, "key": "abc"})
 )
 ```
 
@@ -95,6 +100,7 @@ get_client().update_current_span(
 | Stale (SWR) | Stale-but-within-window hits are served with `stale: true` in the verdict; revalidation is the caller's job (see [MCP_CACHE_POLICY](MCP_CACHE_POLICY.md)) |
 | Async tools | `async def` gets an async wrapper automatically |
 | Without langfuse | Caching works; verdict reporting silently skips (debug-log note) |
+| Span near attribute cap | Verdict write is skipped with a debug-log note (the SDK would drop it from the tail anyway — OTel caps spans at 128 attributes; verified 4.18.0 / 5.2.0) |
 
 ---
 

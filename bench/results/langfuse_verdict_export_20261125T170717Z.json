@@ -1,0 +1,62 @@
+{
+  "arms": {
+    "cached": {
+      "arm": "cached",
+      "exported_arm_tag": 1,
+      "exported_batches": 1,
+      "exported_bytes": 11400,
+      "exported_gzipped_batches": 0,
+      "exported_hit_false": 9,
+      "exported_hit_true": 39,
+      "exported_verdict_attrs": 48,
+      "real_executions": {
+        "fetch_page": 8,
+        "parse_table": 1
+      },
+      "run_wall_s": [
+        0.0485,
+        0.1439,
+        0.0175
+      ],
+      "tool_calls": 48,
+      "total_wall_s": 0.2099,
+      "ttl": 300
+    },
+    "naive": {
+      "arm": "naive",
+      "exported_arm_tag": 1,
+      "exported_batches": 1,
+      "exported_bytes": 11660,
+      "exported_gzipped_batches": 0,
+      "exported_hit_false": 48,
+      "exported_hit_true": 0,
+      "exported_verdict_attrs": 48,
+      "real_executions": {
+        "fetch_page": 24,
+        "parse_table": 24
+      },
+      "run_wall_s": [
+        0.0628,
+        0.0416,
+        0.1721
+      ],
+      "tool_calls": 48,
+      "total_wall_s": 0.2765,
+      "ttl": 0
+    }
+  },
+  "n_items": 8,
+  "n_runs": 3,
+  "summary": {
+    "arm_tag_exported_cached": 1,
+    "cached_executions": 9,
+    "executions_avoided": 39,
+    "hit_true_exported_cached": 39,
+    "method_note": "Exported counts are byte-occurrence tallies of the OTLP payloads a real Langfuse instance would ingest; tool-level wall-time differences only \u2014 no LLM billed in this benchmark.",
+    "miss_false_exported_cached": 9,
+    "naive_executions": 48,
+    "verdict_attrs_exported_cached": 48,
+    "wall_ratio_naive_over_cached": 1.32
+  },
+  "tool_calls": 48
+}

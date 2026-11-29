@@ -61,7 +61,7 @@ import inspect
 import json
 import logging
 import typing
-from typing import Optional
+from typing import Any, Optional
 
 from toolrecall.cache import (
     cached_mcp_check,
@@ -74,11 +74,19 @@ logger = logging.getLogger("toolrecall.adapters.langfuse")
 
 ADAPTER_SERVER = "langfuse"  # Cache namespace — never collides with other adapters
 
-# Langfuse caps the serialized `langfuse.observation.metadata` attribute at
-# 9 KB per observation and silently drops excess keys (and the attribute)
-# when a payload exceeds it. The adapter therefore size-guards its own
-# metadata writes and exposes a merge helper with a fidelity ladder.
+# Verdict reporting contract — verified live against langfuse 4.18.0 and
+# 5.2.0 (2026-11): metadata is flattened to per-key OTel attributes
+# (`langfuse.observation.metadata.<key>`) and `update_current_span(metadata=...)`
+# MERGES with the span's existing metadata. There is no byte-size ceiling on
+# metadata; the real constraint is the OTel span attribute-count cap (default
+# 128). When a span is full the SDK drops NEW metadata keys from the tail and
+# logs a warning — `_report_verdict` therefore skips its own write (and logs)
+# when the active span has no free attribute slot, so a missing verdict is
+# diagnosable instead of silently dropped.
 OBSERVATION_METADATA_CAP_BYTES = 9216
+# Kept for backwards compatibility (public since 0.8.22). The byte guard is
+# payload hygiene only: the whole verdict is ONE dotted attribute, so a smaller
+# payload can never free an attribute slot.
 
 __all__ = [
     "cached_tool",
@@ -96,9 +104,11 @@ __all__ = [
 def cache_verdict_metadata(verdict: dict) -> dict:
     """Wrap a verdict dict under the namespaced metadata key.
 
-    Kept public so applications can merge it into their own span metadata.
-    Note: Langfuse v4 ``update_current_span(metadata=...)`` replaces the whole
-    metadata object — merge BEFORE calling (see :func:`merge_verdict_metadata`).
+    Kept public so applications can pass it to
+    ``update_current_span(metadata=...)``. Verified on langfuse 4.18.0 and
+    5.2.0: ``update_current_span`` MERGES with the span's existing metadata
+    (it is flattened to per-key attributes), so merging your own metadata
+    into the payload first is unnecessary — but harmless.
     """
     return {"toolrecall": verdict}
 
@@ -117,11 +127,15 @@ def merge_verdict_metadata(
 ) -> dict:
     """Merge a ToolRecall verdict into user metadata, size-guarded.
 
-    Langfuse v4 silently drops the whole ``langfuse.observation.metadata``
-    attribute when its serialized size exceeds ~9 KB per observation — the
-    verdict must never be the reason user metadata disappears. Fidelity
-    ladder when ``{**existing, **{"toolrecall": verdict}}`` would exceed
-    ``cap`` bytes:
+    Payload hygiene for ONE dotted attribute: the whole verdict is serialized
+    as the single attribute ``langfuse.observation.metadata.toolrecall``. This
+    ladder keeps that payload small when the verdict or user metadata is huge.
+
+    NOTE: the SDK enforces no byte cap on metadata (verified langfuse 4.18.0 /
+    5.2.0 — the previously documented ~9 KB ceiling does not exist). The real
+    constraint is the span attribute-count cap, which this function cannot
+    influence — see the module docstring. Fidelity ladder when
+    ``{**existing, **{"toolrecall": verdict}}`` would exceed ``cap`` bytes:
 
     1. Drop oversized string VALUES inside the verdict, keep all keys.
     2. Drop non-essential verdict keys (``stale``, ``bypassed``, ``ttl``),
@@ -177,16 +191,45 @@ def merge_verdict_metadata(
     return {**merged, "toolrecall": minimal}
 
 
+def _span_has_attribute_headroom(otel_span: Any) -> bool:
+    """Best-effort: would ONE more attribute land on this span?
+
+    Reads the OTel span limits the langfuse SDK itself consults. Unknown
+    limits (non-recording span, older SDK) → True; the SDK's own drop logic
+    remains the final arbiter. Never raises.
+    """
+    try:
+        limits = getattr(otel_span, "_limits", None)
+        max_attrs = getattr(limits, "max_span_attributes", None)
+        if not isinstance(max_attrs, int):
+            return True
+        existing = getattr(otel_span, "attributes", None) or {}
+        return len(existing) < max_attrs
+    except Exception as e:  # noqa: BLE001 — reporting is strictly best-effort
+        logger.debug("Langfuse attribute headroom check skipped: %s", e)
+        return True
+
+
 def _report_verdict(verdict: dict) -> None:
     """Best-effort: write the verdict into the current Langfuse span.
 
     Silent no-op when langfuse is not installed, not initialized, or no span
     is active. Never raises — reporting must not break execution.
+
+    On a span with no free attribute slot the SDK drops new metadata keys
+    from the tail (verified langfuse 4.18.0/5.2.0); a write would be a
+    doomed no-op plus a SDK-side warning, so the verdict is skipped here and
+    logged instead.
     """
     try:
         from langfuse import get_client
 
-        get_client().update_current_span(metadata=merge_verdict_metadata(None, verdict))
+        client = get_client()
+        span = client._get_current_otel_span()
+        if span is not None and not _span_has_attribute_headroom(span):
+            logger.debug("Langfuse verdict not reported: span attribute limit reached")
+            return
+        client.update_current_span(metadata=merge_verdict_metadata(None, verdict))
     except Exception as e:  # noqa: BLE001 — reporting is strictly best-effort
         logger.debug("Langfuse verdict reporting skipped: %s", e)
 
