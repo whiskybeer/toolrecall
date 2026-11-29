@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import logging
 import os
+import random
 import re
 import shlex
 import shutil
@@ -351,6 +352,7 @@ def prepare_sprint_arm_env(
     model: str | None = None,
     hermes_spill_max_bytes: int = 4096,
     hermes_dedup: bool = False,
+    hermes_working_set: bool = False,
 ) -> dict[str, Any]:
     """Create isolated per-arm configs, hook files, and env vars for ``agent`` & ``arm``."""
     if agent not in AGENTS:
@@ -391,6 +393,14 @@ def prepare_sprint_arm_env(
             model or os.environ.get("TOOLRECALL_AB_MODEL") or base_ab.DEFAULT_LIVE_MODEL
         )
         proxy_base_url = f"http://127.0.0.1:{port}/v1"
+        ws_on = bool(hermes_working_set and compact_on)
+        engine_name = "hermes-working-set" if ws_on else "compressor"
+        enabled_plugins: list[str] = []
+        if compact_on:
+            enabled_plugins.append("toolrecall-spill")
+        if ws_on:
+            enabled_plugins.append("hermes-working-set")
+
         hermes_cfg_path = agent_home / "config.yaml"
         # Deliberately omit mcp_servers.toolrecall -> zero MCP schema tax;
         # full outputs are written to compact_out for native read_file slicing.
@@ -404,11 +414,14 @@ def prepare_sprint_arm_env(
             "  - hermes-cli",
             "agent:",
             "  max_turns: 50",
+            "context:",
+            f"  engine: {json.dumps(engine_name)}",
             "plugins:",
-            '  enabled: ["toolrecall-spill"]' if compact_on else "  enabled: []",
-            "  disabled: []",
-            "",
+            "  enabled:" if enabled_plugins else "  enabled: []",
         ]
+        for p_name in enabled_plugins:
+            cfg_lines.append(f"    - {json.dumps(p_name)}")
+        cfg_lines.extend(["  disabled: []", ""])
         base_ab._write_text(hermes_cfg_path, "\n".join(cfg_lines))
 
         spill_plugin_staged = False
@@ -418,6 +431,36 @@ def prepare_sprint_arm_env(
                 plugin_src, agent_home / "plugins" / "toolrecall-spill", dirs_exist_ok=True
             )
             spill_plugin_staged = True
+
+        ws_plugin_staged = False
+        ws_plugin_src = REPO_ROOT / "plugins" / "hermes-working-set"
+        if ws_on and ws_plugin_src.is_dir():
+            shutil.copytree(
+                ws_plugin_src, agent_home / "plugins" / "hermes-working-set", dirs_exist_ok=True
+            )
+            ws_plugin_staged = True
+
+        ws_cfg_path = tr_data / "working_set.json"
+        ws_decisions_path = tr_data / "working_set_decisions.jsonl"
+        ws_state_path = tr_data / "working_set_state.json"
+        ws_evict_dir = tr_data / "ws_evicted"
+        if ws_on:
+            ws_cfg: dict[str, Any] = {
+                "enabled": True,
+                "trigger_tokens": 60_000,
+                "target_tokens": 20_000,
+                "min_batch_tokens": 25_000,
+                "cache_ratio": 0.10,
+                "protect_last": 6,
+                "expected_turns": 20,
+                "evict_ephemeral": True,
+                "evict_superseded_files": True,
+                "min_ephemeral_chars": 384,
+                "evict_dir": str(ws_evict_dir),
+            }
+        else:
+            ws_cfg = {"enabled": False}
+        base_ab._write_text(ws_cfg_path, json.dumps(ws_cfg, indent=2) + "\n")
 
         cache_db = tr_data / "cache.db"
         knowledge_db = tr_data / "knowledge.db"
@@ -476,6 +519,9 @@ def prepare_sprint_arm_env(
             "TOOLRECALL_SPILL_MAX_BYTES": str(spill_bytes),
             "TOOLRECALL_SPILL_MIN_BYTES": str(spill_bytes),
             "TOOLRECALL_SPILL_FILE_DIR": str(compact_out),
+            "TOOLRECALL_WORKING_SET_CONFIG": str(ws_cfg_path),
+            "TOOLRECALL_WORKING_SET_DECISIONS": str(ws_decisions_path),
+            "TOOLRECALL_WORKING_SET_STATE": str(ws_state_path),
             "TOOLRECALL_NO_AUTOSTART": "1",
             "TOOLRECALL_UPDATE_CHECK": "0",
             "TOOLRECALL_HERMETIC": "1",
@@ -501,6 +547,7 @@ def prepare_sprint_arm_env(
             "continuous": continuous,
             "compact_on": compact_on,
             "isolation_on": isolation_on,
+            "ws_on": ws_on,
             "agent_home": agent_home,
             "tr_home": tr_home,
             "tr_data": tr_data,
@@ -515,6 +562,10 @@ def prepare_sprint_arm_env(
             "state_db": state_db,
             "model": resolved_model,
             "spill_plugin_staged": spill_plugin_staged,
+            "ws_plugin_staged": ws_plugin_staged,
+            "ws_cfg_path": ws_cfg_path,
+            "ws_decisions_path": ws_decisions_path,
+            "ws_state_path": ws_state_path,
             "env": env,
             "daemon_env": daemon_env,
         }
@@ -706,6 +757,8 @@ def _run_hermes_sprint_live(
                 )
             if not arm_ctx.get("spill_plugin_staged"):
                 raise RuntimeError("plugins/hermes-toolrecall-spill not staged")
+            if arm_ctx.get("ws_on") and not arm_ctx.get("ws_plugin_staged"):
+                raise RuntimeError("plugins/hermes-working-set not staged")
 
         try:
             for idx, task in enumerate(tasks):
@@ -764,6 +817,11 @@ def _run_hermes_sprint_live(
     weighted_tok = round(fresh_tok + 0.1 * cache_read_tok + 4.0 * out_tok, 2)
     max_pt = max((int(t["prompt_tokens"]) for t in turn_series), default=0)
     dedup_tok = sum(int(t.get("dedup_tokens") or 0) for t in turn_series)
+    ws_stats = (
+        fac.read_working_set_decisions(Path(arm_ctx["ws_decisions_path"]))
+        if arm_ctx.get("ws_decisions_path")
+        else {}
+    )
     return {
         "bootstrap_s": bootstrap_s,
         "per_issue_wall_s": per_issue_wall_s,
@@ -783,6 +841,7 @@ def _run_hermes_sprint_live(
         "subagent_calls": int(db_m["delegate_task_calls"]),
         "compacted_count": spilled,
         "dedup_tokens": dedup_tok,
+        **ws_stats,
         "_turn_series": turn_series,
     }
 
@@ -1322,6 +1381,9 @@ def run_sprint_benchmark(
     cleanup_arm_repos: bool = False,
     hermes_spill_max_bytes: int = 4096,
     hermes_dedup: bool = False,
+    hermes_working_set: bool = False,
+    issue_offset: int = 0,
+    shuffle_seed: int | None = None,
 ) -> dict[str, Any]:
     """Run the 4-arm multi-issue SWE-bench Lite sprint benchmark across selected agents."""
     selected_agents = tuple(agents)
@@ -1348,8 +1410,11 @@ def run_sprint_benchmark(
             if ag == "claude" and not _find_claude_bin():
                 raise RuntimeError("claude CLI not found")
 
-    all_instances = fac.list_swebench_instances(swe_dir)
-    selected_instances = all_instances[: max(1, min(int(issues), len(all_instances)))]
+    all_instances = list(fac.list_swebench_instances(swe_dir))
+    if shuffle_seed is not None:
+        random.Random(int(shuffle_seed)).shuffle(all_instances)
+    start = max(0, min(int(issue_offset), max(0, len(all_instances) - 1)))
+    selected_instances = all_instances[start : start + max(1, int(issues))]
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1398,6 +1463,7 @@ def run_sprint_benchmark(
                     model=model_map.get(agent),
                     hermes_spill_max_bytes=hermes_spill_max_bytes,
                     hermes_dedup=hermes_dedup,
+                    hermes_working_set=hermes_working_set,
                 )
                 for task in tasks:
                     fac.apply_swebench_gold_patch(task.task_id, task.workspace_dir, swe_dir=swe_dir)
@@ -1424,6 +1490,7 @@ def run_sprint_benchmark(
                             model=model_map.get(agent),
                             hermes_spill_max_bytes=hermes_spill_max_bytes,
                             hermes_dedup=hermes_dedup,
+                            hermes_working_set=hermes_working_set,
                         )
                         telemetry = _run_hermes_sprint_live(
                             arm_ctx, tasks, sprint_root, arm, issue_timeout=issue_timeout
@@ -1507,6 +1574,7 @@ def run_sprint_benchmark(
                 f"[{agent}:{arm}] graded pass={passed_count}/{len(tasks)} "
                 f"cost=${float(telemetry['cost_usd']):.4f} tok={int(telemetry['prompt_tokens']):,} "
                 f"compacted={telemetry['compacted_count']} dedup_tok={int(telemetry.get('dedup_tokens') or 0):,} "
+                f"ws_ev={int(telemetry.get('ws_eviction_events') or 0)}({int(telemetry.get('ws_evicted_msgs') or 0)}) "
                 f"subagents={telemetry['subagent_calls']}",
                 flush=True,
             )
@@ -1546,6 +1614,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--agents", default=",".join(AGENTS))
     parser.add_argument("--arms", default=",".join(SPRINT_ARMS))
     parser.add_argument("--issues", type=int, default=5)
+    parser.add_argument("--issue-offset", type=int, default=0)
+    parser.add_argument("--shuffle-seed", type=int, default=None)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True)
     mode.add_argument("--live", action="store_true")
@@ -1555,6 +1625,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cleanup-arm-repos", action="store_true")
     parser.add_argument("--hermes-spill-max-bytes", type=int, default=4096)
     parser.add_argument("--hermes-dedup", action="store_true")
+    parser.add_argument("--hermes-working-set", action="store_true")
     parser.add_argument("--out-dir", default="/tmp/tr-sprint-out")
     parser.add_argument("--swe-dir", default=str(fac.DEFAULT_SWEBENCH_DIR))
     parser.add_argument("--hermes-model", default=None)
@@ -1589,6 +1660,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             cleanup_arm_repos=bool(args.cleanup_arm_repos),
             hermes_spill_max_bytes=max(512, int(args.hermes_spill_max_bytes)),
             hermes_dedup=bool(args.hermes_dedup),
+            hermes_working_set=bool(args.hermes_working_set),
+            issue_offset=max(0, int(args.issue_offset)),
+            shuffle_seed=args.shuffle_seed,
         )
     except (ValueError, RuntimeError) as err:
         print(f"ERROR: {err}", file=sys.stderr)

@@ -154,6 +154,8 @@ def _maybe_dedup_body(body_bytes: bytes, profile: str | None = None) -> tuple[by
             protect_last=protect_last,
             media=os.environ.get("TOOLRECALL_DEDUP_MEDIA", "").lower() in ("1", "true", "yes"),
             normalizer=normalizer,
+            chunk_dedup=os.environ.get("TOOLRECALL_DEDUP_CHUNKS", "").lower()
+            in ("1", "true", "yes"),
         )
     except Exception:
         log.warning("dedup: internal error — forwarding original body", exc_info=True)

@@ -515,3 +515,134 @@ def test_hermes_dedup_threshold_and_crossover_svg_dry_run(tmp_path: Path):
     assert (out_dir / "crossover_claude.svg").is_file()
     summary = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "Sustained cost crossover" in summary
+
+
+def test_hermes_working_set_sprint_staging(tmp_path: Path):
+    sprint_root = tmp_path / "repos"
+    sprint_root.mkdir()
+
+    base = sprint.prepare_sprint_arm_env(
+        "hermes",
+        "continuous_baseline",
+        tmp_path / "base",
+        sprint_root,
+        [],
+        proxy_port=19211,
+        hermes_working_set=True,
+    )
+    assert base["ws_on"] is False
+    assert base["ws_plugin_staged"] is False
+    base_cfg_txt = Path(base["hermes_config"]).read_text(encoding="utf-8")
+    assert 'engine: "compressor"' in base_cfg_txt
+    assert "enabled: []" in base_cfg_txt
+    assert json.loads(Path(base["ws_cfg_path"]).read_text(encoding="utf-8")) == {"enabled": False}
+
+    comp = sprint.prepare_sprint_arm_env(
+        "hermes",
+        "continuous_compact",
+        tmp_path / "comp",
+        sprint_root,
+        [],
+        proxy_port=19212,
+        hermes_spill_max_bytes=16384,
+        hermes_working_set=True,
+    )
+    assert comp["ws_on"] is True
+    assert comp["ws_plugin_staged"] is True
+    assert (comp["agent_home"] / "plugins" / "hermes-working-set" / "__init__.py").is_file()
+    comp_cfg_txt = Path(comp["hermes_config"]).read_text(encoding="utf-8")
+    assert 'engine: "hermes-working-set"' in comp_cfg_txt
+    assert '"toolrecall-spill"' in comp_cfg_txt
+    assert '"hermes-working-set"' in comp_cfg_txt
+    ws_cfg = json.loads(Path(comp["ws_cfg_path"]).read_text(encoding="utf-8"))
+    assert ws_cfg["enabled"] is True
+    assert ws_cfg["trigger_tokens"] == 60_000
+    assert ws_cfg["target_tokens"] == 20_000
+    assert ws_cfg["min_batch_tokens"] == 25_000
+    assert ws_cfg["evict_ephemeral"] is True
+    assert ws_cfg["evict_superseded_files"] is True
+    assert ws_cfg["min_ephemeral_chars"] == 384
+    assert comp["env"]["TOOLRECALL_WORKING_SET_CONFIG"] == str(comp["ws_cfg_path"])
+    assert comp["env"]["TOOLRECALL_WORKING_SET_DECISIONS"] == str(comp["ws_decisions_path"])
+    assert comp["env"]["TOOLRECALL_WORKING_SET_STATE"] == str(comp["ws_state_path"])
+
+
+def test_sprint_issue_offset_shuffle_and_ba_arm_order(tmp_path: Path):
+    swe_dir = tmp_path / "swe_dj"
+    repo_dir = swe_dir / "django"
+    repo_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.invalid"], cwd=str(repo_dir), check=True
+    )
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo_dir), check=True)
+    (repo_dir / "m.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "m.py"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_dir), check=True)
+    sha = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    for idx in range(1, 5):
+        inst = swe_dir / "inst" / f"django__django-{10000 + idx}"
+        inst.mkdir(parents=True)
+        (inst / "base_commit").write_text(sha + "\n", encoding="utf-8")
+        (inst / "problem_statement").write_text(f"Fix {idx}", encoding="utf-8")
+        (inst / "labels.json").write_text('{"f2p": ["t"], "p2p": []}', encoding="utf-8")
+    (swe_dir / "grade_dj.py").write_text("print('f2p=0 p2p=0')\n", encoding="utf-8")
+
+    r1 = sprint.run_sprint_benchmark(
+        agents=("hermes",),
+        arms=("continuous_baseline", "continuous_compact"),
+        issues=2,
+        issue_offset=0,
+        dry_run=True,
+        swe_dir=swe_dir,
+        out_dir=tmp_path / "o1",
+    )
+    r2 = sprint.run_sprint_benchmark(
+        agents=("hermes",),
+        arms=("continuous_compact", "continuous_baseline"),
+        issues=2,
+        issue_offset=2,
+        dry_run=True,
+        swe_dir=swe_dir,
+        out_dir=tmp_path / "o2",
+    )
+    inst1 = r1["records"][0]["instances"]
+    inst2 = r2["records"][0]["instances"]
+    assert inst1 == ["django__django-10001", "django__django-10002"]
+    assert inst2 == ["django__django-10003", "django__django-10004"]
+    assert set(inst1).isdisjoint(inst2)
+
+    # Verify BA arm order still annotates deltas relative to continuous_baseline
+    by_arm = {rec["arm"]: rec for rec in r2["records"]}
+    assert by_arm["continuous_compact"]["delta_vs_continuous_pct"] != 0.0
+    assert by_arm["continuous_compact"]["tok_vs_continuous_pct"] != 0.0
+
+    # Verify deterministic shuffle via CLI flags
+    rc = sprint.main(
+        [
+            "--agents",
+            "hermes",
+            "--arms",
+            "continuous_baseline",
+            "--issues",
+            "2",
+            "--shuffle-seed",
+            "42",
+            "--dry-run",
+            "--swe-dir",
+            str(swe_dir),
+            "--out-dir",
+            str(tmp_path / "oshuf"),
+        ]
+    )
+    assert rc == 0
+    shuf_rows = [
+        json.loads(ln)
+        for ln in (tmp_path / "oshuf" / "results.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(shuf_rows[0]["instances"]) == 2
+    assert shuf_rows[0]["instances"] != inst1

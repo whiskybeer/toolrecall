@@ -42,6 +42,7 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import json
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -73,6 +74,11 @@ IMAGE_STUB_TEMPLATE = (
     "[toolrecall-dedup] Duplicate image omitted ({nbytes} bytes, sha256:{digest}). "
     "The byte-identical image already appears in message {index} of this request."
 )
+
+CHUNK_STUB_TEMPLATE = "[toolrecall dedup chunk: omitted {chars} chars identical to turn #{first}]"
+
+_RE_LINE_PREFIX = re.compile(r"^\s*\d+\|")
+_CHUNK_JSON_KEYS = ("content", "output", "stdout", "text")
 
 _RE_NORM_DURATION = re.compile(r"\b(in|took) \d+(?:\.\d+)?\s?(?:ms|s|sec|seconds)\b")
 _RE_NORM_TEST_SUMMARY_SEC = re.compile(r"(\bpassed(?:,\s*\d+\s*[a-zA-Z]+)* in )\d+(?:\.\d+)?s\b")
@@ -148,6 +154,9 @@ def dedup_messages(
     stub_roles: Tuple[str, ...] = DEFAULT_STUB_ROLES,
     media: bool = False,
     normalizer: Optional[Callable[[str], str]] = None,
+    chunk_dedup: bool = False,
+    chunk_min_chars: int = 800,
+    chunk_lines: int = 25,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Return (new_messages, stats). Input objects are never mutated.
 
@@ -179,6 +188,7 @@ def dedup_messages(
     n = len(messages)
     protect_from = max(0, n - max(0, protect_last))
     seen: Dict[str, int] = {}  # digest -> index of first occurrence
+    chunk_seen: Dict[str, int] = {}
     out = list(messages)
     blocks = 0
     chars_saved = 0
@@ -235,6 +245,87 @@ def dedup_messages(
         chars_saved += len(text) - len(stub)
         _count(len(text) - len(stub))
         return stub
+
+    def maybe_stub_chunks(text: Any, msg_index: int, can_stub: bool) -> Optional[str]:
+        nonlocal blocks, chars_saved
+        if not chunk_dedup or not isinstance(text, str) or len(text) < chunk_min_chars:
+            return None
+
+        win_lines = max(1, int(chunk_lines))
+
+        def _chunk_stub_text(raw: str) -> Tuple[str, int]:
+            lines = raw.splitlines(keepends=True)
+            if not lines:
+                return raw, 0
+            rebuilt: List[str] = []
+            replaced = 0
+            for start in range(0, len(lines), win_lines):
+                seg = "".join(lines[start : start + win_lines])
+                stripped_lines = [
+                    _RE_LINE_PREFIX.sub("", ln.rstrip("\r\n")) for ln in seg.splitlines()
+                ]
+                norm = "\n".join(stripped_lines)
+                if normalizer is not None:
+                    norm = normalizer(norm)
+                if len(norm) < chunk_min_chars:
+                    rebuilt.append(seg)
+                    continue
+                h = _digest(norm)
+                first = chunk_seen.get(h)
+                if first is None:
+                    chunk_seen[h] = msg_index
+                    rebuilt.append(seg)
+                    continue
+                if not can_stub:
+                    rebuilt.append(seg)
+                    continue
+                suffix = "\n" if seg.endswith("\n") else ""
+                stub = CHUNK_STUB_TEMPLATE.format(chars=len(seg), first=first) + suffix
+                if len(stub) >= len(seg):
+                    rebuilt.append(seg)
+                    continue
+                replaced += 1
+                rebuilt.append(stub)
+            return "".join(rebuilt), replaced
+
+        stripped = text.strip()
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+            except (ValueError, TypeError):
+                obj = None
+            if isinstance(obj, dict):
+                target_key = next(
+                    (
+                        k
+                        for k in _CHUNK_JSON_KEYS
+                        if isinstance(obj.get(k), str) and len(obj[k]) >= chunk_min_chars
+                    ),
+                    None,
+                )
+                if target_key is None:
+                    return None
+                new_val, n_rep = _chunk_stub_text(obj[target_key])
+                if n_rep <= 0:
+                    return None
+                obj[target_key] = new_val
+                out_json = json.dumps(obj, ensure_ascii=False)
+                if len(out_json) >= len(text):
+                    return None
+                saved = len(text) - len(out_json)
+                blocks += n_rep
+                chars_saved += saved
+                _count(saved)
+                return out_json
+
+        new_raw, n_rep = _chunk_stub_text(text)
+        if n_rep <= 0 or len(new_raw) >= len(text):
+            return None
+        saved = len(text) - len(new_raw)
+        blocks += n_rep
+        chars_saved += saved
+        _count(saved)
+        return new_raw
 
     def maybe_stub_media(url: str, msg_index: int, can_stub: bool) -> Optional[str]:
         """Same contract as maybe_stub, for data-URL image parts.
@@ -317,6 +408,8 @@ def dedup_messages(
         """
         if isinstance(content, str):
             stub = maybe_stub(content, msg_index, can_stub)
+            if stub is None and chunk_dedup:
+                stub = maybe_stub_chunks(content, msg_index, can_stub)
             return (stub, True) if stub is not None else (content, False)
         if not isinstance(content, list):
             return content, False
@@ -327,6 +420,8 @@ def dedup_messages(
             ptype = part.get("type")
             if ptype == "text" and isinstance(part.get("text"), str):
                 stub = maybe_stub(part["text"], msg_index, can_stub)
+                if stub is None and chunk_dedup:
+                    stub = maybe_stub_chunks(part["text"], msg_index, can_stub)
                 if stub is not None:
                     if new_parts is None:
                         new_parts = list(content)
