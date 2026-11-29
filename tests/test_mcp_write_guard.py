@@ -30,6 +30,7 @@ from unittest import mock
 
 from toolrecall import cache as cache_mod
 from toolrecall import daemon as daemon_mod
+from toolrecall.daemon_handlers import mcp as mcp_handlers
 
 
 class TestToolClassification(unittest.TestCase):
@@ -121,8 +122,8 @@ class TestPerRequestTTL(unittest.TestCase):
                 return {"cached": False, "key": "k"}
 
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_check", _check),
-                mock.patch.object(daemon_mod, "_cache_mcp_store"),
+                mock.patch.object(mcp_handlers, "_cache_mcp_check", _check),
+                mock.patch.object(mcp_handlers, "_cache_mcp_store"),
             ):
                 d._handle_mcp_call(
                     {
@@ -147,8 +148,8 @@ class TestPerRequestTTL(unittest.TestCase):
                 return {"cached": False, "key": "k"}
 
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_check", _check),
-                mock.patch.object(daemon_mod, "_cache_mcp_store"),
+                mock.patch.object(mcp_handlers, "_cache_mcp_check", _check),
+                mock.patch.object(mcp_handlers, "_cache_mcp_store"),
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "fetch", "tool": "fetch_url", "arguments": {}}
@@ -166,8 +167,8 @@ class TestPerRequestTTL(unittest.TestCase):
                 return {"cached": False, "key": "k"}
 
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_check", _check),
-                mock.patch.object(daemon_mod, "_cache_mcp_store"),
+                mock.patch.object(mcp_handlers, "_cache_mcp_check", _check),
+                mock.patch.object(mcp_handlers, "_cache_mcp_store"),
             ):
                 for bad in ("0", True, None, []):
                     d._handle_mcp_call(
@@ -190,9 +191,9 @@ class TestWriteToolsAreNeverCached(unittest.TestCase):
             d = _daemon(td, _FakeMux())
             check = mock.Mock(return_value={"cached": True, "data": "STALE", "key": "k"})
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_check", check),
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
-                mock.patch.object(daemon_mod, "_cache_invalidate_mcp_server") as inv,
+                mock.patch.object(mcp_handlers, "_cache_mcp_check", check),
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_invalidate_mcp_server") as inv,
             ):
                 out = d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "github", "tool": "create_issue", "args": {}}
@@ -210,10 +211,10 @@ class TestWriteToolsAreNeverCached(unittest.TestCase):
             d = _daemon(td, _FakeMux())
             with (
                 mock.patch.object(
-                    daemon_mod, "_cache_mcp_check", mock.Mock(return_value={"key": "k"})
+                    mcp_handlers, "_cache_mcp_check", mock.Mock(return_value={"key": "k"})
                 ),
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
-                mock.patch.object(daemon_mod, "_cache_invalidate_mcp_server") as inv,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_invalidate_mcp_server") as inv,
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "github", "tool": "list_issues", "args": {}}
@@ -230,9 +231,9 @@ class TestWriteToolsAreNeverCached(unittest.TestCase):
             # Pre-check happens with annotations already present, so the check
             # is skipped entirely; either way the reply must not be stored.
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_check") as check,
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
-                mock.patch.object(daemon_mod, "_cache_invalidate_mcp_server") as inv,
+                mock.patch.object(mcp_handlers, "_cache_mcp_check") as check,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_invalidate_mcp_server") as inv,
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "srv", "tool": "frobnicate", "args": {}}
@@ -247,10 +248,10 @@ class TestWriteToolsAreNeverCached(unittest.TestCase):
             d = _daemon(td, mux)
             with (
                 mock.patch.object(
-                    daemon_mod, "_cache_mcp_check", mock.Mock(return_value={"key": "k"})
+                    mcp_handlers, "_cache_mcp_check", mock.Mock(return_value={"key": "k"})
                 ),
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
-                mock.patch.object(daemon_mod, "_cache_invalidate_mcp_server") as inv,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_invalidate_mcp_server") as inv,
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "srv", "tool": "delete_preview", "args": {}}
@@ -266,8 +267,8 @@ class TestWriteToolsAreNeverCached(unittest.TestCase):
             mux.cfg.mcp_multiplex_transparent_cache = False
             d = _daemon(td, mux)
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
-                mock.patch.object(daemon_mod, "_cache_invalidate_mcp_server") as inv,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_invalidate_mcp_server") as inv,
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "srv", "tool": "create_issue", "args": {}}
@@ -283,8 +284,8 @@ class TestWriteToolsAreNeverCached(unittest.TestCase):
             mux.call = lambda *a: {"error": "boom"}  # type: ignore[method-assign]
             d = _daemon(td, mux)
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
-                mock.patch.object(daemon_mod, "_cache_invalidate_mcp_server") as inv,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_invalidate_mcp_server") as inv,
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "srv", "tool": "create_issue", "args": {}}

@@ -18,8 +18,8 @@ import time
 
 import pytest
 
-from toolrecall import daemon as daemon_mod
-from toolrecall.daemon import MCPClientSession, shutdown_all_mcp_sessions
+from toolrecall.mcp import multiplexer as mux_mod
+from toolrecall.mcp import MCPClientSession, shutdown_all_mcp_sessions
 
 
 @pytest.fixture(autouse=True)
@@ -83,7 +83,7 @@ def test_a_message_left_in_the_buffer_is_found_by_the_next_call(monkeypatch):
     second in Python's buffer, and the next call's select() saw an empty fd —
     a false 30 s timeout for an answer that had already arrived.
     """
-    monkeypatch.setattr(daemon_mod, "_MCP_RESPONSE_TIMEOUT", 3.0)
+    monkeypatch.setattr(mux_mod, "_MCP_RESPONSE_TIMEOUT", 3.0)
     s = _session(
         ECHO_PRELUDE
         + """
@@ -120,7 +120,7 @@ req = json.loads(sys.stdin.readline()); reply(req["id"], {"saw": note["method"]}
 
 
 def test_silent_child_times_out_instead_of_hanging(monkeypatch):
-    monkeypatch.setattr(daemon_mod, "_MCP_RESPONSE_TIMEOUT", 0.5)
+    monkeypatch.setattr(mux_mod, "_MCP_RESPONSE_TIMEOUT", 0.5)
     s = _session("import sys, time; sys.stdin.readline(); time.sleep(30)")
     s._start()
     with pytest.raises(ConnectionError, match="timeout"):

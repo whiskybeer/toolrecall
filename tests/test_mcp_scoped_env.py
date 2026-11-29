@@ -13,9 +13,9 @@ from unittest import mock
 
 import pytest
 
-from toolrecall import daemon as daemon_mod
 from toolrecall.config import Config
-from toolrecall.daemon import MCPClientSession, build_child_env, shutdown_all_mcp_sessions
+from toolrecall.mcp import multiplexer as mux_mod
+from toolrecall.mcp import MCPClientSession, build_child_env, shutdown_all_mcp_sessions
 
 PARENT = {
     "PATH": "/usr/bin",
@@ -137,10 +137,10 @@ class TestConfigAndWiring:
         assert Config().mcp_multiplex_scoped_env is True
 
     def test_github_declares_its_token_and_users_can_add_more(self):
-        names = daemon_mod._server_env_passthrough("github", {"env_passthrough": ["EXTRA_TOKEN"]})
+        names = mux_mod._server_env_passthrough("github", {"env_passthrough": ["EXTRA_TOKEN"]})
         assert {"GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOKEN", "EXTRA_TOKEN"} <= set(names)
-        assert daemon_mod._server_env_passthrough("time", {}) == []
-        assert daemon_mod._server_env_passthrough("x", {"env_passthrough": "ONE"}) == ["ONE"]
+        assert mux_mod._server_env_passthrough("time", {}) == []
+        assert mux_mod._server_env_passthrough("x", {"env_passthrough": "ONE"}) == ["ONE"]
 
     def test_multiplexer_hands_the_flag_and_names_to_the_session(self):
         cfg = mock.Mock()
@@ -150,8 +150,8 @@ class TestConfigAndWiring:
         cfg.mcp_multiplex_servers_config = {
             "github": {"command": "py", "args": ["-m", "x"], "env_passthrough": ["EXTRA_TOKEN"]}
         }
-        with mock.patch.object(daemon_mod.mcp_catalog, "catalog_path", return_value="/tmp/none"):
-            mux = daemon_mod.MCPMultiplexer(cfg)
+        with mock.patch.object(mux_mod.mcp_catalog, "catalog_path", return_value="/tmp/none"):
+            mux = mux_mod.MCPMultiplexer(cfg)
         mux._discover_configs()
         captured = {}
 
@@ -170,7 +170,7 @@ class TestConfigAndWiring:
 
             running = True
 
-        with mock.patch.object(daemon_mod, "MCPClientSession", FakeSession):
+        with mock.patch.object(mux_mod, "MCPClientSession", FakeSession):
             mux._ensure_server("github")
         assert captured["scoped_env"] is True
         assert "EXTRA_TOKEN" in captured["env_passthrough"]
@@ -186,8 +186,8 @@ def test_a_config_object_without_the_flag_means_off():
         mcp_multiplex_servers = ["time"]
         mcp_multiplex_servers_config = {"time": {"command": "py", "args": []}}
 
-    with mock.patch.object(daemon_mod.mcp_catalog, "catalog_path", return_value="/tmp/none"):
-        mux = daemon_mod.MCPMultiplexer(OldCfg())
+    with mock.patch.object(mux_mod.mcp_catalog, "catalog_path", return_value="/tmp/none"):
+        mux = mux_mod.MCPMultiplexer(OldCfg())
     mux._discover_configs()
     seen = {}
 
@@ -206,6 +206,6 @@ def test_a_config_object_without_the_flag_means_off():
         def shutdown(self):
             pass
 
-    with mock.patch.object(daemon_mod, "MCPClientSession", FakeSession):
+    with mock.patch.object(mux_mod, "MCPClientSession", FakeSession):
         mux._ensure_server("time")
     assert seen["scoped_env"] is False

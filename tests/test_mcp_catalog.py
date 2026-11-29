@@ -298,7 +298,7 @@ class TestGatewayWarmUp(unittest.TestCase):
         mux._discover_configs()
         fake_session = mock.Mock()
         fake_session.initialize.return_value = {"error": {"message": "bad handshake"}}
-        with mock.patch("toolrecall.daemon.MCPClientSession", return_value=fake_session):
+        with mock.patch("toolrecall.mcp.multiplexer.MCPClientSession", return_value=fake_session):
             err = mux._ensure_server("fetch")
         self.assertIn("init failed", err or "")
         fake_session.shutdown.assert_called_once()

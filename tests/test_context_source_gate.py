@@ -86,6 +86,7 @@ class TestDaemonReadGate(unittest.TestCase):
         from unittest.mock import MagicMock, patch
 
         import toolrecall.daemon as daemon
+        from toolrecall.daemon_handlers import cache as cache_handlers
 
         with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as f:
             f.write(b"data = 1\n")
@@ -98,7 +99,7 @@ class TestDaemonReadGate(unittest.TestCase):
         server._context = ContextTracker()
         fake_read = {"cached": False, "content": "data = 1\n", "path": path}
         with (
-            patch.object(daemon, "_cache_read", return_value=fake_read),
+            patch.object(cache_handlers, "_cache_read", return_value=fake_read),
             patch.object(type(server), "_context", create=True, new_callable=lambda: None)
             if False
             else _noop(),

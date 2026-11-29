@@ -1,0 +1,240 @@
+"""ToolRecall Daemon Handlers — lifecycle, docs, recall, failures, egress, and updater RPCs."""
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+
+from toolrecall.cache import _record as _cache_record
+from toolrecall.docs import docs_get_page as _docs_get_page, docs_search as _docs_search
+from toolrecall.keys import content_digest
+from toolrecall.transport import PROTOCOL_VERSION
+
+
+class AdminHandlersMixin:
+    """Lifecycle, docs, recall, failure-ledger, egress, and updater RPCs for ``DaemonServer``."""
+
+    if TYPE_CHECKING:
+        cfg: Any
+        security: Any
+        multiplexer: Any
+        _context: Any
+
+    def _handle_ping(self, req: dict) -> dict:
+        ctx = self._context.get_stats()
+        # Config fingerprint — compare this across process restarts
+        config_hash = (
+            str(self.security.allowed_paths)
+            + str(self.security.allow_terminal)
+            + str(self.security.allowed_terminal_commands)
+            + str(self.security.allow_invalidate)
+            + str(self.security.allow_multiplex)
+            + str(self.cfg.mcp_emit_context_hints)
+            + str(self.cfg.mcp_client_hint_policy)
+        )
+        config_hash = content_digest(config_hash, truncate=16)
+        return {
+            "pong": True,
+            "pid": os.getpid(),
+            "protocol_version": PROTOCOL_VERSION,
+            "config_hash": config_hash,
+            "allowed_paths": self.security.allowed_paths,
+            "allow_terminal": self.security.allow_terminal,
+            "allow_invalidate": self.security.allow_invalidate,
+            "multiplex_enabled": self.security.allow_multiplex,
+            "emit_context_hints": self.cfg.mcp_emit_context_hints,
+            "client_hint_policy": self.cfg.mcp_client_hint_policy,
+            "recall_enabled": self.cfg.recall_enabled,
+            "failure_ledger_enabled": bool(self.cfg.get("cache", "failure_ledger", default=True)),
+            "multiplex_servers": list(self.multiplexer._sessions.keys()),
+            "gateway": bool(self.cfg.mcp_multiplex_gateway),
+            "context_tracker": {
+                "checkpoint": ctx.get("checkpoint", 0),
+                "dirty": ctx.get("total_dirty", 0),
+                "clean": ctx.get("total_clean", 0),
+                "total_read": ctx.get("total_read", 0),
+                "ctx_dropped_tokens": ctx.get("ctx_dropped_tokens_total", 0),
+                "agent_armed": ctx.get("agent_armed", False),
+            },
+        }
+
+    def _handle_shutdown(self) -> None:
+        """Graceful shutdown: clean PID, socket, then exit."""
+        from toolrecall import daemon as _daemon_mod
+
+        # Clean up PID file — only if this daemon owns the production socket.
+        # A hermetic daemon never wrote it; deleting the production daemon's
+        # PID file on its way out is the same defect in reverse.
+        if _daemon_mod._should_manage_pid_file(
+            getattr(self, "socket_path", None)
+        ) and os.path.exists(_daemon_mod.PID_FILE):
+            try:
+                os.remove(_daemon_mod.PID_FILE)
+            except Exception:
+                pass
+        # Clean up socket
+        if hasattr(self, "socket_path") and self.socket_path:
+            try:
+                os.unlink(self.socket_path)
+            except Exception:
+                pass
+        # Stop multiplexer
+        if hasattr(self, "multiplexer"):
+            try:
+                self.multiplexer.shutdown()
+            except Exception:
+                pass
+        # Exit in a thread-safe way
+        threading.Thread(target=self._do_exit, daemon=True).start()
+
+    def _do_exit(self) -> None:
+        # Use os.kill(SIGTERM) instead of sys.exit(0) or os._exit(0).
+        # sys.exit(0) in a daemon thread only kills the thread (SystemExit
+        # is caught by the thread runner), leaving the process as a zombie.
+        # os._exit(0) skips finally blocks, atexit handlers, and __del__,
+        # leaving MCP subprocesses running and SQLite WAL uncommitted.
+        # os.kill(SIGTERM) triggers the registered signal handler which
+        # sets _running = False and calls stop() in the main thread,
+        # doing proper cleanup (multiplexer, socket, PID file).
+        time.sleep(0.5)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def _handle_restart(self, req: dict) -> dict:
+        """Restart: spawn a new daemon, then shut down."""
+        foreground = req.get("foreground", False)
+        # Spawn new daemon process
+        python = sys.executable
+        args = [python, "-m", "toolrecall", "daemon"]
+        if foreground:
+            args.append("--foreground")
+        subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        # Clean up and exit
+        self._handle_shutdown()
+        return {"result": "Restarting"}
+
+    def _handle_recall_store(self, req: dict) -> dict:
+        """Persist a non-reproducible content block; return a node_id pointer."""
+        if not self.cfg.recall_enabled:
+            return {"error": "recall tier disabled (enable [recall].enabled)"}
+        fingerprint = req.get("fingerprint", "")
+        content = req.get("content", "")
+        if not fingerprint or not content:
+            return {"error": "Missing 'fingerprint' or 'content'"}
+        from toolrecall import recall
+
+        nid = recall.store(
+            fingerprint=fingerprint,
+            content=content,
+            content_type=req.get("content_type", "other"),
+            reproducible=bool(req.get("reproducible")),
+            summary=req.get("summary", ""),
+            ttl=self.cfg.recall_ttl,
+        )
+        # Accounting: store = a disk-write miss for the recall sink.
+        _cache_record("recall", hit=False, tokens_read=max(1, len(content) // 3))
+        return {"node_id": nid}
+
+    def _handle_recall_get(self, req: dict) -> dict:
+        """Restore a persisted block by node_id."""
+        if not self.cfg.recall_enabled:
+            return {"error": "recall tier disabled (enable [recall].enabled)"}
+        node_id_ = req.get("node_id", "")
+        if not node_id_:
+            return {"error": "Missing 'node_id'"}
+        from toolrecall import recall
+
+        entry = recall.get(node_id_)
+        if entry is not None:
+            # Accounting: a get hit = tokens served from the recall sink
+            # that would have been re-sent into the context.
+            tokens = int(entry.get("tokens") or 0)
+            _cache_record("recall", hit=True, io_tokens_saved=tokens, context_tokens=tokens)
+        return {"entry": entry}
+
+    def _handle_recall_stats(self, req: dict) -> dict:
+        """Return recall-cache aggregate totals."""
+        if not self.cfg.recall_enabled:
+            return {"error": "recall tier disabled (enable [recall].enabled)"}
+        from toolrecall import recall
+
+        return recall.stats()
+
+    def _handle_docs_search(self, req: dict) -> dict:
+        query = req.get("query", "")
+        if not query:
+            return {"error": "Missing 'query'"}
+        source = req.get("source")
+        result = _docs_search(query, source=source)
+        return {"result": result}
+
+    def _handle_docs_get_page(self, req: dict) -> dict:
+        source = req.get("source", "")
+        path = req.get("path", "")
+        if not source or not path:
+            return {"error": "Missing 'source' or 'path'"}
+        result = _docs_get_page(path, source)
+        return {"result": result}
+
+    def _handle_update_pending_hint(self, req: dict) -> dict:
+        """Agent-facing update notice (once per version).
+
+        Backs the bridge's tool-result hint channel: with
+        [update] auto_apply = false (the default), the CLI's stdout notice
+        never reaches agent-driven users — tool output does. The daemon
+        consults the updater state file (latest_seen, refreshed by the CLI
+        hook OR the daemon's own periodic refresher) and marks the version
+        notified so a long-lived session doesn't repeat it.
+
+        Never runs a network check here — the request path stays offline.
+        """
+        try:
+            from toolrecall import updater
+
+            hint = updater.pending_update_hint()
+            if hint:
+                updater.mark_update_notified(updater._load_state().get("latest_seen") or "")
+            return {"hint": hint}
+        except Exception:  # noqa: BLE001 — a notice must never break a tool call
+            return {"hint": ""}
+
+    def _handle_failures_search(self, req: dict) -> dict:
+        """Search recurring normalized failure signatures in the failure ledger."""
+        from toolrecall.failures import search_failures
+
+        return {
+            "failures": search_failures(
+                query=str(req.get("query", "")),
+                tool=str(req.get("tool", "")),
+                limit=int(req.get("limit", 10) or 10),
+            )
+        }
+
+    def _handle_failures_resolve(self, req: dict) -> dict:
+        """Record a known resolution on a failure signature hash."""
+        from toolrecall.failures import resolve_failure
+
+        sig = str(req.get("signature_hash", ""))
+        resolution = str(req.get("resolution", ""))
+        if not sig:
+            return {"error": "Missing 'signature_hash'"}
+        return {"resolved": resolve_failure(sig, resolution)}
+
+    def _handle_egress_event(self, req: dict) -> dict:
+        """Record an outbound egress guard detection/block event in cache_stats."""
+        rules = req.get("rules") or []
+        if isinstance(rules, (list, tuple)):
+            rule_path = ",".join(str(r) for r in rules if r)
+        else:
+            rule_path = str(rules or "")
+        path = rule_path or str(req.get("host", "egress"))
+        _cache_record("egress_guard", hit=bool(req.get("blocked", False)), path=path)
+        return {"ok": True}

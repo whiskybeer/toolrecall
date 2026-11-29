@@ -89,7 +89,7 @@ def test_no_request_means_no_exit():
 
 def test_shipped_units_restart_on_failure_only():
     """The contract this relies on: the shipped units restart on failure only."""
-    cli_src = (ROOT / "toolrecall" / "cli.py").read_text()
+    cli_src = (ROOT / "toolrecall" / "cli" / "setup.py").read_text()
     units = [cli_src, (ROOT / "scripts" / "toolrecall-daemon.service").read_text()]
     for text in units:
         assert re.search(r"^Restart=on-failure\s*$", text, re.M)

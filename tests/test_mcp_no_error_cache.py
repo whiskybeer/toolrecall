@@ -27,6 +27,7 @@ from unittest import mock
 
 from toolrecall import config as config_mod
 from toolrecall import daemon as daemon_mod
+from toolrecall.daemon_handlers import mcp as mcp_handlers
 
 
 class _Unit:
@@ -79,11 +80,11 @@ class TestDaemonNoErrorStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = self._daemon_with_multiplexer({"error": "fetch: boom"}, td)
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
                 mock.patch.object(
-                    daemon_mod, "_cache_mcp_check", mock.Mock(return_value={"key": "k1"})
+                    mcp_handlers, "_cache_mcp_check", mock.Mock(return_value={"key": "k1"})
                 ),
-                mock.patch.object(daemon_mod, "_heal_poisoned_mcp_row"),
+                mock.patch.object(mcp_handlers, "_heal_poisoned_mcp_row"),
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "fetch", "tool": "fetch_url", "arguments": {}}
@@ -94,11 +95,11 @@ class TestDaemonNoErrorStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = self._daemon_with_multiplexer({"error": "fetch: boom"}, td)
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
                 mock.patch.object(
-                    daemon_mod, "_cache_mcp_check", mock.Mock(return_value={"key": "k1"})
+                    mcp_handlers, "_cache_mcp_check", mock.Mock(return_value={"key": "k1"})
                 ),
-                mock.patch.object(daemon_mod, "_heal_poisoned_mcp_row") as heal,
+                mock.patch.object(mcp_handlers, "_heal_poisoned_mcp_row") as heal,
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "fetch", "tool": "fetch_url", "arguments": {}}
@@ -110,11 +111,11 @@ class TestDaemonNoErrorStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = self._daemon_with_multiplexer({"status": 200, "body": "ok"}, td)
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
                 mock.patch.object(
-                    daemon_mod, "_cache_mcp_check", mock.Mock(return_value={"key": "k2"})
+                    mcp_handlers, "_cache_mcp_check", mock.Mock(return_value={"key": "k2"})
                 ),
-                mock.patch.object(daemon_mod, "_heal_poisoned_mcp_row"),
+                mock.patch.object(mcp_handlers, "_heal_poisoned_mcp_row"),
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "fetch", "tool": "fetch_url", "arguments": {}}
@@ -125,11 +126,11 @@ class TestDaemonNoErrorStore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = self._daemon_with_multiplexer(json.dumps({"error": "fetch: start failed"}), td)
             with (
-                mock.patch.object(daemon_mod, "_cache_mcp_store") as store,
+                mock.patch.object(mcp_handlers, "_cache_mcp_store") as store,
                 mock.patch.object(
-                    daemon_mod, "_cache_mcp_check", mock.Mock(return_value={"key": "k3"})
+                    mcp_handlers, "_cache_mcp_check", mock.Mock(return_value={"key": "k3"})
                 ),
-                mock.patch.object(daemon_mod, "_heal_poisoned_mcp_row"),
+                mock.patch.object(mcp_handlers, "_heal_poisoned_mcp_row"),
             ):
                 d._handle_mcp_call(
                     {"cmd": "mcp_call", "server": "fetch", "tool": "fetch_url", "arguments": {}}
