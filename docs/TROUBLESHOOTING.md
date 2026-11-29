@@ -336,3 +336,36 @@ branch is checked out — unless `--force` is passed.
 **Scope:** the fingerprint covers the modules that decide shim behaviour
 (`shim.py`, `shim_stub.py`, `stub_core.py`, `client.py`, `keys.py`,
 `config.py`). Daemon-only changes do not flag drift.
+
+---
+
+## 20. Trend or per-day savings show `0` for past days
+
+**Symptom:** `toolrecall trend` (or a savings report built on the same data)
+shows a real saved amount one day and `0` for that same day a few days later.
+
+**Cause:** the per-day number is computed from `access_log`, a rolling window
+(`[cache] access_log_keep`, default 50,000 rows). Before 2026-11-29 the prune
+deleted the rows it dropped, so on a busy DB the window could cover minutes —
+every older day then read as "0 saved" even though it had been measured. That
+is fixed: the prune now banks what it drops into `access_log_banked`, and the
+money tier (`mcp_dedup`/`mcp_delta`/`incremental_reads`) is capped by time
+(`access_log_money_keep_days`, default 30) instead of by the row count.
+
+**Check which case you have:**
+
+```bash
+toolrecall stats | jq '.access_log'
+# window_start_ts      — oldest row still in the live window
+# money_window_start_ts— oldest money-tier row (this is what per-day savings need)
+# banked_days          — days already moved into the durable rollup
+```
+
+- `money_window_start_ts` older than the day you are asking about → the number
+  is real; recompute from the rows.
+- `money_window_start_ts` **newer** than that day → the rows are gone. Report
+  the day as *unmeasurable*; never print `0`, which reads as "ToolRecall saved
+  nothing".
+- `banked_days: 0` on a daemon that has been running for days ⇒ you are on a
+  build older than the banking prune (or the money tier was pruned by a
+  `reset-stats` before 2026-09).

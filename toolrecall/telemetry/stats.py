@@ -92,7 +92,22 @@ def tool_usage_counts() -> list[dict]:
 # cached_at order, so the newest N rows are kept exactly as before.
 _LAST_ACCESS_PRUNE = 0.0
 _ACCESS_PRUNE_INTERVAL = 60.0  # seconds between prunes
-_ACCESS_LOG_KEEP = 50000  # rows to retain
+_ACCESS_LOG_KEEP = 50000  # rows to retain (work rows)
+_ACCESS_LOG_MONEY_KEEP_DAYS = 30  # money-tier rows: time horizon, never the row cap
+# The wire-verified money tier — the same set the daemon handler validates
+# (daemon_handlers/cache.py). A row cap sized for file reads must not evict
+# savings evidence: these are ~10-200 events/day, while file reads run at
+# thousands/minute on a busy DB (2026-11-29: 51,340 rows = 26 minutes).
+_MONEY_CATEGORIES = ("mcp_dedup", "mcp_delta", "incremental_reads")
+_MONEY_SQL = ", ".join(f"'{c}'" for c in _MONEY_CATEGORIES)
+# Work the prune may do per call. The prune runs on the caller's thread (a cache
+# read must never stall behind bookkeeping), so the drop is chunked: measured
+# ~25 ms per 2,000 banked+dropped rows on a 50k window (bank 7 ms/1k + delete
+# 2.2 ms/1k). Under sustained extreme read volume the window can therefore sit
+# ABOVE access_log_keep — reported honestly via get_stats()["access_log"] and
+# logged as a warning, never hidden.
+_ACCESS_PRUNE_MAX_ROWS = 2000
+_LAST_PRUNE_LAG_WARN = 0.0
 
 
 def _estimate_tokens(text: str) -> int:
@@ -308,22 +323,14 @@ def _record(
                         resolved_agent_id,
                     ),
                 )
-                # Access-log prune: at most once per interval, by primary key.
-                # (Was a per-read `NOT IN (SELECT ... ORDER BY cached_at DESC
-                # LIMIT 50000)` — a full sort of the 50k-row table on every
-                # read; see the constants at the top of this module.)
+                # Access-log prune: at most once per interval. Banks what it
+                # drops into access_log_banked (MOVE, never destroy — see
+                # _prune_access_log), so per-day history outlives the window.
                 global _LAST_ACCESS_PRUNE
                 _prune_now = time.time()
                 if _prune_now - _LAST_ACCESS_PRUNE >= _ACCESS_PRUNE_INTERVAL:
                     _LAST_ACCESS_PRUNE = _prune_now
-                    keep = _engine_db.config.get(
-                        "cache", "access_log_keep", default=_ACCESS_LOG_KEEP
-                    )
-                    conn.execute(
-                        "DELETE FROM access_log WHERE id <= "
-                        "(SELECT coalesce(max(id), 0) FROM access_log) - ?",
-                        (keep,),
-                    )
+                    _prune_access_log(conn)
     except Exception as e:
         warnings.warn(f"ToolRecall: failed to record stats: {e}")
 
@@ -723,6 +730,57 @@ def get_stats() -> dict:
         stats["sync_url"] = None
         stats["sync_interval"] = None
 
+    # Access-log window coverage — the fact a consumer needs to refuse a false
+    # zero. `window_start_ts` past the start of a day means that day's rows were
+    # pruned: report "unmeasurable", not "0 saved". Money-tier coverage is
+    # reported separately because those rows are capped by TIME, not by the row
+    # count (see _prune_access_log).
+    _cov_keep = int(_ACCESS_LOG_KEEP)
+    _cov_money_days = float(_ACCESS_LOG_MONEY_KEEP_DAYS)
+    try:
+        _cov_keep = int(_engine_db.config.get("cache", "access_log_keep", default=_ACCESS_LOG_KEEP))
+        _cov_money_days = float(
+            _engine_db.config.get(
+                "cache", "access_log_money_keep_days", default=_ACCESS_LOG_MONEY_KEEP_DAYS
+            )
+        )
+        with _engine_db._db() as conn:
+            lo, hi, n = conn.execute(
+                "SELECT MIN(cached_at), MAX(cached_at), COUNT(*) FROM access_log"
+            ).fetchone()
+            mlo, mn = conn.execute(
+                f"SELECT MIN(cached_at), COUNT(*) FROM access_log WHERE category IN ({_MONEY_SQL})"
+            ).fetchone()
+            banked_days = 0
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='access_log_banked'"
+            ).fetchone():
+                banked_days = conn.execute(
+                    "SELECT COUNT(DISTINCT day) FROM access_log_banked"
+                ).fetchone()[0]
+        stats["access_log"] = {
+            "rows": int(n or 0),
+            "window_start_ts": float(lo) if lo else None,
+            "window_end_ts": float(hi) if hi else None,
+            "money_rows": int(mn or 0),
+            "money_window_start_ts": float(mlo) if mlo else None,
+            "keep": _cov_keep,
+            "money_keep_days": _cov_money_days,
+            "banked_days": int(banked_days or 0),
+        }
+    except Exception as e:
+        warnings.warn(f"ToolRecall: access_log coverage query failed: {e}")
+        stats["access_log"] = {
+            "rows": 0,
+            "window_start_ts": None,
+            "window_end_ts": None,
+            "money_rows": 0,
+            "money_window_start_ts": None,
+            "keep": _cov_keep,
+            "money_keep_days": _cov_money_days,
+            "banked_days": 0,
+        }
+
     return stats
 
 
@@ -833,14 +891,16 @@ def _bank_and_zero_cache_stats(conn, now: float) -> list:
     return [r[0] for r in rows]
 
 
-def _bank_access_log(conn) -> int:
-    """Compact the access_log window into access_log_banked; drop the raw rows.
+def _bank_access_log_range(conn, predicate: str = "1=1", params: tuple = ()) -> int:
+    """Move the access_log rows matching ``predicate`` into access_log_banked.
 
-    A reset used to DELETE this table, which silently destroyed the trend
-    window: `toolrecall trend` aggregates access_log at query time and has no
-    other source (see trend.py). Per day/category/path counts keep every read
-    and hit counted at a fraction of the rows — a MOVE, not a discard.
-    Returns the number of (day, category) buckets now on record.
+    The durable counterpart to the live window: per day/category/path counts
+    keep every read and hit counted at a fraction of the rows — a MOVE, not a
+    discard. Two callers: ``reset_stats()`` (predicate ``1=1``: the whole
+    window) and ``_prune_access_log()`` (the rows the cap/horizon would drop).
+
+    ``predicate`` is SQL over access_log built from literals + placeholders
+    only; no caller passes user input. Returns the number of rows moved.
     """
     conn.execute(
         "CREATE TABLE IF NOT EXISTS access_log_banked ("
@@ -858,7 +918,7 @@ def _bank_access_log(conn) -> int:
     # INSERT ... SELECT with ON CONFLICT needs a WHERE clause: without one
     # SQLite parses the ON as a join condition and reports a syntax error.
     conn.execute(
-        """
+        f"""
         INSERT INTO access_log_banked
             (day, category, path, reads, hits, misses, tokens, banked_at, bank_count)
         SELECT date(cached_at, 'unixepoch'),
@@ -871,7 +931,7 @@ def _bank_access_log(conn) -> int:
                ?,
                1
         FROM access_log
-        WHERE category IS NOT NULL
+        WHERE {predicate}
         GROUP BY 1, 2, 3
         ON CONFLICT(day, category, path) DO UPDATE SET
             reads = reads + excluded.reads,
@@ -881,13 +941,84 @@ def _bank_access_log(conn) -> int:
             banked_at = excluded.banked_at,
             bank_count = bank_count + 1
         """,
-        (time.time(),),
+        (time.time(), *params),
     )
-    buckets = conn.execute(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM access_log_banked GROUP BY day, category)"
-    ).fetchone()[0]
-    conn.execute("DELETE FROM access_log")
-    return int(buckets or 0)
+    cur = conn.execute(f"DELETE FROM access_log WHERE {predicate}", params)
+    return int(cur.rowcount or 0)
+
+
+def _prune_access_log(conn) -> None:
+    """Count-cap the work window and time-cap the money tier — banking both.
+
+    Two rules, both "MOVE, never destroy" (see ``_bank_access_log_range``):
+
+    1. Work rows (every category EXCEPT the money tier): keep the newest
+       ``[cache] access_log_keep`` rows; everything below the cutoff id is
+       banked into ``access_log_banked``, then deleted. The cutoff is derived
+       from the window's own max(id) (O(1), no sort) and applied with a
+       category filter, so interleaved money rows are never caught by it.
+    2. Money-tier rows (mcp_dedup/mcp_delta/incremental_reads): NOT subject to
+       the row cap — they are banked and dropped only once older than
+       ``[cache] access_log_money_keep_days``. Without this the cap evicted
+       per-day savings evidence within minutes on a busy DB (2026-11-29:
+       51,340 rows = 26 minutes of swe-bench reads), so every consumer that
+       prices a stub against a request silently read an empty history.
+    """
+    keep = int(_engine_db.config.get("cache", "access_log_keep", default=_ACCESS_LOG_KEEP))
+    money_days = float(
+        _engine_db.config.get(
+            "cache", "access_log_money_keep_days", default=_ACCESS_LOG_MONEY_KEEP_DAYS
+        )
+    )
+
+    max_id, min_id, total = conn.execute(
+        "SELECT coalesce(max(id), 0), coalesce(min(id), 0), COUNT(*) FROM access_log"
+    ).fetchone()
+    excess = int(total or 0) - keep
+    if excess > 0:
+        # Keep the newest `keep` work rows, but never do more than
+        # _ACCESS_PRUNE_MAX_ROWS of banking per call: this runs on the caller's
+        # thread, and a cache read must not stall behind bookkeeping.
+        cutoff = int(max_id or 0) - keep
+        cutoff = min(cutoff, int(min_id or 0) + _ACCESS_PRUNE_MAX_ROWS - 1)
+        if cutoff > 0:
+            _bank_access_log_range(conn, f"id <= ? AND category NOT IN ({_MONEY_SQL})", (cutoff,))
+        if excess > _ACCESS_PRUNE_MAX_ROWS:
+            global _LAST_PRUNE_LAG_WARN
+            now = time.time()
+            if now - _LAST_PRUNE_LAG_WARN >= 600.0:
+                _LAST_PRUNE_LAG_WARN = now
+                log.warning(
+                    "access_log prune is behind: %d rows over the %d-row window;"
+                    " dropping at most %d rows per %ss interval (per-day history is"
+                    " still banked, the live window is just longer)",
+                    excess,
+                    keep,
+                    _ACCESS_PRUNE_MAX_ROWS,
+                    _ACCESS_PRUNE_INTERVAL,
+                )
+
+    horizon = time.time() - money_days * 86400.0
+    _bank_access_log_range(conn, f"category IN ({_MONEY_SQL}) AND cached_at < ?", (horizon,))
+
+
+def _bank_access_log(conn) -> int:
+    """Compact the whole access_log window into access_log_banked; drop the rows.
+
+    Called by ``reset_stats()``: a reset used to DELETE this table, which
+    silently destroyed the trend window — `toolrecall trend` aggregates
+    access_log at query time and has no other source (see trend.py). Per
+    day/category/path counts keep every read and hit counted at a fraction of
+    the rows — a MOVE, not a discard.
+    Returns the number of (day, category) buckets now on record.
+    """
+    _bank_access_log_range(conn, "1=1")
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM access_log_banked GROUP BY day, category)"
+        ).fetchone()[0]
+        or 0
+    )
 
 
 def reset_stats():

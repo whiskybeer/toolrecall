@@ -94,8 +94,15 @@ def test_prune_is_gated_and_keeps_newest_rows(hermetic):
 
 
 def test_prune_statement_uses_primary_key_not_a_sort(hermetic):
-    """The prune must not sort the table — that was the 45-86 ms cost."""
+    """The prune must not sort or subquery-scan the table — that was the 45-86 ms cost.
+
+    The DELETE now also carries a category filter (the money tier is never
+    caught by the row cap; see _prune_access_log), so the pinned contract is
+    "bounded by primary key, no ORDER BY, no subquery inside the DELETE" —
+    plus the cutoff itself is computed once, outside the DELETE.
+    """
     seen = []
+    _fill(50)  # enough rows that the row cap (keep=10) actually fires
     with cache._db() as conn:
         conn.set_trace_callback(seen.append)
     try:
@@ -107,10 +114,12 @@ def test_prune_statement_uses_primary_key_not_a_sort(hermetic):
 
     deletes = [s for s in seen if s.strip().upper().startswith("DELETE") and "access_log" in s]
     assert deletes, "expected the prune DELETE to be executed"
-    stmt = deletes[0]
-    assert "max(id)" in stmt, f"prune should bound by primary key: {stmt!r}"
-    assert "ORDER BY" not in stmt.upper(), f"prune must not sort: {stmt!r}"
-    assert "NOT IN" not in stmt.upper(), f"prune must not use NOT IN: {stmt!r}"
+    for stmt in deletes:
+        assert "ORDER BY" not in stmt.upper(), f"prune must not sort: {stmt!r}"
+        assert "SELECT" not in stmt.upper(), f"prune must not scan a subquery: {stmt!r}"
+    assert any("ID <=" in s.upper() for s in deletes), f"expected a primary-key bound: {deletes!r}"
+    cutoffs = [s for s in seen if "MAX(ID)" in s.upper() and s.strip().upper().startswith("SELECT")]
+    assert cutoffs, "expected the cutoff to be computed in one SELECT (max(id), no sort)"
 
 
 def test_record_latency_with_a_full_access_log(hermetic, monkeypatch):

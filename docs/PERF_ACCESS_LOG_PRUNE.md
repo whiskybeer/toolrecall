@@ -44,7 +44,8 @@ order, so the newest N rows are kept exactly as before.
 | after (PK form, gated to 1/60 s) | 0.09 ms |
 
 Config: `[cache] access_log_keep` (default 50000),
-`[cache] access_log_prune_interval` (default 60 s).
+`[cache] access_log_prune_interval` (default 60 s),
+`[cache] access_log_money_keep_days` (default 30 days, see §3).
 
 ## 2. The integrity check froze the request loop (15–20 s every 10 min)
 
@@ -88,3 +89,54 @@ tail -50 ~/.toolrecall/logs/toolrecall.log | grep cached_read
 
 Expect `cached_read` to drop from ~43 ms to sub-millisecond levels, with the
 10-minute multi-second stall gone.
+
+## 3. The prune banks what it drops — and never caps the money tier (2026-11-29)
+
+The key-based prune above was cheap but destructive: it dropped rows without
+recording them. `access_log` is the only per-request source `toolrecall trend`
+(query-time aggregation), the TUI's today replay and every savings report read,
+so a short window silently turned "saved $0.1156" into "saved $0.0000" for
+days that had already been measured.
+
+Live evidence (before this change): 51,340 rows spanning **08:00:58 → 08:26:57**
+— 26 minutes — with **51,259 of them coming from one benchmark's reads**
+(`/tmp/tr-swe10*`). The row cap is a *volume* guard sized for file reads, and at
+that volume it is also a per-day history shredder. `access_log_banked` existed
+for exactly this (day/category/path counts, `ON CONFLICT` additive) but only
+`reset_stats()` ever wrote it.
+
+**Change:** the prune now calls `_prune_access_log()`, which
+
+1. **banks before it deletes** — the rows below the cap cutoff are aggregated
+   into `access_log_banked` (a MOVE, never a discard), so a banked day survives
+   in the trend after it leaves the live window;
+2. **excludes the money tier from the row cap** — `mcp_dedup`, `mcp_delta`,
+   `incremental_reads` are ~10-200 events/day and are dropped only past
+   `[cache] access_log_money_keep_days` (default 30). A cap sized for file reads
+   must not evict savings evidence;
+3. **bounds its own work** — at most `_ACCESS_PRUNE_MAX_ROWS` (2,000) rows are
+   banked+dropped per call. Measured: 7 ms/1k bank + 2.2 ms/1k delete on a 50k
+   window (~25-30 ms per chunk on an idle box, spikes to ~150 ms when the disk is
+   busy). Under sustained extreme read volume the live window can therefore sit
+   *above* `access_log_keep`; that is logged (`access_log prune is behind: …`,
+   throttled to one line per 10 min) and reported, never hidden.
+
+`toolrecall stats` gains `access_log` coverage so a consumer can refuse a false
+zero:
+
+```json
+"access_log": {"rows": 51340, "window_start_ts": 1795934058.1,
+               "window_end_ts": 1795935617.9, "money_rows": 8,
+               "money_window_start_ts": 1795891200.0, "keep": 50000,
+               "money_keep_days": 30, "banked_days": 3}
+```
+
+A `window_start_ts` (or `money_window_start_ts`) later than the start of the day
+being reported means that day's rows were pruned: report **unmeasurable**, never
+0. `toolrecall trend`'s coverage block reports the effective cap
+(`[cache] access_log_keep`) instead of a hardcoded 50k.
+
+**Tests:** `tests/test_access_log_prune_banks.py` (banking, idempotency, money
+survival, horizon, ordering, coverage) and the updated
+`tests/test_access_log_prune.py` (no sort, no subquery inside the DELETE,
+cutoff computed once, bounded chunk).

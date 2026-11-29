@@ -18,7 +18,32 @@ def cmd_status():
     for k, v in stats.items():
         if k == "recent":
             continue
-        if isinstance(v, dict):
+        if k == "access_log" and isinstance(v, dict):
+            # Window coverage, not a cache category: a reader must be able to see
+            # when per-day numbers stop being measurable (a pruned window turns
+            # into "unmeasurable", never a false 0).
+            from datetime import datetime, timezone
+
+            def _fmt(ts):
+                return (
+                    datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+                    if ts
+                    else "-"
+                )
+
+            print(
+                f"  access_log window: {v.get('rows', 0):,} rows"
+                f" ({_fmt(v.get('window_start_ts'))} → {_fmt(v.get('window_end_ts'))} UTC,"
+                f" keep {v.get('keep', 0):,})"
+            )
+            print(
+                f"    money tier: {v.get('money_rows', 0):,} rows from"
+                f" {_fmt(v.get('money_window_start_ts'))} UTC"
+                f" (keep {v.get('money_keep_days', 0):g}d),"
+                f" banked days: {v.get('banked_days', 0)}"
+            )
+            continue
+        if isinstance(v, dict) and "hits" in v:
             saved = v.get("tokens_served_from_cache", v.get("tokens_not_read_from_disk", 0))
             adjusted = v.get(
                 "tokens_served_from_cache_adjusted",

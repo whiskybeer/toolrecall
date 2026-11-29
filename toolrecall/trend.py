@@ -9,12 +9,13 @@ at ~71% while the cacheable classes ran at ~80%+).
 
 Design (deliberately stateless, zero-dep):
   - Computes daily aggregates at query time from two plain tables: the live
-    ``access_log`` (a rolling ~50k-entry window — that IS the live retention
-    policy) and ``access_log_banked``, the compacted per-day/per-path remains
-    of windows a ``reset_stats()`` moved aside rather than deleted. No
-    background aggregation, no cron, no cache: both are read directly, and
-    the infra filter applies to identically-shaped rows from either source, so
-    a banked day is comparable to a live one.
+    ``access_log`` (a rolling window of ``[cache] access_log_keep`` rows — that
+    IS the live retention policy) and ``access_log_banked``, the compacted
+    per-day/per-path remains of windows that were moved aside rather than
+    deleted (by ``reset_stats()`` and by the routine prune). No background
+    aggregation, no cron, no cache: both are read directly, and the infra
+    filter applies to identically-shaped rows from either source, so a banked
+    day is comparable to a live one.
   - Reads the DB directly (read-only), never through the daemon: a CLI
     reporting command must not depend on (or perturb) the daemon.
   - Alongside the daily rate, reports the worst miss-heavy path classes —
@@ -33,9 +34,26 @@ import os
 import sqlite3
 import time
 
-# Rolling window size of access_log (kept trimmed by cache._record).
-# Used only for the "coverage" note in output; the query itself is unbounded.
+# Default rolling window size of access_log (kept trimmed by cache._record);
+# the effective cap is `[cache] access_log_keep`. Used only for the "coverage"
+# note in output; the query itself is unbounded.
 _ACCESS_LOG_WINDOW = 50_000
+
+
+def _window_max() -> int:
+    """Effective access_log row cap — config wins, the constant is the default.
+
+    Reported in coverage so the note cannot drift from the prune's actual
+    retention (a stale 50k note next to a 200k config would misdescribe the
+    window a reader is looking at).
+    """
+    try:
+        from toolrecall.config import load_config
+
+        return int(load_config().get("cache", "access_log_keep", default=_ACCESS_LOG_WINDOW))
+    except Exception:
+        return _ACCESS_LOG_WINDOW
+
 
 # Minimum reads for a path class to be called out in the breakdown. Below
 # this the class is statistical noise and would only clutter the report.
@@ -359,7 +377,7 @@ def coverage() -> dict:
     )
     return {
         "window_entries": int(n or 0),
-        "window_max": _ACCESS_LOG_WINDOW,
+        "window_max": _window_max(),
         # How much of the rolling window is agent plumbing rather than work.
         # High values explain a short trend: infra polling evicts history.
         "infra_entries": max(0, int(total or 0) - int(n or 0)),

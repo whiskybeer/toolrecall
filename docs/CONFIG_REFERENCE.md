@@ -13,7 +13,7 @@ The package-default config shipped with ToolRecall. Located at `toolrecall/confi
 |---------|---------|-------------|
 | `[paths]` | Data file locations | `cache_db`, `knowledge_db`, `skill_dirs` |
 | `[storage]` | Backend engine + Turso sync | `backend`, `libsql_db`, `sync_enabled`, `sync_url`, `sync_token`, `sync_interval`, `turso_api_base` | `sqlite`, `libsql`, or `libsql-sync` |
-| `[cache]` | Cache TTLs and hashing | `file_ttl`, `terminal_default_ttl`, `hash_algorithm`, `log_shell_fallback`, `stale_while_revalidate`, `adaptive_ttl`, `adaptive_factor`, `adaptive_max_ttl`, `fuzzy_ttl_match`, `fuzzy_threshold` |
+| `[cache]` | Cache TTLs and hashing | `file_ttl`, `terminal_default_ttl`, `hash_algorithm`, `log_shell_fallback`, `stale_while_revalidate`, `adaptive_ttl`, `adaptive_factor`, `adaptive_max_ttl`, `fuzzy_ttl_match`, `fuzzy_threshold`, `access_log_keep`, `access_log_prune_interval`, `access_log_money_keep_days` |
 | `[cache.terminal_ttls]` | Per-command TTL overrides | Any command as key, TTL in seconds as value |
 | `[cache.file_ttls]` | Per-path TTL overrides (files, folders, file types) | Glob or exact path as key, TTL in seconds as value |
 | `[norm]` | Semantic key normalization | `enabled`, `sort_lists`, `strip_strings`, `canonical_commands` |
@@ -319,6 +319,25 @@ window deliberately skips that check: a file edited *inside* the window
 serves stale content until the window expires. Only opt in for paths that
 change rarely (notes, vendored dependencies, generated reference docs).
 Changes require a daemon restart to take effect.
+
+### Access-log window & per-day retention
+
+`access_log` is the per-request record that `toolrecall trend`, the TUI money
+view and the savings reports aggregate. Three keys govern it:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `access_log_keep` | `50000` | Rows kept in the live work window (all categories except the money tier). What the prune drops is **banked** into `access_log_banked` (day/category/path counts) — a move, not a discard — so per-day history outlives the window. |
+| `access_log_prune_interval` | `60` | Seconds between prunes. Each prune does at most 2,000 rows of banking+dropping, so a cache read never stalls behind bookkeeping. |
+| `access_log_money_keep_days` | `30` | Retention for the wire-verified money tier (`mcp_dedup`, `mcp_delta`, `incremental_reads`). These rows are **not** subject to the row cap: they are ~10-200 events/day and are the evidence a savings figure rests on. |
+
+`toolrecall stats` reports the live coverage under `access_log`
+(`window_start_ts`, `money_window_start_ts`, `banked_days`). If a day's rows are
+older than `window_start_ts`, that day is **unmeasurable** — never 0. Under
+sustained extreme read volume the live window can exceed `access_log_keep`
+(deliberately: the alternative is stalling reads); the daemon logs
+`access_log prune is behind: …` when it does. See
+[PERF_ACCESS_LOG_PRUNE.md](PERF_ACCESS_LOG_PRUNE.md) §3.
 
 ## Stale-While-Revalidate, Adaptive TTL & Resilience
 

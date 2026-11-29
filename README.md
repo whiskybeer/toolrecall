@@ -206,7 +206,7 @@ file_ttls = { "~/.hermes/webui/sessions/*" = 0 }
 
 ### Notes
 
-- **Data source / retention:** computed at query time from the `access_log` rolling window (~50k reads). No rollup tables, nothing scheduled, no extra state. Old days roll out of the window as new reads push them out — the trend is a *recent* view by design.
+- **Data source / retention:** computed at query time from the `access_log` rolling window (`access_log_keep`, default 50k rows) plus `access_log_banked`, the per-day/per-path rollup that dropped rows are moved into rather than deleted. Nothing scheduled, no extra state. Days older than the live window are still counted from the rollup; only days older than that are out of reach — and the `coverage` block says so.
 - **Read-only, daemon-free:** the CLI opens the cache DB read-only (WAL-safe); it neither needs nor touches the running daemon.
 - **`--json`** for scripting/observers: `{"trend": [...], "miss_classes": [...], "coverage": {...}}`.
 - **`--days N`** limits the daily table to the most recent N days (default 7).

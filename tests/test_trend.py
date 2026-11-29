@@ -244,3 +244,24 @@ class TestCliWiring(_TrendEnv):
             cli_mod.cmd_trend()
         data = json.loads(buf.getvalue())
         assert "trend" in data and "miss_classes" in data
+
+
+def test_window_max_follows_config(monkeypatch):
+    """Coverage must describe the prune's actual cap, not a stale 50k literal."""
+
+    class _Cfg:
+        def get(self, section, key, default=None):
+            if (section, key) == ("cache", "access_log_keep"):
+                return 200000
+            return default
+
+    monkeypatch.setattr("toolrecall.config.load_config", lambda *a, **k: _Cfg())
+    assert trend_mod._window_max() == 200000
+
+
+def test_window_max_falls_back_when_config_unreadable(monkeypatch):
+    def _boom(*a, **k):
+        raise RuntimeError("no config")
+
+    monkeypatch.setattr("toolrecall.config.load_config", _boom)
+    assert trend_mod._window_max() == trend_mod._ACCESS_LOG_WINDOW

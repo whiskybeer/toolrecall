@@ -101,10 +101,10 @@ Most commands accept `--help` / `-h` for per-command usage and options
 ### `toolrecall trend`
 
 - **File:** `cli.py : cmd_trend()`, aggregation in `toolrecall/trend.py`
-- **Purpose:** Daily hit-rate trend + worst miss-heavy path classes, computed from the `access_log` rolling window (~50k entries). Lets users verify how well the cache serves *their* workload over time and identify never-cacheable classes (rewritten-on-every-access files) that cap the headline rate. See README section "Verifying Your Hit Rate".
+- **Purpose:** Daily hit-rate trend + worst miss-heavy path classes, computed at query time from the `access_log` rolling window (`[cache] access_log_keep`, default 50k rows) plus the durable `access_log_banked` rollup (day/category/path counts that the prune and `reset-stats` move aside instead of deleting). Lets users verify how well the cache serves *their* workload over time and identify never-cacheable classes (rewritten-on-every-access files) that cap the headline rate. See README section "Verifying Your Hit Rate".
 - **Flags:** `--days N` (default 7), `--json` (machine-readable: `{"trend", "miss_classes", "coverage"}`).
 - **No daemon:** opens the cache DB read-only (WAL-safe); works even when the daemon is down. Not in `_DAEMON_REQUIRED`.
-- **Stateless:** no rollup tables or background aggregation — window retention is the retention policy.
+- **Stateless:** no background aggregation and no cache — `access_log` (live window) plus `access_log_banked` (durable rollup) are both read directly at query time.
 
 ### `toolrecall invalidate`
 
