@@ -87,6 +87,31 @@ class TestTagSourceGate(unittest.TestCase):
         os.environ["HERMES_SESSION_ID"] = "s"
         self.assertEqual(_tag_source_for("/home/u/.hermes/webui/sessions/abc.json"), "shim")
 
+    # ── non-context system/PATH paths ──
+
+    def test_etc_mime_types_stays_shim(self):
+        """Python's mimetypes initialization is infra, not an agent tool result."""
+        os.environ["HERMES_SESSION_ID"] = "s"
+        self.assertEqual(_tag_source_for("/etc/mime.types"), "shim")
+
+    def test_local_bin_executable_stays_shim(self):
+        """PATH/completion discovery is not model context, even in an agent process."""
+        os.environ["HERMES_SESSION_ID"] = "s"
+        self.assertEqual(_tag_source_for("/home/u/.local/bin/git"), "shim")
+
+    def test_toolrecall_source_config_remains_agent_tool(self):
+        """Keep the ToolRecall development workflow; do not exclude its whole tree."""
+        os.environ["HERMES_SESSION_ID"] = "s"
+        self.assertEqual(
+            _tag_source_for("/home/hermes/toolrecall/toolrecall/config.toml"),
+            "agent_tool",
+        )
+
+    def test_workspace_source_file_remains_agent_tool(self):
+        """Project files read by agents are still valid agent-tool content."""
+        os.environ["HERMES_SESSION_ID"] = "s"
+        self.assertEqual(_tag_source_for("/home/u/project/module.py"), "agent_tool")
+
     # ── binary-suffix gate ──
 
     def test_binary_suffix_stays_shim(self):
@@ -253,6 +278,99 @@ class TestConfigPlumbing(unittest.TestCase):
         from toolrecall.config import ENV_MAP
 
         self.assertEqual(ENV_MAP.get("TOOLRECALL_SHIM_TAG_SOURCE"), ("shim", "tag_source"))
+
+
+class TestTagHotPathBudget(unittest.TestCase):
+    """_tag_source_for must stay path + one stat: no content read, no config load."""
+
+    def test_no_open_and_at_most_one_stat(self):
+        from unittest.mock import patch
+
+        saved = (shim_mod._agent_process_cache, shim_mod._tag_source_mode_cache)
+        shim_mod._agent_process_cache = True
+        shim_mod._tag_source_mode_cache = "auto"
+        opens, stats = [], [0]
+        real_stat = os.stat
+
+        def _counting_stat(*a, **k):
+            stats[0] += 1
+            return real_stat(*a, **k)
+
+        def _forbidden_open(*a, **k):
+            opens.append(a)
+            raise AssertionError("_tag_source_for must not read file content")
+
+        try:
+            with (
+                patch("builtins.open", _forbidden_open),
+                patch("os.stat", _counting_stat),
+                patch("os.path.getsize", lambda p: (stats.__setitem__(0, stats[0] + 1), 64)[1]),
+            ):
+                _tag_source_for("/home/hermes/toolrecall/toolrecall/shim.py")
+        finally:
+            shim_mod._agent_process_cache, shim_mod._tag_source_mode_cache = saved
+        self.assertEqual(opens, [])
+        self.assertLessEqual(stats[0], 1)
+
+
+class TestStubProvenanceColumn(unittest.TestCase):
+    """A stub event records its emitter so consumers need no path list."""
+
+    def test_shim_counter_sends_client_tag(self):
+        from unittest.mock import patch
+
+        from toolrecall import shim_stub as shim_mod_stub
+
+        sent = {}
+
+        class _T:
+            def __init__(self, *a, **k):
+                pass
+
+            def send(self, payload, timeout=None):
+                sent.update(payload)
+
+        with (
+            patch("toolrecall.transport.TransportClient", _T),
+            patch("toolrecall.transport.DEFAULT_PATH", "/tmp/x.sock"),
+        ):
+            shim_mod_stub._counter(1234, "/tmp/probe.txt", "unchanged")
+        self.assertEqual(sent.get("client"), "stub:shim")
+        self.assertEqual(sent.get("tokens"), 1234)
+
+    def test_bridge_count_measured_sends_client_tag(self):
+        from toolrecall.mcp_bridge import MCPBridge
+
+        sent = {}
+        bridge = MCPBridge.__new__(MCPBridge)
+        bridge._uds_request = lambda cmd, **kw: sent.update({"cmd": cmd, **kw}) or {}
+        bridge._count_measured(512, "/tmp/file.py", "unchanged")
+        self.assertEqual(sent.get("cmd"), "dedup_tokens")
+        self.assertEqual(sent.get("client"), "stub:bridge")
+        self.assertEqual(sent.get("tokens"), 512)
+
+    def test_handle_dedup_tokens_forwards_client_to_cache_record(self):
+        from unittest.mock import patch
+
+        from toolrecall.daemon_handlers.cache import CacheHandlersMixin
+
+        recorded = {}
+        handler = CacheHandlersMixin.__new__(CacheHandlersMixin)
+        with patch(
+            "toolrecall.daemon_handlers.cache._cache_record",
+            lambda *a, **kw: recorded.update(kw),
+        ):
+            res = handler._handle_dedup_tokens(
+                {
+                    "tokens": 256,
+                    "path": "/tmp/file.py",
+                    "category": "mcp_dedup",
+                    "client": "stub:shim",
+                }
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(recorded.get("client"), "stub:shim")
+        self.assertEqual(recorded.get("agent_id"), "stub:shim")
 
 
 if __name__ == "__main__":

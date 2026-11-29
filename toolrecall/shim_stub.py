@@ -90,7 +90,15 @@ def _counter(tokens: int, path: str, note: str = "") -> None:
     from toolrecall.transport import DEFAULT_PATH as _dp
     from toolrecall.transport import TransportClient as _tc
 
-    payload = {"cmd": "dedup_tokens", "tokens": int(tokens), "path": path}
+    payload = {
+        "cmd": "dedup_tokens",
+        "tokens": int(tokens),
+        "path": path,
+        # Provenance: which surface produced this stub. Lands in
+        # access_log.client so a consumer can split emitters without a
+        # path list (no schema change — the column already exists).
+        "client": "stub:shim",
+    }
     who = _agent_for_counter()
     if who:
         payload["agent_id"] = who

@@ -282,6 +282,7 @@ class CacheHandlersMixin:
                 hit=True,
                 path=path,
                 tokens_not_sent_measured=tokens,
+                client=str(req.get("client") or ""),
                 agent_id=req.get("agent_id") or req.get("client"),
             )
         return {"ok": True, "counted": tokens, "category": category}

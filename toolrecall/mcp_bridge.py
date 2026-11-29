@@ -707,6 +707,7 @@ class MCPBridge:
                 tokens=int(tokens),
                 path=f"{log_path} (stub: {note})" if note else log_path,
                 category=cat,
+                client="stub:bridge",
             )
         except Exception:
             # "measured-tier", not the wire cmd name — semgrep p/python flags

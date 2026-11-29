@@ -604,6 +604,24 @@ _LIBRARY_DIR_MARKERS = (
     "/.hermes/",  # agent home data (sessions, cache) — daemon-side reads
 )
 
+# Paths whose CONTENT never enters a model context, even when an AGENT
+# process reads them. Deliberately separate from _LIBRARY_DIR_MARKERS:
+# that list answers "is this a dependency?", this one answers "could this
+# text ever be a tool result the model sees?". A read failing this list
+# must stay source="shim" — tagging it agent_tool books never-sent bytes
+# that were never going to be sent.
+_NON_CONTEXT_DIR_MARKERS = (
+    "/etc/",
+    "/usr/lib/",
+    "/usr/share/",
+    "/usr/local/lib/",
+    "/opt/",
+    "/.local/bin/",
+    "/.cargo/bin/",
+    "/.npm/",
+    "/__pypackages__/",
+)
+
 # Binary-ish suffixes: content the model would never read as text.
 _BINARY_SUFFIXES = frozenset(
     {
@@ -787,6 +805,12 @@ def _looks_like_library_path(path: str) -> bool:
     return any(marker in norm for marker in _LIBRARY_DIR_MARKERS)
 
 
+def _is_non_context_path(path: str) -> bool:
+    """True when the path's content can never be a model context."""
+    norm = path.replace(os.sep, "/")
+    return any(marker in norm for marker in _NON_CONTEXT_DIR_MARKERS)
+
+
 def _tag_source_for(path: str) -> str:
     """Decide the cached_read source for a shim read, pre-call.
 
@@ -796,12 +820,12 @@ def _tag_source_for(path: str) -> str:
     never in a context window).
 
     Gate (auto mode): agent-process env marker AND not a library path AND
-    not a binary suffix AND file size ≤ 256KB. Uses only the path and one
-    os.stat — no content read (source must be chosen before cached_read,
-    and the gate must not double the open() work). Binary CONTENT (a
-    text-suffixed file full of NULs) slips through by design: the suffix
-    blocklist catches the real-world cases, and a text-served binary blob
-    is bounded by the size cap.
+    not a non-context path (system/PATH dirs) AND not a binary suffix AND
+    file size ≤ 256KB. Uses only the path and one os.stat — no content read
+    (source must be chosen before cached_read, and the gate must not double
+    the open() work). Binary CONTENT (a text-suffixed file full of NULs)
+    slips through by design: the suffix blocklist catches the real-world
+    cases, and a text-served binary blob is bounded by the size cap.
     """
     mode = _tag_source_mode()
     if mode == "never":
@@ -812,6 +836,8 @@ def _tag_source_for(path: str) -> str:
     if not _process_is_agent():
         return "shim"
     if _looks_like_library_path(path):
+        return "shim"
+    if _is_non_context_path(path):
         return "shim"
     suffix = os.path.splitext(path)[1].lower()
     if suffix in _BINARY_SUFFIXES:

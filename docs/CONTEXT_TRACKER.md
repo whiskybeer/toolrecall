@@ -152,7 +152,7 @@ Only reads tagged `source="agent_tool"` count toward either context metric. The 
 | Reader | Tag | Context-tier counted? | Why |
 |--------|-----|----------------------|-----|
 | Agent tools (`read_file`, `skill_view` via MCP bridge) | `agent_tool` | ✅ Yes | This content genuinely sits in the LLM context |
-| Shim reads from agent processes (≤256KB text, non-library path) | `agent_tool` | ✅ Yes | Shim-read content reaches the context (it is what the agent saw) |
+| Shim reads from agent processes (≤256KB text, non-library & non-system/PATH path) | `agent_tool` | ✅ Yes | Shim-read content reaches the context (it is what the agent saw); system/PATH reads (`/etc/`, `/.local/bin/`, etc.) stay `shim`, and stub counters record `"stub:shim"` / `"stub:bridge"` in `access_log.client` |
 | Shim reads of library/infra trees (`site-packages`, `/.hermes/`, `/.toolrecall/`, sessions) | `shim` | ❌ No | Gateway/config/cache files — never in any LLM context |
 | Untagged / internal daemon reads | *(none)* | ❌ No | Healthchecks, TUI, cron scripts |
 
