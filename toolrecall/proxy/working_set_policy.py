@@ -42,9 +42,22 @@ _PROVIDER_THRESHOLD_DEFAULTS: dict[str, tuple[int, int, int]] = {
     "anthropic_1h": (60_000, 20_000, 25_000),
 }
 
-_PIN_STATE_KEY = "__ws_pin_msg_key__"
 _PIN_STATE_PREFIX = "__ws_pin__:"
+# Sticky evictions are scoped per conversation and gated by request length:
+#   key   = "__ws_ev__:<conversation id>:<eviction key>"
+#   value = "<message count of the request the wave fired on>\t<pointer text>"
+# An eviction is replayed only into requests of the same conversation that are
+# at least as long as the wave request. Without the length gate an identical
+# rerun of a recorded session got the later waves' evictions applied to its
+# EARLIER turns, so those request bodies no longer matched run 1 byte for byte
+# and the replay cache missed from that turn on. Without the conversation scope
+# one session's evictions applied to any other session carrying the same
+# tool-call id and content.
+_EV_STATE_PREFIX = "__ws_ev__:"
+# Pin anchors keep a short per-conversation history ("<len>:<hash>;...") so a
+# rerun resolves the anchor that was active at the same point of run 1.
 _MAX_PIN_ENTRIES = 64
+_MAX_PIN_HISTORY = 16
 _MAX_ANTHROPIC_CACHE_CONTROL = 4
 _NON_PINNABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 _PRUNE_INTERVAL_SECONDS = 300.0
@@ -492,6 +505,58 @@ def _find_post_cut_cached_boundary(
     return None
 
 
+def _scoped_sticky_view(sticky: Mapping[str, str], conv_id: str, n_msgs: int) -> dict[str, str]:
+    """Eviction pointers of ``conv_id`` whose wave fired at or before ``n_msgs`` messages."""
+    prefix = f"{_EV_STATE_PREFIX}{conv_id}:"
+    view: dict[str, str] = {}
+    for k, v in sticky.items():
+        if not k.startswith(prefix):
+            continue
+        min_len_s, sep, ptr = v.partition("\t")
+        if not sep or not ptr:
+            continue
+        try:
+            min_len = int(min_len_s)
+        except ValueError:
+            continue
+        if min_len <= n_msgs:
+            view[k[len(prefix) :]] = ptr
+    return view
+
+
+def _parse_pin_history(raw: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for part in (raw or "").split(";"):
+        n_s, sep, h = part.partition(":")
+        if not sep or not h:
+            continue  # legacy bare-hash value: no length, cannot be replayed safely
+        try:
+            out.append((int(n_s), h))
+        except ValueError:
+            continue
+    return out
+
+
+def _active_pin_hash(sticky: Mapping[str, str], conv_pin_key: str, n_msgs: int) -> str:
+    """Anchor recorded by the latest wave that fired on a request SHORTER than ``n_msgs``.
+
+    The wave request itself still uses the previous anchor (the new one only
+    exists once that request has been sent), so the gate is strict.
+    """
+    best = ""
+    for min_len, h in _parse_pin_history(sticky.get(conv_pin_key, "")):
+        if min_len < n_msgs:
+            best = h
+    return best
+
+
+def _record_pin(sticky: dict[str, str], conv_pin_key: str, n_msgs: int, pin_hash: str) -> None:
+    hist = [(n, h) for n, h in _parse_pin_history(sticky.get(conv_pin_key, "")) if n != n_msgs]
+    hist.append((n_msgs, pin_hash))
+    hist.sort(key=lambda item: item[0])
+    sticky[conv_pin_key] = ";".join(f"{n}:{h}" for n, h in hist[-_MAX_PIN_HISTORY:])
+
+
 def _resolve_pin_index(
     messages: list[dict[str, Any]],
     pin_key: str,
@@ -506,11 +571,15 @@ def _resolve_pin_index(
 
 
 def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
-    """Stable per-conversation state key isolating concurrent session pin anchors."""
+    """Stable per-conversation state key isolating concurrent session pin anchors.
+
+    Computed from the request as the client sent it (before sticky replay), so
+    it does not change once early messages are evicted.
+    """
     parts: list[str] = []
     if messages:
         m0 = messages[0]
-        parts.append(f"{m0.get('role') or ''}:{ws._message_text(m0)[:512]}")
+        parts.append(f"{m0.get('role') or ''}:{ws._message_text(m0)}")
     if len(messages) > 1:
         m1 = messages[1]
         ids: list[str] = []
@@ -529,7 +598,7 @@ def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
         if ids:
             parts.append("ids:" + ",".join(ids))
         else:
-            parts.append(f"{m1.get('role') or ''}:{ws._message_text(m1)[:256]}")
+            parts.append(f"{m1.get('role') or ''}:{ws._message_text(m1)}")
     digest = hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
     return f"{_PIN_STATE_PREFIX}{digest}"
 
@@ -568,11 +637,14 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
         min_eph = int(cfg.get("min_ephemeral_chars") or 384)
         min_ti = int(cfg.get("min_tool_input_chars") or min_eph)
 
+        n_msgs = len(messages)
+        conv_pin_key = _conversation_pin_state_key(messages)
+        conv_id = conv_pin_key[len(_PIN_STATE_PREFIX) :]
         with _WS_LOCK:
             sticky = dict(_load_sticky_state(state_path))
-            working_msgs, replayed = ws.apply_sticky_evictions(messages, sticky)
-            conv_pin_key = _conversation_pin_state_key(working_msgs)
-            active_pin_hash = sticky.get(conv_pin_key) or sticky.get(_PIN_STATE_KEY, "")
+            view = _scoped_sticky_view(sticky, conv_id, n_msgs)
+            working_msgs, replayed = ws.apply_sticky_evictions(messages, view)
+            active_pin_hash = _active_pin_hash(sticky, conv_pin_key, n_msgs)
             old_pin_idx: int | None = (
                 _resolve_pin_index(working_msgs, active_pin_hash) if is_anthropic else None
             )
@@ -625,7 +697,7 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
             if isinstance(evicted_map, dict) and evicted_map:
                 sticky.update(
                     {
-                        k: v
+                        f"{_EV_STATE_PREFIX}{conv_id}:{k}": f"{n_msgs}\t{v}"
                         for k, v in evicted_map.items()
                         if isinstance(k, str) and isinstance(v, str)
                     }
@@ -644,7 +716,7 @@ def _maybe_working_set_body(body_bytes: bytes) -> tuple[bytes, dict[str, Any] | 
                     pinned_on_wave = _apply_pinned_breakpoint(envelope, old_pin_idx, template_cc)
                 anchor_msg = _find_post_cut_cached_boundary(new_msgs, plan.evict)
                 if anchor_msg is not None:
-                    sticky[conv_pin_key] = _message_pin_key(anchor_msg)
+                    _record_pin(sticky, conv_pin_key, n_msgs, _message_pin_key(anchor_msg))
                     sticky_changed = True
 
             if sticky_changed:

@@ -104,7 +104,8 @@ ENV_MAP = {
     "TOOLRECALL_NETWORK_TLS_CERT": ("network", "tls_cert"),
     "TOOLRECALL_NETWORK_TLS_KEY": ("network", "tls_key"),
     # Forward-proxy request-body dedup (opt-in — proxy.py _maybe_dedup_body).
-    # Default OFF: the proxy never rewrites request bodies silently.
+    # Default OFF. Note: working-set eviction (next entry) DOES rewrite
+    # OpenAI/OpenRouter request bodies by default; dedup itself stays opt-in.
     "TOOLRECALL_FORWARD_DEDUP": ("forward_proxy", "dedup"),
     # Forward-proxy reversible working-set eviction (default ON for OpenAI/OpenRouter;
     # opt-out via working_set = false).

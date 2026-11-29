@@ -148,8 +148,8 @@ def pointer_for_superseded_file(path: str, tokens: int) -> str:
     norm = normalize_path(path)
     return (
         f"{POINTER_MARKER} Superseded file snapshot evicted ({norm}, ~{tokens} tokens). "
-        f"This file was later modified or re-read — call read_file on {norm} "
-        f"to view its current contents."
+        f"This file was later modified or re-read — read {norm} again "
+        f"to see its current contents."
     )
 
 
@@ -157,7 +157,7 @@ def pointer_for_ephemeral(kind: str, label: str, tokens: int, saved_path: str | 
     """Compact pointer replacing a stale ``terminal``, ``search``, ``web``, or ``edit`` tool output."""
     desc = label.replace("\n", " ").strip()[:80] or kind
     loc = (
-        f" Full verbatim output archived at {saved_path} — use read_file on that path if needed."
+        f" Full verbatim output archived at {saved_path} — read that file if needed."
         if saved_path
         else ""
     )
@@ -1088,12 +1088,45 @@ DEFAULT_EVICT_MAX_TOTAL_BYTES: int = 50 * 1024 * 1024
 DEFAULT_EVICT_MAX_FILES: int = 2000
 
 
+def make_private_dir(root: Path) -> None:
+    """Create ``root`` (and parents) owner-only; leave an existing directory's mode alone."""
+    if root.is_dir():
+        return
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)  # mkdir's mode is masked by the umask
+    except OSError as exc:
+        log.debug("working_set: could not restrict %s: %s", root, exc)
+
+
+def write_private_text(dest: Path, body: str) -> None:
+    """Write ``body`` to a new file readable by the owner only (0600).
+
+    Archived tool output can hold secrets (``.env`` reads, environment dumps);
+    with the default umask and a 0755 data dir it was readable by every local
+    user. Written via a temp file + ``os.replace`` so a reader never sees a
+    partial blob.
+    """
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+            f.write(body)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError as exc:
+            log.debug("working_set: could not remove temp blob %s: %s", tmp, exc)
+        raise
+
+
 def _archive_evicted_text(evict_dir: Path | str | None, body: str) -> str | None:
-    """Persist verbatim evicted text when ``evict_dir`` is configured."""
+    """Persist verbatim evicted text (owner-only) when ``evict_dir`` is configured."""
     if not evict_dir:
         return None
     root = Path(os.path.expanduser(str(evict_dir)))
-    root.mkdir(parents=True, exist_ok=True)
+    make_private_dir(root)
     digest = hashlib.sha256(body.encode("utf-8", errors="replace")).hexdigest()[:16]
     dest = root / f"{digest}.txt"
     if dest.exists():
@@ -1102,7 +1135,7 @@ def _archive_evicted_text(evict_dir: Path | str | None, body: str) -> str | None
         except OSError as exc:
             log.debug("working_set: failed to refresh mtime for %s: %s", dest, exc)
     else:
-        dest.write_text(body, encoding="utf-8")
+        write_private_text(dest, body)
     return str(dest)
 
 

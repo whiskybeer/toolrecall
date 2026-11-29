@@ -90,12 +90,14 @@ def _write_spill_file(
     """Persist verbatim spilled body to a readable file when ``file_dir`` is configured."""
     if not file_dir:
         return None
+    from toolrecall.working_set import make_private_dir, write_private_text
+
     base = Path(file_dir).expanduser()
-    base.mkdir(parents=True, exist_ok=True)
+    make_private_dir(base)
     safe_tool = "".join(c if (c.isalnum() or c in "-_") else "_" for c in (tool_name or "tool"))
     out_file = base / f"{safe_tool}_{node_id}.txt"
     if not out_file.exists():
-        out_file.write_text(content, encoding="utf-8", errors="replace")
+        write_private_text(out_file, content)
     return out_file
 
 
