@@ -17,15 +17,18 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import http.client
 import importlib.util
 import json
 import os
 import random
 import shutil
+import socket
 import sqlite3
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +36,9 @@ from typing import Any, Mapping, Sequence
 
 TASK_IDS: tuple[str, ...] = ("t1_branch_audit", "t2_bug_triage_fix", "t3_db_forensics")
 MAX_ALLOWED_SPEND_USD = 5.0
+PROD_FORWARD_PORT = 8569
+DEFAULT_LIVE_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DELEGATION_RULE_SNIPPET = """## Context Hygiene & Subagent Isolation
 
@@ -268,13 +274,94 @@ def grade_task(task_id: str, workspace_dir: Path | str) -> dict[str, Any]:
     raise ValueError(f"Unknown task_id: {task_id}")
 
 
-def prepare_arm_env(track: str, arm: str, run_dir: Path | str) -> dict[str, Any]:
+def pick_free_port() -> int:
+    """Allocate an ephemeral localhost TCP port distinct from production :8569."""
+    for _ in range(8):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port != PROD_FORWARD_PORT and port > 0:
+            return port
+    raise RuntimeError("Failed to allocate an ephemeral localhost port != 8569")
+
+
+def _is_under_root(candidate: str, root: str) -> bool:
+    cand_real = os.path.realpath(os.path.expanduser(candidate))
+    root_real = os.path.realpath(os.path.expanduser(root))
+    return cand_real == root_real or cand_real.startswith(root_real + os.sep)
+
+
+def assert_hermetic_isolation(env: Mapping[str, str], proxy_port: int) -> None:
+    """Refuse any env or port configuration that could touch live production state."""
+    if proxy_port <= 0 or proxy_port == PROD_FORWARD_PORT:
+        raise RuntimeError(
+            f"Refusing non-hermetic proxy_port={proxy_port}; must be >0 and != {PROD_FORWARD_PORT}"
+        )
+    if env.get("TOOLRECALL_FORWARD_PORT") != str(proxy_port):
+        raise RuntimeError(
+            f"TOOLRECALL_FORWARD_PORT={env.get('TOOLRECALL_FORWARD_PORT')!r} does not match "
+            f"ephemeral proxy_port={proxy_port}"
+        )
+
+    home_dir = Path.home()
+    prod_roots = (
+        str(home_dir / ".toolrecall"),
+        str(home_dir / ".hermes"),
+        str(home_dir / ".config" / "toolrecall"),
+        "/run/user",
+    )
+    required_path_keys = (
+        "TOOLRECALL_DATA_DIR",
+        "TOOLRECALL_CACHE_DB",
+        "TOOLRECALL_KNOWLEDGE_DB",
+        "TOOLRECALL_TRANSPORT",
+        "HERMES_HOME",
+        "AGENT_HOME",
+    )
+    for key in required_path_keys:
+        val = env.get(key, "")
+        if not val:
+            raise RuntimeError(f"Missing required hermetic env var: {key}")
+        for root in prod_roots:
+            if _is_under_root(val, root):
+                raise RuntimeError(
+                    f"Refusing non-hermetic {key}={val!r}: resolves under production root {root!r}"
+                )
+
+    expected_url = f"http://127.0.0.1:{proxy_port}/v1"
+    for url_key in ("OPENAI_BASE_URL", "OPENROUTER_BASE_URL"):
+        if url_key in env:
+            val = env[url_key]
+            if val != expected_url or f":{PROD_FORWARD_PORT}" in val:
+                raise RuntimeError(
+                    f"Refusing non-hermetic {url_key}={val!r}; expected {expected_url!r}"
+                )
+
+
+def prepare_arm_env(
+    track: str,
+    arm: str,
+    run_dir: Path | str,
+    *,
+    proxy_port: int | None = None,
+    socket_path: Path | str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
     """Create isolated per-run Hermes + ToolRecall config directories for ``track`` & ``arm``."""
     base = Path(run_dir)
+    port = proxy_port if proxy_port is not None else pick_free_port()
+    sock_path = (
+        Path(socket_path)
+        if socket_path is not None
+        else Path(tempfile.gettempdir()) / f"tr_ab_dry_{os.getpid()}_{track}_{arm}.sock"
+    )
+
     agent_home = base / "hermes_home"
+    tr_home = base / "tr_home"
+    tr_data = tr_home / ".toolrecall"
     tr_cfg_dir = base / "toolrecall_cfg"
-    agent_home.mkdir(parents=True, exist_ok=True)
-    tr_cfg_dir.mkdir(parents=True, exist_ok=True)
+    for d in (agent_home, tr_home, tr_data, tr_cfg_dir):
+        d.mkdir(parents=True, exist_ok=True)
 
     if track == "isolation":
         agents_text = (
@@ -283,6 +370,8 @@ def prepare_arm_env(track: str, arm: str, run_dir: Path | str) -> dict[str, Any]
             else BASELINE_AGENTS_MD
         )
         _write_text(agent_home / "AGENTS.md", agents_text)
+        if arm == "B":
+            _write_text(agent_home / "SOUL.md", DELEGATION_RULE_SNIPPET)
         spill_enabled = False
     elif track == "spill":
         _write_text(agent_home / "AGENTS.md", BASELINE_AGENTS_MD)
@@ -290,28 +379,275 @@ def prepare_arm_env(track: str, arm: str, run_dir: Path | str) -> dict[str, Any]
     else:
         raise ValueError(f"Unknown track: {track}")
 
+    proxy_csv = tr_data / "proxy_usage.csv"
+    cache_db = tr_data / "cache.db"
+    knowledge_db = tr_data / "knowledge.db"
+    log_file = tr_data / "toolrecall.log"
+    state_db = agent_home / "state.db"
     toml_path = tr_cfg_dir / "toolrecall.toml"
+
+    resolved_model = model or os.environ.get("TOOLRECALL_AB_MODEL") or DEFAULT_LIVE_MODEL
+    proxy_base_url = f"http://127.0.0.1:{port}/v1"
+    hermes_cfg_path = agent_home / "config.yaml"
+    cfg_lines = [
+        "model:",
+        f"  default: {json.dumps(resolved_model)}",
+        '  provider: "openrouter"',
+        f"  base_url: {json.dumps(proxy_base_url)}",
+        "fallback_providers: []",
+        "toolsets:",
+        "  - hermes-cli",
+        "agent:",
+        "  max_turns: 100",
+        "plugins:",
+        '  enabled: ["toolrecall-spill"]' if spill_enabled else "  enabled: []",
+        "  disabled: []",
+    ]
+    if spill_enabled:
+        cfg_lines.extend(
+            [
+                "mcp_servers:",
+                "  toolrecall:",
+                f"    command: {json.dumps(sys.executable)}",
+                '    args: ["-m", "toolrecall", "mcp"]',
+                "    env:",
+                f"      PYTHONPATH: {json.dumps(str(REPO_ROOT))}",
+                f"      TOOLRECALL_TRANSPORT: {json.dumps(str(sock_path))}",
+                f"      TOOLRECALL_DATA_DIR: {json.dumps(str(tr_data))}",
+                f"      TOOLRECALL_CACHE_DB: {json.dumps(str(cache_db))}",
+                f"      TOOLRECALL_KNOWLEDGE_DB: {json.dumps(str(knowledge_db))}",
+                f"      TOOLRECALL_CONFIG: {json.dumps(str(toml_path))}",
+                '      TOOLRECALL_NO_AUTOSTART: "1"',
+            ]
+        )
+    cfg_lines.append("")
+    _write_text(hermes_cfg_path, "\n".join(cfg_lines))
+
+    plugin_src = REPO_ROOT / "plugins" / "hermes-toolrecall-spill"
+    plugin_staged = False
+    if track == "spill" and arm == "B" and plugin_src.is_dir():
+        shutil.copytree(
+            plugin_src,
+            agent_home / "plugins" / "toolrecall-spill",
+            dirs_exist_ok=True,
+        )
+        plugin_staged = True
     _write_text(
         toml_path,
-        f"[spill]\nenabled = {'true' if spill_enabled else 'false'}\nmax_bytes = 4096\nttl = 86400\n",
+        "\n".join(
+            [
+                "[paths]",
+                f"data_dir = {json.dumps(str(tr_data))}",
+                f"cache_db = {json.dumps(str(cache_db))}",
+                f"knowledge_db = {json.dumps(str(knowledge_db))}",
+                f"agent_home = {json.dumps(str(agent_home))}",
+                "",
+                "[forward_proxy]",
+                f"port = {port}",
+                "dedup = false",
+                "",
+                "[update]",
+                "enabled = false",
+                "",
+                "[spill]",
+                f"enabled = {'true' if spill_enabled else 'false'}",
+                "max_bytes = 4096",
+                "ttl = 86400",
+                "",
+            ]
+        ),
     )
-    proxy_csv = base / "proxy_usage.csv"
-    state_db = agent_home / "state.db"
 
     env = {
+        "HERMES_HOME": str(agent_home),
         "AGENT_HOME": str(agent_home),
+        "OPENAI_BASE_URL": proxy_base_url,
+        "OPENROUTER_BASE_URL": proxy_base_url,
+        "TOOLRECALL_TRANSPORT": str(sock_path),
+        "TOOLRECALL_DATA_DIR": str(tr_data),
+        "TOOLRECALL_CACHE_DB": str(cache_db),
+        "TOOLRECALL_KNOWLEDGE_DB": str(knowledge_db),
+        "TOOLRECALL_FORWARD_PORT": str(port),
         "TOOLRECALL_CONFIG": str(toml_path),
+        "TOOLRECALL_LOG_FILE": str(log_file),
         "TOOLRECALL_SPILL_ENABLED": "true" if spill_enabled else "false",
+        "TOOLRECALL_NO_AUTOSTART": "1",
+        "TOOLRECALL_UPDATE_CHECK": "0",
+        "TOOLRECALL_HERMETIC": "1",
+        "TOOLRECALL_SHIM_DISABLE": "1",
     }
+    daemon_env = {
+        **env,
+        "HOME": str(tr_home),
+        "PYTHONPATH": str(REPO_ROOT),
+    }
+    assert_hermetic_isolation(env, port)
+    assert_hermetic_isolation(daemon_env, port)
+
     return {
         "track": track,
         "arm": arm,
         "agent_home": agent_home,
+        "tr_home": tr_home,
+        "tr_data": tr_data,
         "toolrecall_config": toml_path,
+        "hermes_config": hermes_cfg_path,
         "proxy_usage_csv": proxy_csv,
+        "cache_db": cache_db,
+        "knowledge_db": knowledge_db,
+        "socket_path": sock_path,
+        "proxy_port": port,
+        "proxy_base_url": proxy_base_url,
         "state_db": state_db,
+        "model": resolved_model,
+        "plugin_staged": plugin_staged,
         "env": env,
+        "daemon_env": daemon_env,
     }
+
+
+class HermeticToolRecallStack:
+    """Context manager for an isolated per-run ToolRecall daemon + ephemeral forward proxy."""
+
+    def __init__(self, arm_ctx: Mapping[str, Any], *, startup_timeout: float = 15.0) -> None:
+        self.arm_ctx = arm_ctx
+        self.startup_timeout = startup_timeout
+        self.process: subprocess.Popen[bytes] | None = None
+        self._log_fh: Any = None
+        self._log_path = Path(arm_ctx["tr_data"]) / "daemon_subprocess.log"
+        self.ping_info: dict[str, Any] = {}
+
+    def _read_log_tail(self, max_chars: int = 1200) -> str:
+        if not self._log_path.exists():
+            return ""
+        text = self._log_path.read_text(encoding="utf-8", errors="replace")
+        return text[-max_chars:]
+
+    def _probe_proxy(self, port: int) -> bool:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+        try:
+            conn.request(
+                "GET",
+                "/__tr_ab_probe__",
+                headers={"X-Target-Host": "tr-healthcheck.invalid"},
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status == 403 and b"non-allowlisted" in body
+        except OSError:
+            return False
+        finally:
+            conn.close()
+
+    def start(self) -> HermeticToolRecallStack:
+        """Start the isolated foreground daemon + forward proxy and wait until both answer."""
+        if self.process is not None:
+            return self
+
+        proxy_port = int(self.arm_ctx["proxy_port"])
+        daemon_env_updates = dict(self.arm_ctx["daemon_env"])
+        assert_hermetic_isolation(daemon_env_updates, proxy_port)
+
+        sock_path = Path(self.arm_ctx["socket_path"])
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if sock_path.exists():
+            sock_path.unlink()
+
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from toolrecall.transport import TransportClient
+
+        sub_env = os.environ.copy()
+        sub_env.pop("TOOLRECALL_UDS_PATH", None)
+        sub_env.update(daemon_env_updates)
+
+        self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fh = self._log_path.open("wb")
+        code = (
+            "from toolrecall.daemon import run_daemon; "
+            f"run_daemon(socket_path={str(sock_path)!r}, foreground=True)"
+        )
+        self.process = subprocess.Popen(
+            [sys.executable, "-u", "-c", code],
+            cwd=str(REPO_ROOT),
+            env=sub_env,
+            stdout=self._log_fh,
+            stderr=subprocess.STDOUT,
+        )
+
+        client = TransportClient(path=str(sock_path))
+        deadline = time.monotonic() + self.startup_timeout
+        daemon_ready = False
+        proxy_ready = False
+
+        try:
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    rc = self.process.returncode
+                    tail = self._read_log_tail()
+                    raise RuntimeError(
+                        f"Hermetic daemon exited early (rc={rc}) on port {proxy_port}.\n"
+                        f"Log tail:\n{tail}"
+                    )
+
+                if not daemon_ready:
+                    try:
+                        resp = client.send({"cmd": "ping"}, timeout=1.0)
+                        if isinstance(resp, dict) and resp.get("pong") is True:
+                            self.ping_info = resp
+                            daemon_ready = True
+                    except Exception:
+                        pass
+
+                if daemon_ready and not proxy_ready:
+                    proxy_ready = self._probe_proxy(proxy_port)
+
+                if daemon_ready and proxy_ready:
+                    return self
+
+                time.sleep(0.1)
+
+            tail = self._read_log_tail()
+            raise TimeoutError(
+                f"HermeticToolRecallStack timed out after {self.startup_timeout}s "
+                f"(daemon_ready={daemon_ready}, proxy_ready={proxy_ready}, "
+                f"sock={sock_path}, port={proxy_port}).\nLog tail:\n{tail}"
+            )
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        """Terminate the isolated daemon subprocess cleanly and remove its socket."""
+        proc = self.process
+        self.process = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+
+        sock_path = Path(self.arm_ctx["socket_path"])
+        if sock_path.exists():
+            try:
+                sock_path.unlink()
+            except OSError:
+                pass
+
+    def __enter__(self) -> HermeticToolRecallStack:
+        return self.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()
 
 
 def parse_proxy_usage_csv(csv_path: Path) -> dict[str, Any]:
@@ -320,26 +656,34 @@ def parse_proxy_usage_csv(csv_path: Path) -> dict[str, Any]:
         return {
             "requests": 0,
             "prompt_tokens": 0,
+            "output_tokens": 0,
             "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
             "cost_usd": 0.0,
             "cache_read_ratio": 0.0,
         }
     requests = 0
     prompt_tokens = 0
+    output_tokens = 0
     cache_read_tokens = 0
+    cache_write_tokens = 0
     cost_usd = 0.0
     with csv_path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
             requests += 1
             prompt_tokens += int(float(row.get("prompt_tokens") or 0))
+            output_tokens += int(float(row.get("completion_tokens") or 0))
             cache_read_tokens += int(float(row.get("cache_read_tokens") or 0))
+            cache_write_tokens += int(float(row.get("cache_write_tokens") or 0))
             cost_usd += float(row.get("cost_usd") or 0.0)
     ratio = (cache_read_tokens / prompt_tokens) if prompt_tokens > 0 else 0.0
     return {
         "requests": requests,
         "prompt_tokens": prompt_tokens,
+        "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
         "cost_usd": round(cost_usd, 6),
         "cache_read_ratio": round(ratio, 4),
     }
@@ -370,6 +714,39 @@ def read_state_db_metrics(db_path: Path) -> dict[str, int]:
         "compactions": compactions,
         "delegate_task_calls": del_calls,
     }
+
+
+def _find_hermes_bin() -> str | None:
+    """Locate the ``hermes`` CLI on PATH or at ``~/.local/bin/hermes``."""
+    found = shutil.which("hermes")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "hermes"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def read_spill_db_metrics(cache_db: Path) -> tuple[int, int]:
+    """Read (spilled_count, pagein_count) from an isolated ToolRecall ``cache.db``."""
+    if not cache_db.exists():
+        return 0, 0
+    con = sqlite3.connect(f"{cache_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        try:
+            spill_row = con.execute(
+                "SELECT COALESCE(misses, 0) FROM cache_stats WHERE category = 'spill'"
+            ).fetchone()
+            recall_row = con.execute(
+                "SELECT COALESCE(hits, 0) FROM cache_stats WHERE category = 'recall'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return 0, 0
+        spilled_count = int(spill_row[0] or 0) if spill_row else 0
+        pagein_count = int(recall_row[0] or 0) if recall_row else 0
+        return spilled_count, pagein_count
+    finally:
+        con.close()
 
 
 def should_halt_for_spend(cumulative_cost_usd: float, max_spend_usd: float) -> bool:
@@ -592,28 +969,61 @@ def _run_live_hermes(
     task: TaskSpec,
     arm_ctx: Mapping[str, Any],
     *,
+    track: str,
     arm: str,
 ) -> tuple[int, int]:
-    """Execute one live Hermes run in isolated environment (only under --live --confirm-spend)."""
-    hermes_bin = shutil.which("hermes")
+    """Execute one live Hermes run inside its own hermetic daemon + forward proxy."""
+    hermes_bin = _find_hermes_bin()
     if not hermes_bin:
-        raise RuntimeError("hermes CLI not found on PATH for --live mode")
+        raise RuntimeError("hermes CLI not found on PATH or ~/.local/bin/hermes for --live mode")
     key_env = "TOOLRECALL_AB_KEY_A" if arm == "A" else "TOOLRECALL_AB_KEY_B"
     api_key = os.environ.get(key_env)
     if not api_key:
         raise RuntimeError(f"Missing required separate arm key env var: {key_env}")
 
-    env = dict(os.environ)
-    env.update(arm_ctx["env"])
-    env["OPENROUTER_API_KEY"] = api_key
-    subprocess.run(
-        [hermes_bin, "chat", "-q", task.prompt],
-        cwd=str(task.workspace_dir),
-        env=env,
-        check=False,
-        timeout=300,
-    )
-    return 0, 0
+    if track == "spill" and arm == "B" and not arm_ctx.get("plugin_staged"):
+        raise RuntimeError(
+            "Track B Arm B requires plugins/hermes-toolrecall-spill (checkout/merge "
+            "feat/spill-output-blobs before running live Track B)"
+        )
+
+    assert_hermetic_isolation(arm_ctx["env"], int(arm_ctx["proxy_port"]))
+    resolved_model = str(arm_ctx.get("model") or DEFAULT_LIVE_MODEL)
+
+    with HermeticToolRecallStack(arm_ctx) as stack:
+        if track == "spill" and arm == "B" and stack.ping_info.get("spill_enabled") is not True:
+            raise RuntimeError(
+                "Track B Arm B hermetic daemon reported spill_enabled != True; "
+                "merge/checkout feat/spill-output-blobs before running live Track B"
+            )
+
+        env = dict(os.environ)
+        env.pop("TOOLRECALL_UDS_PATH", None)
+        env.update(arm_ctx["env"])
+        env["OPENROUTER_API_KEY"] = api_key
+        try:
+            subprocess.run(
+                [
+                    hermes_bin,
+                    "chat",
+                    "-q",
+                    task.prompt,
+                    "--oneshot",
+                    "--yolo",
+                    "--max-turns",
+                    "40",
+                    "-m",
+                    resolved_model,
+                ],
+                cwd=str(task.workspace_dir),
+                env=env,
+                check=False,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+
+    return read_spill_db_metrics(Path(arm_ctx["cache_db"]))
 
 
 def _render_markdown_summary(
@@ -677,6 +1087,7 @@ def run_experiment(
     confirm_spend: bool = False,
     max_spend_usd: float = MAX_ALLOWED_SPEND_USD,
     out_dir: Path | str = "/tmp/tr-ab-dryrun",
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Run interleaved A/B tracks and write JSONL + Markdown summaries."""
     if not dry_run:
@@ -686,8 +1097,10 @@ def run_experiment(
             raise ValueError(
                 f"Refusing --live run with --max-spend-usd={max_spend_usd} > {MAX_ALLOWED_SPEND_USD}"
             )
-        if not shutil.which("hermes"):
-            raise RuntimeError("hermes CLI not found on PATH for --live mode")
+        if not _find_hermes_bin():
+            raise RuntimeError(
+                "hermes CLI not found on PATH or ~/.local/bin/hermes for --live mode"
+            )
         if not (os.environ.get("TOOLRECALL_AB_KEY_A") and os.environ.get("TOOLRECALL_AB_KEY_B")):
             raise RuntimeError(
                 "TOOLRECALL_AB_KEY_A and TOOLRECALL_AB_KEY_B are required for --live"
@@ -724,15 +1137,27 @@ def run_experiment(
 
                 t0 = time.monotonic()
                 task = build_task_workspace(task_id, run_dir / "workspace")
-                arm_ctx = prepare_arm_env(tr, arm, run_dir)
 
                 if dry_run:
+                    arm_ctx = prepare_arm_env(tr, arm, run_dir, model=model)
                     _apply_dry_run_solution(task_id, task.workspace_dir)
                     spilled_count, pagein_count = _write_synthetic_telemetry(
                         arm_ctx, track=tr, arm=arm, run_idx=run_idx
                     )
                 else:
-                    spilled_count, pagein_count = _run_live_hermes(task, arm_ctx, arm=arm)
+                    with tempfile.TemporaryDirectory(prefix="tr_ab_") as sock_dir:
+                        sock_path = Path(sock_dir) / "tr.sock"
+                        arm_ctx = prepare_arm_env(
+                            tr,
+                            arm,
+                            run_dir,
+                            proxy_port=pick_free_port(),
+                            socket_path=sock_path,
+                            model=model,
+                        )
+                        spilled_count, pagein_count = _run_live_hermes(
+                            task, arm_ctx, track=tr, arm=arm
+                        )
 
                 wall_s = round(time.monotonic() - t0, 4)
                 grade = grade_task(task_id, task.workspace_dir)
@@ -828,6 +1253,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="/tmp/tr-ab-dryrun",
         help="Output directory for isolated run dirs, results.jsonl, and summary.md",
     )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_LIVE_MODEL,
+        help=f"Model name written into isolated Hermes config.yaml (default: {DEFAULT_LIVE_MODEL})",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     is_dry = not args.live
@@ -839,6 +1269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             confirm_spend=args.confirm_spend,
             max_spend_usd=args.max_spend_usd,
             out_dir=args.out_dir,
+            model=args.model,
         )
     except (ValueError, RuntimeError) as err:
         print(f"ERROR: {err}", file=sys.stderr)

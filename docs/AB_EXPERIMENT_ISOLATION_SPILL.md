@@ -54,7 +54,12 @@ The two pools that actually dominate live Hermes context bytes (14-day audit, 11
    - `t3_db_forensics` — SQLite `events.db` (5,000 rows + 3 anomaly classes) + noisy text dump (`findings.json` output).
 2. **Interleaved pairing:** Alternate `A → B` and `B → A` per run index so upstream latency / cache state never biases one arm.
 3. **Sample size:** Minimum `n = 5` runs per arm per track for any live claim; report **median + IQR**.
-4. **Isolation & billed truth:** Separate `AGENT_HOME` (`state.db`), separate `proxy_usage.csv`, and separate provider API keys per arm (`TOOLRECALL_AB_KEY_A`, `TOOLRECALL_AB_KEY_B`).
+4. **Isolation & billed truth:**
+   - Each arm run gets its own dedicated ToolRecall daemon + embedded forward proxy bound to a dynamically allocated ephemeral localhost port (`!= 8569`) and a short temp UDS socket (`/tmp/tr_ab_*/tr.sock`), managed by `HermeticToolRecallStack`.
+   - The daemon subprocess runs with `HOME=<run_dir>/tr_home` so `proxy_usage.csv`, `cache.db`, `knowledge.db`, and `toolrecall.log` write strictly inside `<run_dir>/tr_home/.toolrecall/` — **never** touching shared `:8569`, `/run/user/<uid>/toolrecall.sock`, `~/.toolrecall/`, or `~/.hermes/`.
+   - Hermes runs with `HERMES_HOME` and `AGENT_HOME` pinned to `<run_dir>/hermes_home` (isolated `state.db`, generated `config.yaml` with `model.base_url: http://127.0.0.1:<ephemeral_port>/v1`), `OPENAI_BASE_URL` / `OPENROUTER_BASE_URL` pinned to that ephemeral proxy URL, `TOOLRECALL_SHIM_DISABLE=1`, and separate provider API keys per arm (`TOOLRECALL_AB_KEY_A`, `TOOLRECALL_AB_KEY_B`).
+   - Safe to execute in parallel alongside production Hermes sessions and other A/B experiments with zero double-measuring or cross-contamination.
+   - **Track B Arm B preflight:** Before any live spend, `_run_live_hermes` verifies `plugins/hermes-toolrecall-spill` was staged into `<run_dir>/hermes_home/plugins/toolrecall-spill` and the hermetic daemon `ping` reports `spill_enabled is True`.
 5. **Hard spend cap:** Runner halts immediately if cumulative `cost_usd >= $5.00` (enforced inside `--live` loop).
 6. **Blinded grading:** `grade_task(task_id, workspace_dir)` inspects only final workspace artifacts on disk and never receives arm identity.
 

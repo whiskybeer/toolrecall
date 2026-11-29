@@ -28,8 +28,11 @@ Configuration in ~/.claude/settings.json or .claude/settings.json:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import shlex
+import shutil
 import sys
 import time
 from contextlib import contextmanager
@@ -75,16 +78,17 @@ def _session_state(session_id: str):
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
         except OSError:
             lock_fd = None
-    state: Dict[str, Any] = {"reads": {}, "alerted": {}}
+    state: Dict[str, Any] = {"reads": {}, "alerted": {}, "outlined": {}}
     if p.exists():
         try:
             state = json.loads(p.read_text(encoding="utf-8"))
             if not isinstance(state, dict):
-                state = {"reads": {}, "alerted": {}}
+                state = {"reads": {}, "alerted": {}, "outlined": {}}
             state.setdefault("reads", {})
             state.setdefault("alerted", {})
+            state.setdefault("outlined", {})
         except (OSError, json.JSONDecodeError):
-            state = {"reads": {}, "alerted": {}}
+            state = {"reads": {}, "alerted": {}, "outlined": {}}
     try:
         yield state
         tmp = sdir / f"{p.name}.tmp.{os.getpid()}"
@@ -175,6 +179,50 @@ def _check_waf_violation(tool_name: str, tool_input: Dict[str, Any]) -> Optional
     return None
 
 
+def _compact_enabled() -> bool:
+    """Opt-in Bash output compaction via TOOLRECALL_CC_COMPACT=1."""
+    val = (os.environ.get("TOOLRECALL_CC_COMPACT") or "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _compact_files_enabled() -> bool:
+    """Large-file Read outline compaction (explicit env or inherits TOOLRECALL_CC_COMPACT)."""
+    explicit = (os.environ.get("TOOLRECALL_CC_COMPACT_FILES") or "").strip().lower()
+    if explicit in ("1", "true", "yes", "on"):
+        return True
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    return _compact_enabled()
+
+
+def _build_compact_command(cmd: str, session_id: str) -> str:
+    """Wrap a Bash command so stdout/stderr passes through ``toolrecall.compact``."""
+    runner = (os.environ.get("TOOLRECALL_CC_COMPACT_RUNNER") or "").strip()
+    if not runner:
+        runner = default_hook_command()
+    env_parts = []
+    for k in (
+        "TOOLRECALL_CC_COMPACT_THRESHOLD",
+        "TOOLRECALL_CC_COMPACT_TARGET",
+        "TOOLRECALL_CC_HOOK_DIR",
+    ):
+        v = os.environ.get(k)
+        if v:
+            env_parts.append(f"{k}={shlex.quote(v)}")
+    prefix = (" ".join(env_parts) + " ") if env_parts else ""
+    return f"{prefix}{runner} compact --session {shlex.quote(session_id)} --cmd {shlex.quote(cmd)}"
+
+
+def _pos_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Primary hook event dispatcher.
 
@@ -192,15 +240,20 @@ def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     # Reset state on session lifecycle boundaries
     if name in ("SessionStart", "PreCompact"):
         sdir = _state_dir()
-        p = sdir / f"{_safe_session(sid)}.json"
+        safe_sid = _safe_session(sid)
+        p = sdir / f"{safe_sid}.json"
         try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            logging.getLogger("toolrecall.claude_code").debug(
+                "could not unlink session state %s: %s", p, exc
+            )
+        out_sess = sdir / "out" / safe_sid
+        if out_sess.exists():
+            shutil.rmtree(out_sess, ignore_errors=True)
         return None
 
-    # PreToolUse: Workstation WAF Gate
+    # PreToolUse: Workstation WAF Gate + optional Bash/Read compaction
     if name == "PreToolUse":
         violation = _check_waf_violation(tool, tin)
         if violation:
@@ -211,6 +264,62 @@ def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     "permissionDecisionReason": f"ToolRecall WAF: {violation}",
                 }
             }
+
+        if tool == "Bash" and _compact_enabled():
+            cmd = tin.get("command")
+            if isinstance(cmd, str) and cmd.strip() and "compact --session" not in cmd:
+                return {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "allow",
+                        "updatedInput": {**tin, "command": _build_compact_command(cmd, sid)},
+                    }
+                }
+
+        if tool == "Read" and _compact_files_enabled():
+            raw_path = tin.get("file_path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                full_path = os.path.realpath(
+                    os.path.join(cwd or ".", os.path.expanduser(raw_path.strip()))
+                )
+                out_root = os.path.realpath(str(_state_dir() / "out"))
+                if not full_path.startswith(out_root + os.sep):
+                    start_line = _pos_int(tin.get("offset"))
+                    limit = _pos_int(tin.get("limit"))
+                    end_line = (start_line or 1) + limit - 1 if limit is not None else None
+                    outline_key = f"{full_path}:{start_line}:{end_line}"
+                    already_outlined = False
+                    with _session_state(sid) as st:
+                        outlined = st.setdefault("outlined", {})
+                        if outline_key in outlined:
+                            already_outlined = True
+                            outlined.pop(outline_key, None)
+                    if not already_outlined:
+                        from toolrecall.compact import maybe_outline_file
+
+                        res_outline = maybe_outline_file(
+                            full_path,
+                            start_line=start_line,
+                            end_line=end_line,
+                            out_dir=_state_dir() / "out",
+                            session_id=sid,
+                            agent_tag="claude-code",
+                        )
+                        if res_outline is not None:
+                            outline_path, outline_lines, _tok_saved = res_outline
+                            with _session_state(sid) as st:
+                                st.setdefault("outlined", {})[outline_key] = time.time()
+                            updated = {**tin, "file_path": str(outline_path)}
+                            if "offset" in updated or "limit" in updated:
+                                updated["offset"] = 1
+                                updated["limit"] = max(50, outline_lines + 5)
+                            return {
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "allow",
+                                    "updatedInput": updated,
+                                }
+                            }
         return None
 
     # PostToolUse: Context Tracker Staleness & Drift Alerts
@@ -223,6 +332,9 @@ def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             raw_path = tin.get("file_path") or tin.get("notebook_path")
             if isinstance(raw_path, str) and raw_path:
                 full_path = os.path.realpath(os.path.join(cwd or ".", os.path.expanduser(raw_path)))
+                out_root = os.path.realpath(str(_state_dir() / "out"))
+                if full_path.startswith(out_root + os.sep):
+                    return None
                 info = _file_info(full_path)
                 if info is not None:
                     mtime, size, digest = info
@@ -291,7 +403,7 @@ def hooks_config(command: Optional[str] = None) -> Dict[str, Any]:
     h = [{"type": "command", "command": command or default_hook_command(), "timeout": 15}]
     return {
         "hooks": {
-            "PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit", "hooks": h}],
+            "PreToolUse": [{"matcher": "Bash|Read|Write|Edit|MultiEdit", "hooks": h}],
             "PostToolUse": [{"matcher": "Read|Bash|Edit|Write|MultiEdit|NotebookEdit", "hooks": h}],
             "PreCompact": [{"hooks": h}],
             "SessionStart": [{"matcher": "compact|clear", "hooks": h}],
@@ -332,6 +444,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv[:1] == ["print-config"]:
         print(json.dumps(hooks_config(argv[1] if len(argv) > 1 else None), indent=2))
         return 0
+    if argv[:1] == ["compact"]:
+        import argparse
+
+        from toolrecall.compact import run_and_compact
+
+        parser = argparse.ArgumentParser(prog="toolrecall hook claude compact")
+        parser.add_argument("--session", default="default")
+        parser.add_argument("--cmd", required=True)
+        parsed = parser.parse_args(argv[1:])
+        return run_and_compact(
+            parsed.cmd,
+            session_id=parsed.session,
+            out_dir=_state_dir() / "out",
+            agent_tag="claude-code",
+        )
 
     try:
         payload = json.load(sys.stdin)

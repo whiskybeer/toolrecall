@@ -173,6 +173,17 @@ class StorageConfigMixin:
         return bool(val)
 
     @property
+    def spill_compact(self) -> bool:
+        """Prefer ``toolrecall.compact`` semantic summaries inside spilled previews.
+
+        Env override: TOOLRECALL_SPILL_COMPACT=true
+        """
+        val = self.get("spill", "compact", default=False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+
+    @property
     def spill_max_bytes(self) -> int:
         """Byte threshold above which tool outputs spill to ``recall_cache`` (min 512)."""
         val = self.get("spill", "max_bytes", default=4096)
@@ -209,6 +220,14 @@ class StorageConfigMixin:
         if isinstance(val, (list, tuple, set, frozenset)):
             return frozenset(str(x).strip() for x in val if str(x).strip())
         return frozenset()
+
+    @property
+    def spill_file_dir(self) -> str | None:
+        """Optional directory where spilled full outputs are also saved as readable files."""
+        val = self.get("spill", "file_dir", default=None)
+        if not val or not isinstance(val, str) or not val.strip():
+            return None
+        return os.path.expanduser(val.strip())
 
     @property
     def turso_api_base(self) -> str:

@@ -64,8 +64,10 @@ ENV_MAP = {
     "TOOLRECALL_RECALL_ENABLED": ("recall", "enabled"),
     "TOOLRECALL_RECALL_TTL": ("recall", "ttl"),
     "TOOLRECALL_SPILL_ENABLED": ("spill", "enabled"),
+    "TOOLRECALL_SPILL_COMPACT": ("spill", "compact"),
     "TOOLRECALL_SPILL_MAX_BYTES": ("spill", "max_bytes"),
     "TOOLRECALL_SPILL_TTL": ("spill", "ttl"),
+    "TOOLRECALL_SPILL_FILE_DIR": ("spill", "file_dir"),
     "TOOLRECALL_DOCS_INDEX_TTL": ("docs", "index_ttl"),
     # Knowledge-index compaction (see toolrecall.docs _maybe_compact_index)
     "TOOLRECALL_DOCS_COMPACT": ("docs", "compact"),

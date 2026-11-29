@@ -49,6 +49,10 @@ class AdminHandlersMixin:
             "client_hint_policy": self.cfg.mcp_client_hint_policy,
             "recall_enabled": self.cfg.recall_enabled,
             "spill_enabled": self.cfg.spill_enabled is True,
+            "spill_compact": self.cfg.spill_compact is True,
+            "spill_file_dir": self.cfg.spill_file_dir
+            if isinstance(self.cfg.spill_file_dir, str)
+            else "",
             "failure_ledger_enabled": bool(self.cfg.get("cache", "failure_ledger", default=True)),
             "multiplex_servers": list(self.multiplexer._sessions.keys()),
             "gateway": bool(self.cfg.mcp_multiplex_gateway),
@@ -210,6 +214,7 @@ class AdminHandlersMixin:
         allowed = (
             self.cfg.spill_tools if self.cfg.spill_tools is not None else spill.DEFAULT_SPILL_TOOLS
         )
+        cfg_file_dir = self.cfg.spill_file_dir if isinstance(self.cfg.spill_file_dir, str) else None
         res = spill.spill_payload(
             content,
             tool_name=tool_name,
@@ -217,6 +222,10 @@ class AdminHandlersMixin:
             ttl=self.cfg.spill_ttl,
             allowed_tools=allowed,
             exclude_tools=self.cfg.spill_exclude_tools,
+            compact_mode=self.cfg.spill_compact is True,
+            command=str(req.get("command") or ""),
+            file_path=str(req.get("file_path") or ""),
+            file_dir=req.get("file_dir") or cfg_file_dir,
         )
         if res.get("spilled"):
             _cache_record(

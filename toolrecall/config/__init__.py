@@ -219,7 +219,9 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
             }
         ),
         "recall": frozenset({"enabled", "ttl", "summarizer"}),
-        "spill": frozenset({"enabled", "max_bytes", "ttl", "tools", "exclude_tools"}),
+        "spill": frozenset(
+            {"enabled", "compact", "max_bytes", "ttl", "tools", "exclude_tools", "file_dir"}
+        ),
         # Shared network daemon (A6). network.clients is a freeform
         # sub-table: its keys are agent names mapped to [mcp.clients]
         # policy entries (A4 machinery), validated there.

@@ -30,6 +30,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import sys
 import time
 from contextlib import contextmanager
@@ -178,6 +180,50 @@ def _check_waf_violation(tool_name: str, args: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _compact_enabled() -> bool:
+    """Opt-in run_command output compaction via TOOLRECALL_AGY_COMPACT=1."""
+    val = (os.environ.get("TOOLRECALL_AGY_COMPACT") or "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def _compact_files_enabled() -> bool:
+    """Large-file read_file outline compaction.
+
+    Controlled by TOOLRECALL_AGY_COMPACT_FILES (explicit 1/0) or inherits
+    TOOLRECALL_AGY_COMPACT when unset.
+    """
+    explicit = (os.environ.get("TOOLRECALL_AGY_COMPACT_FILES") or "").strip().lower()
+    if explicit in ("1", "true", "yes", "on"):
+        return True
+    if explicit in ("0", "false", "no", "off"):
+        return False
+    return _compact_enabled()
+
+
+def _build_compact_command(cmd: str, session_id: str) -> str:
+    """Wrap a shell command so its stdout/stderr passes through the Recall-Tier compactor.
+
+    If ``TOOLRECALL_AGY_COMPACT_RUNNER`` is set (e.g. in A/B benchmarks or dev
+    worktrees), use it directly; otherwise use the resolved hook command.
+    Also forward ``TOOLRECALL_AGY_COMPACT_THRESHOLD`` / ``TARGET`` / ``HOOK_DIR``
+    so the child shell inherits the exact hook environment.
+    """
+    runner = (os.environ.get("TOOLRECALL_AGY_COMPACT_RUNNER") or "").strip()
+    if not runner:
+        runner = _resolve_hook_command()
+    env_parts = []
+    for k in (
+        "TOOLRECALL_AGY_COMPACT_THRESHOLD",
+        "TOOLRECALL_AGY_COMPACT_TARGET",
+        "TOOLRECALL_AGY_HOOK_DIR",
+    ):
+        v = os.environ.get(k)
+        if v:
+            env_parts.append(f"{k}={shlex.quote(v)}")
+    prefix = (" ".join(env_parts) + " ") if env_parts else ""
+    return f"{prefix}{runner} compact --session {shlex.quote(session_id)} --cmd {shlex.quote(cmd)}"
+
+
 def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Primary Antigravity hook event dispatcher.
 
@@ -199,15 +245,19 @@ def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     # Reset state on session startup
     if event_name == "SessionStart":
         sdir = _state_dir()
-        p = sdir / f"{_safe_session(session_id)}.json"
+        safe_sid = _safe_session(session_id)
+        p = sdir / f"{safe_sid}.json"
         try:
             if p.exists():
                 p.unlink()
         except OSError:
             pass
+        out_sess = sdir / "out" / safe_sid
+        if out_sess.exists():
+            shutil.rmtree(out_sess, ignore_errors=True)
         return {}
 
-    # PreToolUse: Workstation WAF Gate
+    # PreToolUse: Workstation WAF Gate + optional run_command compaction overwrite
     if event_name == "PreToolUse":
         tool_call = event.get("toolCall") or event.get("tool_call") or {}
         tool_name = tool_call.get("name") or event.get("tool_name") or ""
@@ -219,6 +269,65 @@ def handle(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "decision": "deny",
                 "reason": f"ToolRecall WAF: {violation}",
             }
+
+        if (
+            tool_name == "run_command"
+            and _compact_enabled()
+            and not args.get("IsDaemon")
+            and isinstance(args.get("CommandLine"), str)
+            and args["CommandLine"].strip()
+            and "hook antigravity compact" not in args["CommandLine"]
+        ):
+            return {
+                "decision": "allow",
+                "overwrite": {
+                    "CommandLine": _build_compact_command(args["CommandLine"], session_id),
+                },
+            }
+
+        if tool_name == "read_file" and _compact_files_enabled():
+            raw_path = args.get("Path") or args.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                clean_path = raw_path.strip().strip("'\"")
+                full_path = os.path.realpath(os.path.join(cwd, os.path.expanduser(clean_path)))
+                out_root = os.path.realpath(str(_state_dir() / "out"))
+                # Never outline our own saved output/outline files
+                if not full_path.startswith(out_root + os.sep):
+                    start_line = args.get("StartLine")
+                    end_line = args.get("EndLine")
+                    outline_key = f"{full_path}:{start_line}:{end_line}"
+                    already_outlined = False
+                    with _session_state(session_id) as st:
+                        outlined = st.setdefault("outlined", {})
+                        if outline_key in outlined:
+                            already_outlined = True
+                            # Consume the bypass so a later repeat can outline again if needed
+                            outlined.pop(outline_key, None)
+                    if not already_outlined:
+                        from toolrecall.adapters.antigravity_compact import maybe_outline_file
+
+                        res_outline = maybe_outline_file(
+                            full_path,
+                            start_line=start_line,
+                            end_line=end_line,
+                            out_dir=_state_dir() / "out",
+                            session_id=session_id,
+                        )
+                        if res_outline is not None:
+                            outline_path, outline_lines, _tok_saved = res_outline
+                            with _session_state(session_id) as st:
+                                st.setdefault("outlined", {})[outline_key] = time.time()
+                            overwrite_args: Dict[str, Any] = {"Path": str(outline_path)}
+                            if "StartLine" in args or "EndLine" in args:
+                                overwrite_args["StartLine"] = 1
+                                overwrite_args["EndLine"] = max(50, outline_lines + 5)
+                            if "ByteOffset" in args:
+                                overwrite_args["ByteOffset"] = 0
+                            return {
+                                "decision": "allow",
+                                "overwrite": overwrite_args,
+                            }
+
         return {"decision": "allow"}
 
     # PostToolUse: Context Tracker Staleness & Drift Alerts
@@ -353,6 +462,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg = hooks_config(command=cmd_arg)
         print(json.dumps(cfg, indent=2))
         return 0
+
+    if args and args[0] == "compact":
+        import argparse
+
+        from toolrecall.adapters.antigravity_compact import run_and_compact
+
+        parser = argparse.ArgumentParser(prog="toolrecall hook antigravity compact")
+        parser.add_argument("--session", default="default")
+        parser.add_argument("--cmd", required=True)
+        parsed = parser.parse_args(args[1:])
+        return run_and_compact(
+            parsed.cmd,
+            session_id=parsed.session,
+            out_dir=_state_dir() / "out",
+        )
 
     try:
         raw_in = sys.stdin.read()

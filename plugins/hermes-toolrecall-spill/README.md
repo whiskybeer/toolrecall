@@ -17,7 +17,15 @@ cp plugins/hermes-toolrecall-spill/plugin.yaml ~/.hermes/plugins/toolrecall-spil
 cp plugins/hermes-toolrecall-spill/__init__.py ~/.hermes/plugins/toolrecall-spill/__init__.py
 ```
 
-2. Enable `[spill]` in `~/.config/toolrecall/toolrecall.toml`:
+2. Enable `toolrecall-spill` in `~/.hermes/config.yaml` (and make sure `toolrecall` MCP exposes `recall_get` without `--multiplexer-only` if you want lossless page-ins):
+
+```yaml
+plugins:
+  enabled:
+    - toolrecall-spill
+```
+
+3. Enable `[spill]` in `~/.config/toolrecall/toolrecall.toml`:
 
 ```toml
 [spill]
@@ -26,7 +34,7 @@ max_bytes = 4096
 ttl = 86400
 ```
 
-3. Restart the ToolRecall daemon (so it loads `[spill]`) and start a new Hermes
+4. Restart the ToolRecall daemon (so it loads `[spill]`) and start a new Hermes
    session.
 
 ## Safety & Fail-Open Guarantees

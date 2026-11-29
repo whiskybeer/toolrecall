@@ -1,0 +1,8 @@
+name: hermes-working-set
+version: 1.0.0
+description: >-
+  ToolRecall Working Set — lossless, cache-aware context eviction. Clean file
+  bodies leave the request as pointers (never summaries), batched so each cut
+  pays for the prefix invalidation it causes. Inert unless enabled in config.
+author: Robin Schultka
+kind: context_engine

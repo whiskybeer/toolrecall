@@ -172,6 +172,13 @@ def _on_transform_tool_result(
             "content": result,
             "agent_id": f"hermes:{session_id}" if session_id else None,
         }
+        if isinstance(args, dict):
+            cmd_arg = args.get("command") or args.get("cmd")
+            path_arg = args.get("path") or args.get("file_path")
+            if isinstance(cmd_arg, str) and cmd_arg:
+                payload["command"] = cmd_arg
+            if isinstance(path_arg, str) and path_arg:
+                payload["file_path"] = path_arg
         reply = _dispatch_spill(payload)
         if (
             isinstance(reply, dict)

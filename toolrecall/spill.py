@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from pathlib import Path
 from typing import Any, Callable
 
 from toolrecall import recall
@@ -78,14 +80,34 @@ def _truncate_utf8_suffix(text: str, budget_bytes: int) -> str:
     return raw[-budget_bytes:].decode("utf-8", errors="ignore")
 
 
+def _write_spill_file(
+    file_dir: Path | str | None,
+    *,
+    tool_name: str,
+    node_id: str,
+    content: str,
+) -> Path | None:
+    """Persist verbatim spilled body to a readable file when ``file_dir`` is configured."""
+    if not file_dir:
+        return None
+    base = Path(file_dir).expanduser()
+    base.mkdir(parents=True, exist_ok=True)
+    safe_tool = "".join(c if (c.isalnum() or c in "-_") else "_" for c in (tool_name or "tool"))
+    out_file = base / f"{safe_tool}_{node_id}.txt"
+    if not out_file.exists():
+        out_file.write_text(content, encoding="utf-8", errors="replace")
+    return out_file
+
+
 def build_preview(
     content: str,
     *,
     node_id: str,
     tool_name: str,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    saved_path: Path | None = None,
 ) -> str:
-    """Build a bounded head+tail preview with a lossless ``recall_get`` pointer."""
+    """Build a bounded head+tail preview with a lossless ``recall_get`` or ``read_file`` pointer."""
     total_bytes = _utf8_bytes(content)
     lines = content.splitlines()
     total_lines = len(lines)
@@ -98,11 +120,17 @@ def build_preview(
 
     if total_lines > 1:
         # Reserve ~45% head, ~45% tail after header + omission marker.
-        probe_hint = (
-            f"... [omitted ~{total_bytes:,} bytes — call "
-            f'recall_get(node_id="{node_id}", start_line=1, end_line={total_lines}) '
-            f'or recall_get(node_id="{node_id}", query="...")] ...'
-        )
+        if saved_path is not None:
+            probe_hint = (
+                f"... [omitted ~{total_bytes:,} bytes — full output saved to {saved_path}; "
+                f'use read_file(path="{saved_path}", offset=1, limit={total_lines})] ...'
+            )
+        else:
+            probe_hint = (
+                f"... [omitted ~{total_bytes:,} bytes — call "
+                f'recall_get(node_id="{node_id}", start_line=1, end_line={total_lines}) '
+                f'or recall_get(node_id="{node_id}", query="...")] ...'
+            )
         overhead = _utf8_bytes(header) + _utf8_bytes(probe_hint) + 8
         avail = max(0, budget - overhead)
         head_budget = min(int(budget * 0.45), avail // 2)
@@ -137,19 +165,33 @@ def build_preview(
         omit_start = min(total_lines, head_count + 1)
         omit_end = max(omit_start, total_lines - len(tail_lines))
         omitted_bytes = max(0, total_bytes - head_used - tail_used)
+        suggest_limit = min(200, max(1, omit_end - omit_start + 1))
         suggest_end = min(total_lines, omit_start + 199)
-        middle = (
-            f"... [omitted ~{omitted_bytes:,} bytes (lines {omit_start}-{omit_end}) — "
-            f'call recall_get(node_id="{node_id}", start_line={omit_start}, '
-            f'end_line={suggest_end}) or recall_get(node_id="{node_id}", query="...")] ...'
-        )
+        if saved_path is not None:
+            middle = (
+                f"... [omitted ~{omitted_bytes:,} bytes (lines {omit_start}-{omit_end}) — "
+                f'full output saved to {saved_path}; use read_file(path="{saved_path}", '
+                f"offset={omit_start}, limit={suggest_limit})] ..."
+            )
+        else:
+            middle = (
+                f"... [omitted ~{omitted_bytes:,} bytes (lines {omit_start}-{omit_end}) — "
+                f'call recall_get(node_id="{node_id}", start_line={omit_start}, '
+                f'end_line={suggest_end}) or recall_get(node_id="{node_id}", query="...")] ...'
+            )
         parts = [header, "\n".join(head_lines), middle, "\n".join(tail_lines)]
         return "\n\n".join(p for p in parts if p)
 
-    middle = (
-        f'... [omitted middle — call recall_get(node_id="{node_id}", '
-        f'start_line=1, end_line=1) or recall_get(node_id="{node_id}", query="...")] ...'
-    )
+    if saved_path is not None:
+        middle = (
+            f"... [omitted middle — full output saved to {saved_path}; "
+            f'use read_file(path="{saved_path}", offset=1, limit=200)] ...'
+        )
+    else:
+        middle = (
+            f'... [omitted middle — call recall_get(node_id="{node_id}", '
+            f'start_line=1, end_line=1) or recall_get(node_id="{node_id}", query="...")] ...'
+        )
     overhead = _utf8_bytes(header) + _utf8_bytes(middle) + 8
     avail = max(0, budget - overhead)
     head_budget = min(int(budget * 0.45), avail // 2)
@@ -187,6 +229,74 @@ def _find_bulky_json_field(content: str, max_bytes: int) -> tuple[dict[str, Any]
     return obj, best_key, best_text
 
 
+def _build_compact_preview(
+    content: str,
+    *,
+    node_id: str,
+    tool_name: str,
+    max_bytes: int,
+    command: str = "",
+    file_path: str = "",
+    saved_path: Path | None = None,
+) -> str | None:
+    """Build a bounded progressive-disclosure preview using ``toolrecall.compact``."""
+    from toolrecall import compact as _compact
+
+    total_bytes = _utf8_bytes(content)
+    lines = content.splitlines()
+    total_lines = len(lines)
+    budget = max(512, int(max_bytes))
+
+    header = (
+        f"{SPILL_MARKER} {tool_name} compacted+spilled "
+        f"({total_bytes:,} bytes, {total_lines:,} lines, node_id={node_id})"
+    )
+    if saved_path is not None:
+        footer = (
+            f'Full output saved to {saved_path} — use read_file(path="{saved_path}", '
+            f"offset=1, limit={min(total_lines, 200)}) to inspect specific lines"
+        )
+    else:
+        footer = (
+            f'[recall_get pointer: call recall_get(node_id="{node_id}", '
+            f"start_line=1, end_line={min(total_lines, 200)}) or "
+            f'recall_get(node_id="{node_id}", query="...") for verbatim body]'
+        )
+    body_budget = budget - _utf8_bytes(header) - _utf8_bytes(footer) - 8
+    if body_budget < 400:
+        return None
+
+    body = ""
+    if tool_name in ("read_file", "mcp__toolrecall__read_file"):
+        outline = _compact.build_file_outline(
+            file_path or "file.txt",
+            lines,
+            budget=min(body_budget, 3200),
+        )
+        if outline:
+            body = outline
+    else:
+        threshold_arg = min(budget, max(1, len(content) - 1))
+        compacted_text, _, _ = _compact.compact_output(
+            command or tool_name,
+            content,
+            threshold=threshold_arg,
+            target_chars=min(2400, body_budget),
+            out_dir=None,
+        )
+        if len(compacted_text) < len(content):
+            body = compacted_text.rstrip()
+
+    if not body:
+        return None
+
+    candidate = f"{header}\n\n{body}\n\n{footer}"
+    cand_bytes = _utf8_bytes(candidate)
+    if cand_bytes > budget or cand_bytes >= total_bytes:
+        return None
+    return candidate
+
+
 def spill_payload(
     content: str,
     *,
@@ -196,6 +306,10 @@ def spill_payload(
     allowed_tools: frozenset[str] | None = None,
     exclude_tools: frozenset[str] = frozenset(),
     store_fn: Callable[..., str] | None = None,
+    compact_mode: bool = False,
+    command: str = "",
+    file_path: str = "",
+    file_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Persist an oversized tool output in ``recall_cache`` and return a bounded preview."""
     if not isinstance(content, str) or not content:
@@ -206,6 +320,11 @@ def spill_payload(
         return {"spilled": False, "reason": "excluded_tool"}
     if allowed_tools is not None and tool_name not in allowed_tools:
         return {"spilled": False, "reason": "tool_not_allowed"}
+    if file_dir and file_path:
+        real_dir = os.path.realpath(os.path.expanduser(str(file_dir)))
+        real_fp = os.path.realpath(os.path.expanduser(str(file_path)))
+        if real_fp == real_dir or real_fp.startswith(real_dir + os.sep):
+            return {"spilled": False, "reason": "spill_file_read"}
 
     original_bytes = _utf8_bytes(content)
     limit = max(512, int(max_bytes))
@@ -214,6 +333,33 @@ def spill_payload(
 
     persist = store_fn or recall.store
     content_type = _TOOL_CONTENT_TYPES.get(tool_name, "other")
+
+    def _render_preview(raw_text: str, nid_val: str) -> tuple[str, Path | None]:
+        saved_p = _write_spill_file(
+            file_dir, tool_name=tool_name, node_id=nid_val, content=raw_text
+        )
+        if compact_mode:
+            compacted = _build_compact_preview(
+                raw_text,
+                node_id=nid_val,
+                tool_name=tool_name,
+                max_bytes=limit,
+                command=command,
+                file_path=file_path,
+                saved_path=saved_p,
+            )
+            if compacted is not None:
+                return compacted, saved_p
+        return (
+            build_preview(
+                raw_text,
+                node_id=nid_val,
+                tool_name=tool_name,
+                max_bytes=limit,
+                saved_path=saved_p,
+            ),
+            saved_p,
+        )
 
     json_match = _find_bulky_json_field(content, limit)
     if json_match is not None:
@@ -228,10 +374,11 @@ def spill_payload(
             summary=f"{tool_name}.{field_key} ({_utf8_bytes(field_text):,} bytes)",
             ttl=ttl,
         )
-        obj[field_key] = build_preview(
-            field_text, node_id=nid, tool_name=tool_name, max_bytes=limit
-        )
+        preview_field, saved_p = _render_preview(field_text, nid)
+        obj[field_key] = preview_field
         obj["toolrecall_spill_node_id"] = nid
+        if saved_p is not None:
+            obj["toolrecall_spill_path"] = str(saved_p)
         preview_out = json.dumps(obj, ensure_ascii=False)
     else:
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -244,14 +391,14 @@ def spill_payload(
             summary=f"{tool_name} ({original_bytes:,} bytes)",
             ttl=ttl,
         )
-        preview_out = build_preview(content, node_id=nid, tool_name=tool_name, max_bytes=limit)
+        preview_out, saved_p = _render_preview(content, nid)
 
     preview_bytes = _utf8_bytes(preview_out)
     if preview_bytes >= original_bytes:
         return {"spilled": False, "reason": "preview_not_smaller"}
 
     saved_tokens = max(0, _estimate_tokens(content) - _estimate_tokens(preview_out))
-    return {
+    out_dict: dict[str, Any] = {
         "spilled": True,
         "node_id": nid,
         "preview": preview_out,
@@ -260,3 +407,6 @@ def spill_payload(
         "preview_bytes": preview_bytes,
         "saved_tokens": saved_tokens,
     }
+    if saved_p is not None:
+        out_dict["file_path"] = str(saved_p)
+    return out_dict

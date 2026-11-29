@@ -82,6 +82,7 @@ enabled = false
 # OFF by default — zero change to tool outputs until enabled.
 [spill]
 enabled = false
+compact = false
 max_bytes = 4096
 ttl = 86400
 
