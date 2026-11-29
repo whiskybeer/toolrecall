@@ -85,3 +85,47 @@ Run on 2026-11-23 across **Claude Code (`sonnet`)**, **Antigravity (`gemini-4-hy
   - On **Hermes**, `toolrecall-spill` compaction caused extra `read_file` turns (`337` vs `198`), doubling output tokens and driving cost from `$0.2233` to `$0.5780` (`18/20`, `1` timeout). Fresh sessions were cheapest (`$0.1651`, `20/20`) while `continuous_isolation` was fastest (`2054.1s`, `20/20`, `$0.3203`).
   - On **Claude Code (`sonnet`)**, long 20-issue continuous runs improved with compaction (`17/20`, `$1.6931`) and isolation (`18/20`, `0` timeouts, `$1.9551`).
 - See [COMPACTION_AND_ISOLATION.md](COMPACTION_AND_ISOLATION.md) for the ON/OFF decision guide and targeted opt-in use cases.
+
+---
+
+## 5. 40-Issue Continuous SWE-bench Lite Crossover Results
+
+Run on 2026-11-26 (`bench/commit0-crossover`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/` (`continuous_baseline` vs `continuous_compact` with native agent auto-compaction ON). For Hermes (`deepseek/deepseek-v4.1-flash-1017`), the spill threshold was raised from `4 KB` to `16 KB` (`--hermes-spill-max-bytes 16384`) alongside `--hermes-dedup`.
+
+### Summary Table
+
+| Agent | Arm | Pass | Cost (`$`) | vs Baseline | Prompt Tok | vs Baseline | Turns | Max PT | Native Comp | Compacted | Dedup Tok | Solve Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Claude** (`sonnet`) | `continuous_baseline` | **34/40** | `$3.6493` *(1)* | `+0.0%` | `18,989,769` | `+0.0%` | `205` | `198,465` | `0` | `0` | `0` | `2328.6s` |
+| | `continuous_compact` | 33/40 | **`$3.1270`** *(1)* | **`+14.3%`** | `18,206,312` | `+4.1%` | `189` | `176,526` | `0` | `4` | `0` | `2634.9s` |
+| **Hermes** (`deepseek-v4.1-flash`) | `continuous_baseline` | **40/40** | `$0.8593` | `+0.0%` | `79,655,904` | `+0.0%` | `402` | `349,582` | `0` | `0` | `0` | `4100.2s` |
+| | `continuous_compact` (`16KB`) | **40/40** | **`$0.7650`** | **`+11.0%`** | `68,950,646` | `+13.4%` | `378` | `348,359` | `0` | `2` | `0` | `4210.1s` |
+
+*(1) Claude JSONL API-equivalent list-rate estimates: `$8.2814` baseline vs `$7.0204` (`+15.2%`) ToolRecall (`cache_read_ratio`: `99.11%` vs `99.08%`).*
+
+### Crossover Curves (Turn Buckets)
+
+- **Claude Code (`sonnet`) — Sustained cost crossover: Turn `107`**
+
+| Turn Bucket | Baseline Cum `$` | ToolRecall Cum `$` | Delta (`$`) | Savings % |
+|---|---:|---:|---:|---:|
+| `1-50` | `$0.4548` | `$0.4404` | `-$0.0144` | `+3.2%` |
+| `51-100` | `$1.1731` | `$1.1477` | `-$0.0254` | `+2.2%` |
+| `101-150` | `$2.1842` | `$2.1541` | `-$0.0300` | `+1.4%` |
+| `151-200` | `$3.4992` | `$3.1270` | `-$0.3722` | `+10.6%` |
+| `201+` | `$3.6493` | `$3.1270` | `-$0.5223` | **`+14.3%`** |
+
+- **Hermes (`deepseek/deepseek-v4.1-flash-1017`, `16 KB` threshold) — Sustained cost crossover: Turn `82`**
+
+| Turn Bucket | Baseline Cum `$` | ToolRecall Cum `$` | Delta (`$`) | Savings % |
+|---|---:|---:|---:|---:|
+| `1-50` | `$0.0290` | `$0.0319` | `+$0.0029` | `-10.0%` |
+| `51-100` | `$0.0828` | `$0.0805` | `-$0.0023` | `+2.8%` |
+| `101-150` | `$0.1566` | `$0.1509` | `-$0.0056` | `+3.6%` |
+| `151-200` | `$0.2526` | `$0.2463` | `-$0.0062` | `+2.5%` |
+| `201+` | `$0.8593` | `$0.7650` | `-$0.0943` | **`+11.0%`** |
+
+### Honest Conclusions from the 40-Issue Run
+1. **Raising Hermes's spill threshold (`4 KB → 16 KB`) reversed the regression:** On 20 issues at `4 KB`, `36` spills forced extra `read_file` turns (`337` vs `198`, `$0.5780` vs `$0.2233`, `18/20`). At `16 KB` across 40 issues, only `2` giant payloads spilled, Hermes took **fewer** turns (`378` vs `402`), held **`40/40` (`100%`)**, and saved **`+11.0%` billed cost** (`$0.7650` vs `$0.8593`, **`+13.4%` fewer prompt tokens**), crossing over at **Turn `82`**.
+2. **Claude Code stayed cheaper after Turn 107:** Compaction cut cumulative billed cost by **`+14.3%`** (`$3.1270` vs `$3.6493`, `189` vs `205` turns, `max_pt` `176.5k` vs `198.5k`), with `33/40` passed vs `34/40` baseline.
+3. **Mechanisms observed honestly:** Even at 40 issues (`378–402` Hermes turns / `189–205` Claude turns, peak prompts `198k–350k`), neither baseline triggered a native compaction (`native_comp = 0`), and `dedup_tokens` on Hermes was `0` (distinct Django tickets rarely repeat unchanged `>= 800`-char blocks across issues). The cost gains came from avoiding the `4 KB` re-read penalty while trimming oversized payloads (`2` Hermes spills `> 16 KB`, `4` Claude compactions) so total turns and prompt growth stayed lower.

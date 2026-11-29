@@ -430,3 +430,88 @@ def test_cleanup_arm_repos_preserves_logs_and_removes_repos(tmp_path: Path):
     assert not (arm_dir / "repos").exists()
     assert (arm_dir / "claude_settings.json").is_file()
     assert (out_dir / "summary.md").is_file()
+
+
+def test_hermes_dedup_threshold_and_crossover_svg_dry_run(tmp_path: Path):
+    sprint_root = tmp_path / "repos"
+    sprint_root.mkdir()
+    h_base = sprint.prepare_sprint_arm_env(
+        "hermes",
+        "continuous_baseline",
+        tmp_path / "hb",
+        sprint_root,
+        [],
+        proxy_port=19201,
+        hermes_spill_max_bytes=16384,
+        hermes_dedup=True,
+    )
+    assert h_base["daemon_env"]["TOOLRECALL_FORWARD_DEDUP"] == "false"
+    assert h_base["daemon_env"]["TOOLRECALL_STABILIZE_PREFIX"] == "false"
+
+    h_tr = sprint.prepare_sprint_arm_env(
+        "hermes",
+        "continuous_compact",
+        tmp_path / "ht",
+        sprint_root,
+        [],
+        proxy_port=19202,
+        hermes_spill_max_bytes=16384,
+        hermes_dedup=True,
+    )
+    assert h_tr["env"]["TOOLRECALL_SPILL_MAX_BYTES"] == "16384"
+    assert h_tr["env"]["TOOLRECALL_SPILL_MIN_BYTES"] == "16384"
+    assert h_tr["daemon_env"]["TOOLRECALL_FORWARD_DEDUP"] == "true"
+    assert h_tr["daemon_env"]["TOOLRECALL_DEDUP_PROTECT_LAST"] == "0"
+    assert h_tr["daemon_env"]["TOOLRECALL_DEDUP_NORMALIZE"] == "1"
+    assert h_tr["daemon_env"]["TOOLRECALL_CANONICALIZE_DEFAULT"] == "hermes"
+    toml_txt = Path(h_tr["toolrecall_config"]).read_text(encoding="utf-8")
+    assert "max_bytes = 16384" in toml_txt
+    assert "dedup = true" in toml_txt
+
+    swe_dir = tmp_path / "swe_dj"
+    repo_dir = swe_dir / "django"
+    repo_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.invalid"], cwd=str(repo_dir), check=True
+    )
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo_dir), check=True)
+    (repo_dir / "m.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "m.py"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_dir), check=True)
+    sha = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True
+    ).strip()
+    inst = swe_dir / "inst" / "django__django-90004"
+    inst.mkdir(parents=True)
+    (inst / "base_commit").write_text(sha + "\n", encoding="utf-8")
+    (inst / "problem_statement").write_text("Fix", encoding="utf-8")
+    (inst / "labels.json").write_text('{"f2p": ["t"], "p2p": []}', encoding="utf-8")
+    (swe_dir / "grade_dj.py").write_text("print('f2p=0 p2p=0')\n", encoding="utf-8")
+
+    out_dir = tmp_path / "xover_out"
+    rc = sprint.main(
+        [
+            "--agents",
+            "hermes,claude",
+            "--arms",
+            "continuous_baseline,continuous_compact",
+            "--issues",
+            "1",
+            "--dry-run",
+            "--hermes-spill-max-bytes",
+            "16384",
+            "--hermes-dedup",
+            "--swe-dir",
+            str(swe_dir),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "turns_hermes_continuous_baseline.jsonl").is_file()
+    assert (out_dir / "turns_hermes_continuous_compact.jsonl").is_file()
+    assert (out_dir / "crossover_hermes.svg").is_file()
+    assert (out_dir / "crossover_claude.svg").is_file()
+    summary = (out_dir / "summary.md").read_text(encoding="utf-8")
+    assert "Sustained cost crossover" in summary

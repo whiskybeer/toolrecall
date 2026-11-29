@@ -36,6 +36,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from bench import ab_antigravity_swebench as agy_ab  # noqa: E402
+from bench import ab_commit0_crossover as c0  # noqa: E402
 from bench import ab_factorial_all as fac  # noqa: E402
 from bench import ab_isolation_spill as base_ab  # noqa: E402
 from toolrecall.adapters import antigravity_hooks, claude_code  # noqa: E402
@@ -348,6 +349,8 @@ def prepare_sprint_arm_env(
     proxy_port: int | None = None,
     socket_path: Path | str | None = None,
     model: str | None = None,
+    hermes_spill_max_bytes: int = 4096,
+    hermes_dedup: bool = False,
 ) -> dict[str, Any]:
     """Create isolated per-arm configs, hook files, and env vars for ``agent`` & ``arm``."""
     if agent not in AGENTS:
@@ -422,6 +425,8 @@ def prepare_sprint_arm_env(
         log_file = tr_data / "toolrecall.log"
         state_db = agent_home / "state.db"
         toml_path = tr_cfg_dir / "toolrecall.toml"
+        dedup_enabled = bool(hermes_dedup and compact_on)
+        spill_bytes = max(512, int(hermes_spill_max_bytes))
         base_ab._write_text(
             toml_path,
             "\n".join(
@@ -434,7 +439,11 @@ def prepare_sprint_arm_env(
                     "",
                     "[forward_proxy]",
                     f"port = {port}",
-                    "dedup = false",
+                    f"dedup = {'true' if dedup_enabled else 'false'}",
+                    'canonicalize_default = "hermes"'
+                    if dedup_enabled
+                    else 'canonicalize_default = ""',
+                    f"stabilize_prefix = {'true' if dedup_enabled else 'false'}",
                     "",
                     "[update]",
                     "enabled = false",
@@ -442,7 +451,7 @@ def prepare_sprint_arm_env(
                     "[spill]",
                     f"enabled = {'true' if compact_on else 'false'}",
                     f"compact = {'true' if compact_on else 'false'}",
-                    "max_bytes = 4096",
+                    f"max_bytes = {spill_bytes}",
                     "ttl = 86400",
                     f"file_dir = {json.dumps(str(compact_out))}",
                     "",
@@ -464,13 +473,25 @@ def prepare_sprint_arm_env(
             "TOOLRECALL_LOG_FILE": str(log_file),
             "TOOLRECALL_SPILL_ENABLED": "true" if compact_on else "false",
             "TOOLRECALL_SPILL_COMPACT": "true" if compact_on else "false",
+            "TOOLRECALL_SPILL_MAX_BYTES": str(spill_bytes),
+            "TOOLRECALL_SPILL_MIN_BYTES": str(spill_bytes),
             "TOOLRECALL_SPILL_FILE_DIR": str(compact_out),
             "TOOLRECALL_NO_AUTOSTART": "1",
             "TOOLRECALL_UPDATE_CHECK": "0",
             "TOOLRECALL_HERMETIC": "1",
             "TOOLRECALL_SHIM_DISABLE": "1",
         }
-        daemon_env = {**env, "HOME": str(tr_home), "PYTHONPATH": str(REPO_ROOT)}
+        daemon_env = {
+            **env,
+            "HOME": str(tr_home),
+            "PYTHONPATH": str(REPO_ROOT),
+            "TOOLRECALL_FORWARD_DEDUP": "true" if dedup_enabled else "false",
+            "TOOLRECALL_DEDUP_PROTECT_LAST": "0",
+            "TOOLRECALL_DEDUP_MIN_CHARS": "800",
+            "TOOLRECALL_DEDUP_NORMALIZE": "1" if dedup_enabled else "0",
+            "TOOLRECALL_STABILIZE_PREFIX": "true" if dedup_enabled else "false",
+            "TOOLRECALL_CANONICALIZE_DEFAULT": "hermes" if dedup_enabled else "",
+        }
         base_ab.assert_hermetic_isolation(env, port)
         base_ab.assert_hermetic_isolation(daemon_env, port)
         return {
@@ -733,6 +754,7 @@ def _run_hermes_sprint_live(
                 logging.getLogger(__name__).debug("hermes gateway stop failed: %s", exc)
 
     usage = base_ab.parse_proxy_usage_csv(Path(arm_ctx["proxy_usage_csv"]))
+    turn_series = c0.extract_hermes_turn_series(Path(arm_ctx["proxy_usage_csv"]))
     db_m = base_ab.read_state_db_metrics(Path(arm_ctx["state_db"]))
     spilled, _ = base_ab.read_spill_db_metrics(Path(arm_ctx["cache_db"]))
     prompt_tok = int(usage["prompt_tokens"])
@@ -740,6 +762,8 @@ def _run_hermes_sprint_live(
     out_tok = int(usage.get("output_tokens") or 0)
     fresh_tok = max(0, prompt_tok - cache_read_tok)
     weighted_tok = round(fresh_tok + 0.1 * cache_read_tok + 4.0 * out_tok, 2)
+    max_pt = max((int(t["prompt_tokens"]) for t in turn_series), default=0)
+    dedup_tok = sum(int(t.get("dedup_tokens") or 0) for t in turn_series)
     return {
         "bootstrap_s": bootstrap_s,
         "per_issue_wall_s": per_issue_wall_s,
@@ -748,15 +772,18 @@ def _run_hermes_sprint_live(
         "timeouts": timeouts,
         "cost_usd": float(usage["cost_usd"]),
         "prompt_tokens": prompt_tok,
+        "max_prompt_tokens": max_pt,
         "cache_read_tokens": cache_read_tok,
         "fresh_input_tokens": fresh_tok,
         "output_tokens": out_tok,
         "weighted_tokens": weighted_tok,
         "cache_read_ratio": float(usage["cache_read_ratio"]),
-        "turns": int(db_m["turns"]),
+        "turns": len(turn_series) if turn_series else int(db_m["turns"]),
         "compactions": int(db_m["compactions"]),
         "subagent_calls": int(db_m["delegate_task_calls"]),
         "compacted_count": spilled,
+        "dedup_tokens": dedup_tok,
+        "_turn_series": turn_series,
     }
 
 
@@ -997,6 +1024,13 @@ def _run_claude_sprint_live(
 
     total_cost = sum(cost_by_session.values())
     jsonl_m = _read_claude_session_jsonl_metrics(sprint_root, seen_session_ids)
+    turn_series, _ = c0.extract_claude_turn_series(
+        sprint_root,
+        seen_session_ids,
+        total_cost_usd=total_cost,
+    )
+    jsonl_api_est_usd = round(sum(float(t.get("raw_api_est_usd") or 0.0) for t in turn_series), 6)
+    max_pt = max((int(t["prompt_tokens"]) for t in turn_series), default=0)
     comp_count, _ = _count_files_and_bytes(out_root)
     compacted_count = max(len(compacted_files_seen), comp_count)
     ratio = (total_cr / total_inp) if total_inp > 0 else 0.0
@@ -1007,20 +1041,24 @@ def _run_claude_sprint_live(
         "total_wall_s": round(sum(per_issue_wall_s), 3),
         "timeouts": timeouts,
         "cost_usd": round(total_cost, 6),
+        "jsonl_api_est_usd": jsonl_api_est_usd,
         "prompt_tokens": total_inp,
+        "max_prompt_tokens": max_pt,
         "cache_read_tokens": total_cr,
         "fresh_input_tokens": total_fresh,
         "output_tokens": total_out,
         "weighted_tokens": round(total_weighted, 2),
         "cache_read_ratio": round(ratio, 4),
-        "turns": total_turns,
+        "turns": len(turn_series) if turn_series else total_turns,
         "compactions": int(jsonl_m["compactions"]),
         "subagent_calls": int(jsonl_m["subagent_calls"]),
         "compacted_count": compacted_count,
+        "dedup_tokens": 0,
         "jsonl_prompt_tokens": int(jsonl_m["jsonl_prompt_tokens"]),
         "jsonl_fresh_input_tokens": int(jsonl_m["jsonl_fresh_input_tokens"]),
         "jsonl_cache_read_tokens": int(jsonl_m["jsonl_cache_read_tokens"]),
         "jsonl_output_tokens": int(jsonl_m["jsonl_output_tokens"]),
+        "_turn_series": turn_series,
     }
 
 
@@ -1097,6 +1135,10 @@ def _synthetic_dry_run_telemetry(agent: str, arm: str, n_issues: int) -> dict[st
         "compactions": cmp_ev,
         "subagent_calls": sub_cnt,
         "compacted_count": comp_cnt,
+        "max_prompt_tokens": int(pt // max(1, int(20 * scale))),
+        "dedup_tokens": int(260_000 * scale)
+        if (agent == "hermes" and arm in ("continuous_compact", "continuous_isolation"))
+        else 0,
     }
 
 
@@ -1165,8 +1207,9 @@ def _write_sprint_checkpoint(
     dry_run: bool,
     cumulative_cost: float,
     halted_reason: str | None,
+    turns_by_key: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]] | None = None,
 ) -> tuple[Path, Path]:
-    """Recompute relative deltas and flush results.jsonl + summary.md incrementally."""
+    """Recompute relative deltas and flush results.jsonl, summary.md, and crossover SVGs."""
     _annotate_deltas(records)
 
     jsonl_path = out_path / "results.jsonl"
@@ -1198,8 +1241,8 @@ def _write_sprint_checkpoint(
             [
                 f"## Agent: `{ag}`",
                 "",
-                "| Arm | Pass | Cost / Weighted | vs Cont Base | vs 5-Sess | Prompt Tok | vs Cont | vs 5-Sess | Solve Wall (s) | Boot (s) | Compacted | Subagents |",
-                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+                "| Arm | Pass | Cost / Weighted | vs Cont Base | vs 5-Sess | Prompt Tok | vs Cont | vs 5-Sess | Turns | Max PT | Native Comp | Compacted | Dedup Tok | Solve Wall (s) | Boot (s) | Subagents |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for r in ag_rows:
@@ -1212,10 +1255,52 @@ def _write_sprint_checkpoint(
                 f"| `{r['arm']}` | {r['passed_issues']}/{r['total_issues']} | {cost_disp} | "
                 f"{r['delta_vs_continuous_pct']:+.1f}% | {r['delta_vs_separate_pct']:+.1f}% | "
                 f"{r['prompt_tokens']:,} | {r['tok_vs_continuous_pct']:+.1f}% | "
-                f"{r['tok_vs_separate_pct']:+.1f}% | {r['solve_wall_s']:.1f}s | "
-                f"{r['bootstrap_s']:.1f}s | {r['compacted_count']} | {r['subagent_calls']} |"
+                f"{r['tok_vs_separate_pct']:+.1f}% | {int(r.get('turns') or 0)} | "
+                f"{int(r.get('max_prompt_tokens') or 0):,} | {int(r.get('compactions') or 0)} | "
+                f"{r['compacted_count']} | {int(r.get('dedup_tokens') or 0):,} | "
+                f"{r['solve_wall_s']:.1f}s | {r['bootstrap_s']:.1f}s | {r['subagent_calls']} |"
             )
         md_lines.append("")
+
+        if turns_by_key:
+            b_turns = turns_by_key.get((ag, "continuous_baseline"), ())
+            tr_turns = turns_by_key.get((ag, "continuous_compact"), ())
+            if b_turns and tr_turns:
+                xover = c0.compute_crossover_summary(b_turns, tr_turns)
+                svg_p = out_path / f"crossover_{ag}.svg"
+                svg_p.write_text(
+                    c0.render_crossover_svg(ag, b_turns, tr_turns, xover, dry_run=dry_run),
+                    encoding="utf-8",
+                )
+                xover_turn = xover["crossover_turn"]
+                md_lines.append(
+                    f"- **Sustained cost crossover (`continuous_compact < continuous_baseline`):** "
+                    f"{f'Turn {xover_turn}' if xover_turn else 'None observed'}"
+                )
+                md_lines.append(f"- **Chart:** `crossover_{ag}.svg`")
+                md_lines.extend(
+                    [
+                        "",
+                        "| Turn Bucket | Baseline Cum $ | ToolRecall Cum $ | Delta ($) | Savings % | Base Cache % | TR Cache % | TR Dedup Tok |",
+                        "|---|---:|---:|---:|---:|---:|---:|---:|",
+                    ]
+                )
+                for bk in xover["buckets"]:
+                    md_lines.append(
+                        f"| `{bk['bucket']}` | ${bk['baseline_cum_cost']:.4f} | "
+                        f"${bk['toolrecall_cum_cost']:.4f} | ${bk['delta_usd']:+.4f} | "
+                        f"{bk['savings_pct']:+.1f}% | {100.0 * bk['baseline_cache_read_ratio']:.1f}% | "
+                        f"{100.0 * bk['toolrecall_cache_read_ratio']:.1f}% | {bk['toolrecall_dedup_tokens']:,} |"
+                    )
+                md_lines.extend(
+                    [
+                        "",
+                        "```text",
+                        c0._ascii_curve(b_turns, tr_turns),
+                        "```",
+                        "",
+                    ]
+                )
 
     md_path = out_path / "summary.md"
     md_path.write_text("\n".join(md_lines), encoding="utf-8")
@@ -1235,6 +1320,8 @@ def run_sprint_benchmark(
     models: Mapping[str, str] | None = None,
     issue_timeout: int = DEFAULT_ISSUE_TIMEOUT,
     cleanup_arm_repos: bool = False,
+    hermes_spill_max_bytes: int = 4096,
+    hermes_dedup: bool = False,
 ) -> dict[str, Any]:
     """Run the 4-arm multi-issue SWE-bench Lite sprint benchmark across selected agents."""
     selected_agents = tuple(agents)
@@ -1269,6 +1356,7 @@ def run_sprint_benchmark(
     work_root = out_path / "runs"
 
     records: list[dict[str, Any]] = []
+    turns_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
     cumulative_cost = 0.0
     halted_reason: str | None = None
     model_map = dict(models or {})
@@ -1298,6 +1386,7 @@ def run_sprint_benchmark(
                 arm_dir, selected_instances, swe_dir=swe_dir
             )
             issue_dirs = [t.workspace_dir for t in tasks]
+            turn_series: list[dict[str, Any]] = []
 
             if dry_run:
                 arm_ctx = prepare_sprint_arm_env(
@@ -1307,10 +1396,19 @@ def run_sprint_benchmark(
                     sprint_root,
                     issue_dirs,
                     model=model_map.get(agent),
+                    hermes_spill_max_bytes=hermes_spill_max_bytes,
+                    hermes_dedup=hermes_dedup,
                 )
                 for task in tasks:
                     fac.apply_swebench_gold_patch(task.task_id, task.workspace_dir, swe_dir=swe_dir)
                 telemetry = _synthetic_dry_run_telemetry(agent, arm, len(tasks))
+                turn_series = c0._synthetic_dry_run_turns(
+                    "claude" if agent == "claude" else "hermes",
+                    "baseline"
+                    if arm in ("continuous_baseline", "separate_5_sessions")
+                    else "toolrecall",
+                    max(40, len(tasks) * 10),
+                )
             else:
                 if agent == "hermes":
                     with tempfile.TemporaryDirectory(prefix="tr_spr_") as sock_dir:
@@ -1324,6 +1422,8 @@ def run_sprint_benchmark(
                             proxy_port=base_ab.pick_free_port(),
                             socket_path=sock_path,
                             model=model_map.get(agent),
+                            hermes_spill_max_bytes=hermes_spill_max_bytes,
+                            hermes_dedup=hermes_dedup,
                         )
                         telemetry = _run_hermes_sprint_live(
                             arm_ctx, tasks, sprint_root, arm, issue_timeout=issue_timeout
@@ -1362,6 +1462,14 @@ def run_sprint_benchmark(
                         issue_timeout=issue_timeout,
                     )
 
+            popped_series = telemetry.pop("_turn_series", None)
+            if isinstance(popped_series, list) and popped_series:
+                turn_series = popped_series
+            turns_jsonl_path = ""
+            if turn_series:
+                turns_jsonl_path = str(c0._write_turns_jsonl(out_path, agent, arm, turn_series))
+                turns_by_key[(agent, arm)] = turn_series
+
             grades = [
                 {
                     "task_id": t.task_id,
@@ -1381,6 +1489,7 @@ def run_sprint_benchmark(
                     "total_issues": len(tasks),
                     "passed_issues": passed_count,
                     "grades": grades,
+                    **({"turns_jsonl": turns_jsonl_path} if turns_jsonl_path else {}),
                     **telemetry,
                 }
             )
@@ -1392,11 +1501,13 @@ def run_sprint_benchmark(
                 dry_run=dry_run,
                 cumulative_cost=cumulative_cost,
                 halted_reason=halted_reason,
+                turns_by_key=turns_by_key,
             )
             print(
                 f"[{agent}:{arm}] graded pass={passed_count}/{len(tasks)} "
                 f"cost=${float(telemetry['cost_usd']):.4f} tok={int(telemetry['prompt_tokens']):,} "
-                f"compacted={telemetry['compacted_count']} subagents={telemetry['subagent_calls']}",
+                f"compacted={telemetry['compacted_count']} dedup_tok={int(telemetry.get('dedup_tokens') or 0):,} "
+                f"subagents={telemetry['subagent_calls']}",
                 flush=True,
             )
             if cleanup_arm_repos:
@@ -1416,6 +1527,7 @@ def run_sprint_benchmark(
         dry_run=dry_run,
         cumulative_cost=cumulative_cost,
         halted_reason=halted_reason,
+        turns_by_key=turns_by_key,
     )
     return {
         "dry_run": dry_run,
@@ -1441,6 +1553,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-spend-usd", type=float, default=base_ab.MAX_ALLOWED_SPEND_USD)
     parser.add_argument("--issue-timeout", type=int, default=DEFAULT_ISSUE_TIMEOUT)
     parser.add_argument("--cleanup-arm-repos", action="store_true")
+    parser.add_argument("--hermes-spill-max-bytes", type=int, default=4096)
+    parser.add_argument("--hermes-dedup", action="store_true")
     parser.add_argument("--out-dir", default="/tmp/tr-sprint-out")
     parser.add_argument("--swe-dir", default=str(fac.DEFAULT_SWEBENCH_DIR))
     parser.add_argument("--hermes-model", default=None)
@@ -1473,6 +1587,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             models=models,
             issue_timeout=max(10, int(args.issue_timeout)),
             cleanup_arm_repos=bool(args.cleanup_arm_repos),
+            hermes_spill_max_bytes=max(512, int(args.hermes_spill_max_bytes)),
+            hermes_dedup=bool(args.hermes_dedup),
         )
     except (ValueError, RuntimeError) as err:
         print(f"ERROR: {err}", file=sys.stderr)
