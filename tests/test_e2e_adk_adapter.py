@@ -5,8 +5,9 @@ including cache-hit/miss cycle, FunctionTool integration, and all
 common return types (str, dict, list, int, None, bool).
 
 Requires:
-  - ToolRecall daemon running (toolrecall daemon)
   - google-adk package installed
+The tool-cache tests start their own hermetic daemon (temp socket + DB); the
+full-agent test also needs Gemini credentials and TOOLRECALL_RUN_LIVE_LLM=1.
 """
 
 import pytest
@@ -15,9 +16,36 @@ pytest.importorskip("google.adk", reason="google-adk not installed")
 pytest.importorskip("google", reason="google not installed")
 
 
+@pytest.fixture(scope="module")
+def _adk_daemon():
+    """One hermetic daemon for the module — never the production socket."""
+    from tests.e2e_helpers import E2EDaemon
+
+    daemon = E2EDaemon()
+    daemon.start()
+    try:
+        yield daemon
+    finally:
+        daemon.stop()
+
+
+@pytest.fixture
+def _via_daemon(_adk_daemon):
+    """Point the client at the hermetic daemon. Without one the adapter
+    silently runs every call live, and the cache assertions fail."""
+    from toolrecall import client as _client
+
+    _client.set_socket_path(_adk_daemon.socket_path)
+    try:
+        yield
+    finally:
+        _client.set_socket_path("")
+
+
 # ---- cached_tool decorator tests ----
 
 
+@pytest.mark.usefixtures("_via_daemon")
 class TestCachedToolE2E:
     """Real daemon tests for the @cached_tool decorator."""
 
@@ -200,9 +228,9 @@ class TestCachedToolE2E:
 class TestADKAgentE2E:
     """Run a real ADK agent with @cached_tool through the LLM.
 
-    These tests require a GEMINI_API_KEY or valid credentials.
-    They are marked 'adk-llm' and skipped by default — run with:
-      pytest tests/test_e2e_adk_adapter.py -m "adk-llm"
+    These tests require a GEMINI_API_KEY or valid credentials and make
+    billed calls. They are marked `adk_llm` and skipped unless opted in:
+      TOOLRECALL_RUN_LIVE_LLM=1 pytest tests/test_e2e_adk_adapter.py -m adk_llm
     """
 
     @pytest.mark.adk_llm

@@ -8,6 +8,8 @@
 - **Bounded oversized-frame drain** in `transport.receive_message()` prevents multi-GB RAM allocation on forged 4-byte length prefixes, and returns `None` on partial mid-frame EOF.
 - **The daemon-less `cached_read` / `refresh_file` fallbacks now deny when `mcp.allowed_paths` is empty** (`toolrecall/client.py`), as the daemon does. They previously skipped the allowlist check on an empty list — failing open exactly where the daemon fails closed.
 - **A forged frame length above 16 MB now drops the connection** (`transport.receive_message`) instead of draining only the first 16 MB and leaving the stream out of sync, so the leftover payload could be read as the next frame.
+- **The sensitive-file blocklist covers the credential stores that live in `$HOME`** (`toolrecall/_db.py`). With the packaged `["~"]` allowlist, `~/.claude/.credentials.json`, `~/.claude.json`, `~/.hermes/auth.json`, `~/.copilot/config.json` and `~/.bash_history` were readable through ToolRecall. Added: other agents' login files (Codex, Gemini, OpenCode), git/pg/PyPI/Vault credentials, kube config, gnupg, pass, keyrings, browser profiles, and shell/REPL history.
+- **Opt-in scoped environment for multiplexed MCP servers** (`[mcp_multiplex] scoped_env`, `TOOLRECALL_MCP_MULTIPLEX_SCOPED_ENV`). Every server used to inherit the daemon's whole environment and every `~/.toolrecall/.env` entry; with the flag on, a server gets a small base environment, its own `env` table and only the secrets named in `env_passthrough` (built-in `github` declares its tokens). Off by default.
 
 ### Fixes
 - **Daemon & MCP multiplexer (`toolrecall/daemon.py`):** `MCPClientSession._send_raw` terminates failed subprocesses before respawning, re-runs `initialize()`, and resets `_reconnect_count` only after `json.loads()` succeeds. `_member_ns()` routes through `keys.digest16`. `daemon_status()` removes the unreachable duplicate ping block, and `run_daemon()` guards `faulthandler.enable()` when `sys.stderr` lacks a `fileno()`.
@@ -21,9 +23,17 @@
 - **The update notice goes to stderr, and `toolrecall hook …` skips the update check** (`toolrecall/cli.py`), so `toolrecall stats | jq` and the per-tool-call hook JSON stay clean.
 - **`toolrecall hook claude print-config` embeds a resolvable command** (`toolrecall/adapters/claude_code.py`): the `tr-cc-hook` entry point or this interpreter, instead of a bare `python3` that cannot import toolrecall under pipx.
 - **Proxy:** the per-host circuit-breaker map no longer needs a `True` sentinel; an orphaned half-comment from the tee-registration move is gone.
+- **Go client resolves the socket like the Python client** (`go-client/main.go`): it skipped `TOOLRECALL_UDS_PATH`, the foreign-uid `XDG_RUNTIME_DIR` guard and the `/run/user/<uid>` step, so in shells without `XDG_RUNTIME_DIR` it dialled a path the systemd daemon was not on.
+- **`[cache].hash_algorithm`:** any value other than `sha256` silently selected md5 (a typo changed every cache key). Unknown values now warn and use sha256; `md5` still works but emits a `FutureWarning` — it was a one-release rollback aid since 0.8.22.
+- **`mypy --check-untyped-defs` is now on** (`make type`, `linux-ci`): the bodies of unannotated functions were never checked. It found 31 errors (reused variable types, `None`-typed attributes, a redefined name, a Windows-only constant); all fixed. One behaviour change: `DaemonServer.stop()` no longer warns "server close failed" when it runs before a socket was bound.
+
 
 ### Performance
 - **The OS-level shim no longer imports `logging` or `difflib` at process start** (`toolrecall/lazylog.py`, `toolrecall/shim*.py`, `toolrecall/stub_core.py`). The `.pth` loads the shim into every Python process. Interleaved timing, 41 runs each: bare Python 19.7 ms, shim import 76.1 → 63.4 ms median. `tests/test_lazylog.py` fails if importing the shim loads `logging` again.
+### Refactoring
+- **`ForwardProxyHandler._handle` split into phases** (`toolrecall/proxy.py`): 580 lines / cyclomatic complexity 115 → a 7-complexity outline over `_resolve_target`, `_read_body`, `_request_policy` (a `_RequestPolicy` tuple holding the cache key) and one of `_serve_streaming`, `_serve_no_cache`, `_serve_cache_hit`, `_serve_miss`. The repeated "prefix-bust + usage row + attribution" tails are one `_record_usage`. Behaviour unchanged: the 477 proxy/tee/canon/dedup/replay tests pass before and after.
+- **`DaemonServer._route` is a lookup table** (`_ROUTES`, `_COUNTED_ROUTES`): complexity 51 → 6, same 47 commands; `tests/test_daemon_route_table.py` checks every row names a real method.
+
 
 ### Removed
 - Unreferenced code (no caller in the package, tests, docs, scripts or bench): `cache.invalidate_browser_url`, `cli._ensure_shim`, `cli._toolrecall_command_for_hook`, `docs._ensure_meta_table`, `docs_sources._parse_urls`, `replay.active_mode`, `storage.backend_supports_sync`, `toml_serializer._is_inline_compatible`, `odysseus._check_cache`, and the `Config` properties `mcp_allowed_terminal_patterns`, `mcp_require_validator`, `docs_index_ttl`, `terminal_ttl` (callers read `config.get` directly).
@@ -40,12 +50,17 @@
 - The autouse fixture now applies the schema to each per-test DB when `toolrecall.cache` is loaded; before, direct-SQLite paths warned "no such table" (~35 times per run) and the tests silently covered only the in-memory layer.
 - New `.github/workflows/linux-ci.yml`: ruff, mypy, the zero-deps check and the unit suite on Python 3.11 and 3.12 for every push and PR (the only workflow before was `windows-smoke`; `make validate` ran only locally, and `sec` stays a local step). Not yet run on GitHub.
 - New: `test_db_recovery`, `test_daemon_auto_update_restart`, `test_mcp_session_io` (real child processes), `test_review_followups`, `test_lazylog`, `test_cli_help_complete`, `test_env_vars_documented`, `test_config_defaults_consistent`. The `langchain` marker is registered; without `uv` the Makefile uses `.venv/bin/python` when it exists.
+- Billed-LLM tests (`adk_llm`, `live_llm`) are skipped unless `TOOLRECALL_RUN_LIVE_LLM=1` — a marker alone skipped nothing, so `make test-e2e` attempted Gemini calls. The ADK tool-cache e2e tests start their own hermetic daemon (they failed without a live one). The 12 e2e failures seen on the branch base are gone.
+- `linux-ci` gains a `go` job (gofmt, vet, test, build for `go/dedup` and `go-client`) and installs the `libsql` extra, as do `make setup` / `make sync`; a Go e2e test builds `tr` and pings a hermetic daemon.
+
 
 ### Behavior changes to know
 - Daemon-less `cached_read` / `refresh_file` refuse when `mcp.allowed_paths` is `[]`.
 - The update notice is printed on **stderr**, not stdout.
 - A daemon that auto-updated exits with status **75**; systemd units with `Restart=on-failure` restart it.
 - `toolrecall hook claude print-config` prints an absolute command; re-run it if your hook config still says `python3 -m …`.
+- Reading `~/.claude.json`, `~/.claude/.credentials.json`, `~/.hermes/auth.json`, shell history and similar through ToolRecall is now refused even inside an allowed directory.
+- `[cache].hash_algorithm = "md5"` warns (deprecated); an unrecognised value warns and uses sha256 instead of silently using md5.
 
 ## [0.8.26] — 2026-11-17
 

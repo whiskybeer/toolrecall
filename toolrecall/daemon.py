@@ -778,8 +778,77 @@ def shutdown_all_mcp_sessions() -> int:
 atexit.register(shutdown_all_mcp_sessions)
 
 
+# Variables a scoped MCP child keeps from the daemon's environment: enough for
+# interpreters, package runners (npm/uvx), TLS and proxies to work — and nothing
+# that looks like a credential.
+_SCOPED_BASE_ENV = frozenset(
+    {
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TERM",
+        "TMPDIR", "TEMP", "TMP", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS", "PYTHONPATH", "VIRTUAL_ENV", "UV_CACHE_DIR", "UV_PYTHON",
+        "NPM_CONFIG_CACHE", "AGENT_HOME", "HERMES_HOME",
+        "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+    }
+)  # fmt: skip
+_SCOPED_PROXY_ENV = frozenset({"http_proxy", "https_proxy", "no_proxy", "all_proxy"})
+_SECRETISH = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "CREDENTIAL")
+
+
+def _scoped_keeps(name: str) -> bool:
+    """True if a scoped child may inherit *name* without being asked."""
+    if name in _SCOPED_BASE_ENV or name.startswith("LC_") or name.lower() in _SCOPED_PROXY_ENV:
+        return True
+    # ToolRecall's own settings (transport socket, fetch limits, ...) — but never
+    # TOOLRECALL_NETWORK_TOKEN and friends.
+    return name.startswith("TOOLRECALL_") and not any(w in name for w in _SECRETISH)
+
+
+def build_child_env(
+    parent: "dict[str, str] | os._Environ[str]",
+    server_env: dict,
+    dotenv: dict,
+    *,
+    scoped: bool,
+    passthrough=(),
+) -> dict:
+    """Environment for one MCP child process.
+
+    ``scoped=False`` is the historical behaviour: everything in the daemon's
+    environment, then the server's own ``env`` table, then every ``.env`` entry.
+    ``scoped=True`` keeps only the small base set, the names in *passthrough*
+    (taken from the daemon environment or ``.env``), and the server's own
+    ``env`` table — which is explicit configuration, so it is always passed.
+    """
+    if not scoped:
+        env = dict(parent)
+        env.update(server_env)
+        env.update(dotenv)
+        return env
+    names = set(passthrough)
+    env = {k: v for k, v in parent.items() if _scoped_keeps(k)}
+    for name in names:
+        if name in parent:
+            env[name] = parent[name]
+    env.update(server_env)
+    env.update({k: v for k, v in dotenv.items() if k in names})
+    return env
+
+
 _MCP_RESPONSE_TIMEOUT = 30.0  # seconds to wait for one response from an MCP child
 _MCP_MAX_LINE = 16 * 1024 * 1024  # a single JSON-RPC line larger than this is a runaway child
+
+
+def _server_env_passthrough(name_lower: str, srv_config: dict) -> list[str]:
+    """Secrets a server may receive in scoped mode: registry defaults + its own list."""
+    from toolrecall.mcp_registry import DEFAULT_ENV_PASSTHROUGH
+
+    names = list(DEFAULT_ENV_PASSTHROUGH.get(name_lower, ()))
+    extra = srv_config.get("env_passthrough", [])
+    if isinstance(extra, str):
+        extra = [extra]
+    names.extend(str(n) for n in extra if n)
+    return names
 
 
 def _drain_mcp_stderr(proc: subprocess.Popen, name: str, tail: collections.deque) -> None:
@@ -808,11 +877,22 @@ class MCPClientSession:
     and proper shutdown.
     """
 
-    def __init__(self, name: str, command: str, args: list, env: dict | None = None):
+    def __init__(
+        self,
+        name: str,
+        command: str,
+        args: list,
+        env: dict | None = None,
+        *,
+        scoped_env: bool = False,
+        env_passthrough=(),
+    ):
         self.name = name
         self.command = command
         self.args = args
         self.env = env or {}
+        self.scoped_env = scoped_env
+        self.env_passthrough = tuple(env_passthrough)
         self._proc: subprocess.Popen | None = None
         # SECURITY: RLock (not Lock) to prevent deadlock when _send_raw
         # recursively calls itself on reconnect — a non-reentrant Lock
@@ -830,9 +910,8 @@ class MCPClientSession:
 
     def _start(self):
         """Start the subprocess with env vars from ~/.toolrecall/.env."""
-        full_env = os.environ.copy()
-        full_env.update(self.env)
         # Load env vars from ~/.toolrecall/.env for persistent secrets
+        dotenv: dict[str, str] = {}
         env_file = os.path.expanduser("~/.toolrecall/.env")
         if os.path.exists(env_file):
             try:
@@ -843,9 +922,16 @@ class MCPClientSession:
                             key, val = line.split("=", 1)
                             key, val = key.strip(), val.strip().strip('"').strip("'")
                             if key and val:
-                                full_env[key] = val
+                                dotenv[key] = val
             except Exception:
                 pass
+        full_env = build_child_env(
+            os.environ,
+            self.env,
+            dotenv,
+            scoped=self.scoped_env,
+            passthrough=self.env_passthrough,
+        )
         # Resolve $AGENT_HOME and $HOME in args for agent-agnostic paths
         resolved_args = []
         agent_home = full_env.get("AGENT_HOME") or full_env.get("HERMES_HOME") or ""
@@ -1105,6 +1191,7 @@ class MCPMultiplexer:
                 "command": srv_config.get("command", ""),
                 "args": srv_config.get("args", []),
                 "env": srv_config.get("env", {}),
+                "env_passthrough": _server_env_passthrough(name_lower, srv_config),
             }
 
     # ─── Lazy Server Start ────────────────────────────
@@ -1132,6 +1219,9 @@ class MCPMultiplexer:
                     command=config["command"],
                     args=config["args"],
                     env=config["env"],
+                    # getattr: a custom/older config object may predate the flag
+                    scoped_env=bool(getattr(self.cfg, "mcp_multiplex_scoped_env", False)),
+                    env_passthrough=config.get("env_passthrough", ()),
                 )
                 init_resp = session.initialize()
                 if "error" in init_resp:
@@ -1682,7 +1772,7 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
         # the restored _banked set; a restored-but-unbanked read set banks
         # exactly once here, same as it would have on the pre-restart side).
         self._context.set_checkpoint(name="daemon_start", armed=False)
-        self._server = None
+        self._server: socket.socket | None = None
         self._running = False
         # Set by the auto-update refresher: the process was stopped ON PURPOSE
         # so a supervisor starts the new version (see _exit_if_restart_requested).
@@ -1690,7 +1780,7 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
         # ⚠ ThreadPoolExecutor is NOT created here — it must be created AFTER
         # fork() to avoid corrupted locks in the child process.
         # See _init_post_fork() which is called from start().
-        self._executor = None
+        self._executor: ThreadPoolExecutor | None = None
         # Monotonic request counter for the per-request trace log (req=N).
         self._req_counter = itertools.count(1)
 
@@ -2068,12 +2158,14 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
     def start(self):
         """Start the IPC server (blocking). Must be called AFTER fork()."""
         # Lazy-init ThreadPoolExecutor AFTER fork — avoids corrupted locks
-        self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="TRWorker")
+        executor = self._executor = ThreadPoolExecutor(
+            max_workers=16, thread_name_prefix="TRWorker"
+        )
 
         try:
-            self._server = create_socket(self.socket_path)
-            bind_socket(self._server, self.socket_path)
-            self._server.listen(10)
+            server = self._server = create_socket(self.socket_path)
+            bind_socket(server, self.socket_path)
+            server.listen(10)
 
             self._running = True
 
@@ -2176,12 +2268,12 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             # another thread doesn't interrupt a blocked accept syscall).
             # The daemon then hangs until systemd's TimeoutStopSec (90s)
             # expires and SIGKILLs it, leaving the service in "failed" state.
-            self._server.settimeout(1.0)
+            server.settimeout(1.0)
 
             while self._running:
                 try:
-                    conn, addr = self._server.accept()
-                    self._executor.submit(self._handle, conn)
+                    conn, addr = server.accept()
+                    executor.submit(self._handle, conn)
                 except socket.timeout:
                     continue  # No connection — loop back and check _running
                 except OSError:
@@ -2224,7 +2316,8 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             warnings.warn(f"ToolRecall: shutdown checkpoint failed: {e}")
         self.multiplexer.shutdown()
         try:
-            self._server.close()
+            if self._server is not None:  # stop() before start() bound a socket
+                self._server.close()
         except Exception as e:  # noqa: BLE001 — shutdown must never abort mid-teardown
             warnings.warn(f"ToolRecall: server close failed during shutdown: {e}")
         # A6: close the TCP listener too (it loops on _running, but close()
@@ -2315,6 +2408,76 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             except Exception:
                 pass
 
+    # cmd → handler method name, resolved with getattr at call time (a test or
+    # subclass can replace a handler on the instance). Adding a command means
+    # adding a row here; tests/test_daemon_route_table.py checks every row
+    # names a real method. Remote callers are filtered earlier, by
+    # _REMOTE_ALLOWED_COMMANDS — a new row is NOT remote-reachable by default.
+    _ROUTES: dict[str, str] = {
+        "cached_read": "_handle_read",
+        "cached_shell_exec": "_handle_shell_exec",
+        "cached_terminal": "_handle_terminal",
+        "cached_skill": "_handle_skill",
+        "cached_write": "_handle_write",
+        "cached_patch": "_handle_patch",
+        "docs_search": "_handle_docs_search",
+        "docs_get_page": "_handle_docs_get_page",
+        "cache_status": "_handle_status",
+        "cache_invalidate": "_handle_invalidate",
+        "dedup_tokens": "_handle_dedup_tokens",
+        "local_hits": "_handle_local_hits",
+        "work_store": "_handle_work_store",
+        "work_lookup": "_handle_work_lookup",
+        "cache_refresh_file": "_handle_refresh_file",
+        "mcp_call": "_handle_mcp_call",
+        "mcp_list_servers": "_handle_mcp_list_servers",
+        "mcp_tools_catalog": "_handle_mcp_tools_catalog",
+        "cached_mcp_check": "_handle_mcp_check",
+        "cached_mcp_serve": "_handle_mcp_serve",
+        "cached_mcp_store": "_handle_mcp_store",
+        "cached_browser_check": "_handle_browser_check",
+        "cached_browser_store": "_handle_browser_store",
+        "cached_api_check": "_handle_api_check",
+        "cached_api_store": "_handle_api_store",
+        "cached_api_forget": "_handle_api_forget",
+        "ping": "_handle_ping",
+        "shutdown": "_route_shutdown",
+        "restart": "_handle_restart",
+        "context_set_checkpoint": "_handle_context_set_checkpoint",
+        "context_arm": "_handle_context_arm",
+        "context_get_dirty": "_handle_context_get_dirty",
+        "context_get_hint": "_handle_context_get_hint",
+        "update_pending_hint": "_handle_update_pending_hint",
+        "context_get_stale": "_handle_context_get_stale",
+        "context_get_stats": "_handle_context_get_stats",
+        "context_reset": "_handle_context_reset",
+        "context_compacted": "_handle_context_compacted",
+        "context_get_manifest": "_handle_context_get_manifest",
+        "context_get_anchors": "_handle_context_get_anchors",
+        "context_attribute_turn": "_handle_context_attribute_turn",
+        "failures_search": "_handle_failures_search",
+        "failures_resolve": "_handle_failures_resolve",
+        "egress_event": "_handle_egress_event",
+        "recall_store": "_handle_recall_store",
+        "recall_get": "_handle_recall_get",
+        "recall_stats": "_handle_recall_stats",
+    }
+    # Agent-facing tools whose calls are counted for `toolrecall tool-usage`.
+    _COUNTED_ROUTES: frozenset[str] = frozenset(
+        {
+            "docs_search",
+            "docs_get_page",
+            "cache_status",
+            "mcp_call",
+            "mcp_list_servers",
+        }
+    )
+
+    def _route_shutdown(self, request: dict) -> dict:
+        # Graceful shutdown — clean up PID, socket, then exit
+        self._handle_shutdown()
+        return {"result": "Shutting down"}
+
     def _route(self, request: dict) -> dict:
         """Route a request to the appropriate handler."""
         cmd = request.get("cmd", "")
@@ -2331,106 +2494,13 @@ class DaemonServer:  # noqa: E302 — placed immediately before its section
             self._context.arm(source=cmd)
 
         try:
-            if cmd == "cached_read":
-                return self._handle_read(request)
-            elif cmd == "cached_shell_exec":
-                return self._handle_shell_exec(request)
-            elif cmd == "cached_terminal":
-                return self._handle_terminal(request)
-            elif cmd == "cached_skill":
-                return self._handle_skill(request)
-            elif cmd == "cached_write":
-                return self._handle_write(request)
-            elif cmd == "cached_patch":
-                return self._handle_patch(request)
-            elif cmd == "docs_search":
-                return _count_tool_call(cmd, self._handle_docs_search, request)
-            elif cmd == "docs_get_page":
-                return _count_tool_call(cmd, self._handle_docs_get_page, request)
-            elif cmd == "cache_status":
-                return _count_tool_call(cmd, self._handle_status, request)
-            elif cmd == "cache_invalidate":
-                return self._handle_invalidate(request)
-            elif cmd == "dedup_tokens":
-                return self._handle_dedup_tokens(request)
-            elif cmd == "local_hits":
-                return self._handle_local_hits(request)
-            elif cmd == "work_store":
-                return self._handle_work_store(request)
-            elif cmd == "work_lookup":
-                return self._handle_work_lookup(request)
-            elif cmd == "cache_refresh_file":
-                return self._handle_refresh_file(request)
-            elif cmd == "mcp_call":
-                return _count_tool_call(cmd, self._handle_mcp_call, request)
-            elif cmd == "mcp_list_servers":
-                return _count_tool_call(cmd, self._handle_mcp_list_servers, request)
-            elif cmd == "mcp_tools_catalog":
-                return self._handle_mcp_tools_catalog(request)
-            elif cmd == "cached_mcp_check":
-                return self._handle_mcp_check(request)
-            elif cmd == "cached_mcp_serve":
-                return self._handle_mcp_serve(request)
-            elif cmd == "cached_mcp_store":
-                return self._handle_mcp_store(request)
-            elif cmd == "cached_browser_check":
-                return self._handle_browser_check(request)
-            elif cmd == "cached_browser_store":
-                return self._handle_browser_store(request)
-            elif cmd == "cached_api_check":
-                return self._handle_api_check(request)
-            elif cmd == "cached_api_store":
-                return self._handle_api_store(request)
-            elif cmd == "cached_api_forget":
-                return self._handle_api_forget(request)
-            elif cmd == "ping":
-                return self._handle_ping(request)
-            elif cmd == "shutdown":
-                # Graceful shutdown — clean up PID, socket, then exit
-                self._handle_shutdown()
-                return {"result": "Shutting down"}
-            elif cmd == "restart":
-                # Restart — forks a new daemon, then exits
-                return self._handle_restart(request)
-            elif cmd == "context_set_checkpoint":
-                return self._handle_context_set_checkpoint(request)
-            elif cmd == "context_arm":
-                return self._handle_context_arm(request)
-            elif cmd == "context_get_dirty":
-                return self._handle_context_get_dirty(request)
-            elif cmd == "context_get_hint":
-                return self._handle_context_get_hint(request)
-            elif cmd == "update_pending_hint":
-                return self._handle_update_pending_hint(request)
-            elif cmd == "context_get_stale":
-                return self._handle_context_get_stale(request)
-            elif cmd == "context_get_stats":
-                return self._handle_context_get_stats(request)
-            elif cmd == "context_reset":
-                return self._handle_context_reset(request)
-            elif cmd == "context_compacted":
-                return self._handle_context_compacted(request)
-            elif cmd == "context_get_manifest":
-                return self._handle_context_get_manifest(request)
-            elif cmd == "context_get_anchors":
-                return self._handle_context_get_anchors(request)
-            elif cmd == "context_attribute_turn":
-                return self._handle_context_attribute_turn(request)
-            elif cmd == "failures_search":
-                return self._handle_failures_search(request)
-            elif cmd == "failures_resolve":
-                return self._handle_failures_resolve(request)
-            elif cmd == "egress_event":
-                return self._handle_egress_event(request)
-            elif cmd == "recall_store":
-                return self._handle_recall_store(request)
-            elif cmd == "recall_get":
-                return self._handle_recall_get(request)
-            elif cmd == "recall_stats":
-                return self._handle_recall_stats(request)
-            else:
+            name = self._ROUTES.get(cmd)
+            if name is None:
                 return {"error": f"Unknown command: {cmd}"}
-
+            handler = getattr(self, name)
+            if cmd in self._COUNTED_ROUTES:
+                return _count_tool_call(cmd, handler, request)
+            return handler(request)
         except Exception as e:
             return {"error": str(e)}
 

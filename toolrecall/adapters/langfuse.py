@@ -270,7 +270,7 @@ def cached_tool(ttl: Optional[int] = None, name: Optional[str] = None):
     """
 
     def decorator(func):
-        tool_name = name or getattr(func, "__name__", "tool")
+        tool_name: str = name or str(getattr(func, "__name__", "tool"))
 
         if inspect.iscoroutinefunction(func):
 

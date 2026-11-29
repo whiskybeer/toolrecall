@@ -115,7 +115,7 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_SYNC_TOKEN` | `storage.sync_token` | |
 | `TOOLRECALL_SYNC_INTERVAL` | `storage.sync_interval` | `TOOLRECALL_SYNC_INTERVAL=300` |
 | `TOOLRECALL_TURSO_API_BASE` | `storage.turso_api_base` | `TOOLRECALL_TURSO_API_BASE=https://turso.internal.example` |
-| `TOOLRECALL_HASH_ALGORITHM` | `cache.hash_algorithm` | `TOOLRECALL_HASH_ALGORITHM=sha256` (default; `md5` = legacy opt-out) |
+| `TOOLRECALL_HASH_ALGORITHM` | `cache.hash_algorithm` | `TOOLRECALL_HASH_ALGORITHM=sha256` (default; `md5` is **deprecated** and warns; any other value warns and uses sha256) |
 | `TOOLRECALL_LOG_SHELL_FALLBACK` | `cache.log_shell_fallback` | |
 | `TOOLRECALL_RECALL_ENABLED` | `recall.enabled` | `TOOLRECALL_RECALL_ENABLED=true` |
 | `TOOLRECALL_NETWORK_ENABLED` | `network.enabled` | `TOOLRECALL_NETWORK_ENABLED=true` |
@@ -157,6 +157,7 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_NORM_SORT_LISTS` / `TOOLRECALL_NORM_STRIP_STRINGS` | `norm.sort_lists` / `norm.strip_strings` | Cache-key normalization toggles |
 | `TOOLRECALL_TRACKER_IGNORE_PREFIXES` / `TOOLRECALL_TRACKER_PERSIST_TTL` | `tracker.ignore_read_prefixes` / `tracker.persist_ttl` | Context-tracker read exclusions / snapshot lifetime |
 | `TOOLRECALL_SHIM_TAG_SOURCE` | `shim.tag_source` | |
+| `TOOLRECALL_MCP_MULTIPLEX_SCOPED_ENV` | `mcp_multiplex.scoped_env` | `1` gives each MCP server a minimal environment plus only its `env_passthrough` secrets (default off) |
 | `TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE` | `mcp_multiplex.gateway_exclude` | Servers hidden from the gateway tool catalog |
 | `TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE_TOOLS` | `mcp_multiplex.gateway_exclude_tools` | Individual tools hidden from the gateway tool catalog |
 

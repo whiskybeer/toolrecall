@@ -5,7 +5,9 @@ Supply chain: zero dependencies, 100% auditable.
 
 Supports: create_repository, create_or_update_file, push_files, list_commits
 
-Token is loaded from the ToolRecall daemon environment (never exposed to subprocess).
+Token comes from the environment this server is started with: the daemon environment and
+~/.toolrecall/.env (always), or just GITHUB_TOKEN / GITHUB_PERSONAL_ACCESS_TOKEN when
+[mcp_multiplex] scoped_env is on. The model never sees it; this process does.
 """
 
 import base64

@@ -172,6 +172,26 @@ def pytest_configure(config):
     )
 
 
+_LIVE_LLM_MARKERS = ("adk_llm", "live_llm")
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip tests that call a real, billed LLM unless explicitly opted in.
+
+    A marker alone selects nothing and skips nothing: `adk_llm` tests used to
+    run in every `make test-e2e` and attempt a Gemini call, which is billed the
+    moment credentials resolve. Opt in with TOOLRECALL_RUN_LIVE_LLM=1.
+    """
+    if os.environ.get("TOOLRECALL_RUN_LIVE_LLM") == "1":
+        return
+    skip = pytest.mark.skip(
+        reason="calls a real, billed LLM — set TOOLRECALL_RUN_LIVE_LLM=1 to run"
+    )
+    for item in items:
+        if any(item.get_closest_marker(m) for m in _LIVE_LLM_MARKERS):
+            item.add_marker(skip)
+
+
 def pytest_runtest_setup(item):
     # Preserve the original contract: e2e/adk tests need the real client module.
     if item.get_closest_marker("e2e") or item.get_closest_marker("adk"):

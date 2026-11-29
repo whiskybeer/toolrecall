@@ -20,7 +20,7 @@ ifeq ($(HAVE_UV),yes)
     PY_RUN   := uv run
     PYTHON   := uv run python
     PIP_INST := uv pip install
-    PIP_SYNC := uv sync --extra dev
+    PIP_SYNC := uv sync --extra dev --extra libsql
     VENV_ACT := . .venv/bin/activate
 else
     $(warning uv not found — falling back to pip. Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh)
@@ -34,7 +34,7 @@ else
         PYTHON := python3
     endif
     PIP_INST := pip install
-    PIP_SYNC := pip install -e ".[dev]"
+    PIP_SYNC := pip install -e ".[dev,libsql]"
     VENV_ACT := :
 endif
 
@@ -114,7 +114,7 @@ setup:
 
 .PHONY: sync
 sync:
-	uv sync --frozen --extra dev
+	uv sync --frozen --extra dev --extra libsql
 
 # ─── Testing ──────────────────────────────────────────────────
 
@@ -182,7 +182,7 @@ check:
 .PHONY: type
 type:
 	@if $(PYTHON) -c "import mypy" 2>/dev/null; then
-		$(PYTHON) -m mypy toolrecall/ --ignore-missing-imports --strict-optional
+		$(PYTHON) -m mypy toolrecall/ --ignore-missing-imports --strict-optional --check-untyped-defs
 	else
 		@echo "⚠️  mypy not installed. Run: $(PIP_INST) mypy"
 	fi

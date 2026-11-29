@@ -28,6 +28,7 @@ Usage:
 
 import logging
 import os
+from typing import Any
 import sys
 
 logger = logging.getLogger(__name__)
@@ -436,21 +437,21 @@ def cmd_stats():
     from toolrecall.cache import get_stats
     import json as _json
 
-    stats = get_stats()
+    report = get_stats()
     # Context-flow verdict for reporters: armed/checkpoint/banked state
     # from the live tracker. Absent this, a bare 0-vs-nonzero counter has
     # been misread as "flow inactive" by downstream summarizers.
-    stats["context_flow"] = _context_flow_snapshot()
+    report["context_flow"] = _context_flow_snapshot()
     # Read-path circuit-breaker cost: how often the shim paid its short socket
     # budget and served from disk instead. The daemon was the unresponsive
     # party, so this counter lives client-side (append log), not in the DB.
     from toolrecall.shim_timeouts import summary as _shim_timeouts_summary
     from toolrecall.trend import non_replayable_summary, summarize_prefix_busts
 
-    stats["shim_timeouts"] = _shim_timeouts_summary()
-    stats["prefix_busts"] = summarize_prefix_busts()
-    stats["non_replayable"] = non_replayable_summary()
-    print(_json.dumps(stats, indent=2, default=str))
+    report["shim_timeouts"] = _shim_timeouts_summary()
+    report["prefix_busts"] = summarize_prefix_busts()
+    report["non_replayable"] = non_replayable_summary()
+    print(_json.dumps(report, indent=2, default=str))
 
 
 _AGENT_COUNTERS = (
@@ -544,7 +545,7 @@ def cmd_agent():
         if as_json:
             # Unknown agent → empty categories + zero totals, so dashboards
             # always get the same object shape.
-            out = {
+            payload = {
                 "agent_id": agent_id,
                 "categories": [
                     {
@@ -556,7 +557,7 @@ def cmd_agent():
                 ],
                 "totals": _agent_totals(stats),
             }
-            print(_json.dumps(out, indent=2))
+            print(_json.dumps(payload, indent=2))
             return
         if not stats:
             print(f"No stats recorded for agent '{agent_id}'.")
@@ -1094,7 +1095,7 @@ def cmd_config_set():
     cfg = load_config(cfg_path)
 
     # Parse value
-    parsed_val = val
+    parsed_val: Any = val
     if val.lower() == "true":
         parsed_val = True
     elif val.lower() == "false":
@@ -1436,7 +1437,7 @@ def _ensure_daemon():
             _sp.Popen(
                 ["toolrecall", "daemon", "--foreground"],
                 env=_clean_daemon_env(),
-                creationflags=_sp.DETACHED_PROCESS,
+                creationflags=getattr(_sp, "DETACHED_PROCESS", 0),  # Windows-only constant
                 stdout=_sp.DEVNULL,
                 stderr=_sp.DEVNULL,
             )
@@ -2077,8 +2078,8 @@ def cmd_setup():
     print("=" * 56)
     print()
 
-    steps_ok = []
-    errors = []
+    steps_ok: list[str] = []
+    errors: list[str] = []
 
     # ─── 1. Config / init ───────────────────────────
     cfg_path = os.path.expanduser("~/.config/toolrecall/toolrecall.toml")

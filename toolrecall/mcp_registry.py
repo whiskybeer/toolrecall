@@ -27,6 +27,13 @@ BUILTIN_SERVERS: dict[str, tuple[str, list[str]]] = {
     "cache-fs": (sys.executable, ["-m", "toolrecall.mcp_cache_fs"]),
 }
 
+# Secrets a built-in server needs from the daemon environment / ~/.toolrecall/.env.
+# Used only when [mcp_multiplex] scoped_env = true; users add more per server with
+# `env_passthrough = [...]` in [mcp_multiplex.servers_config.<name>].
+DEFAULT_ENV_PASSTHROUGH: dict[str, tuple[str, ...]] = {
+    "github": ("GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOKEN"),
+}
+
 # ─── External server registry: well-known MCP servers via uvx ───
 # Users can override any of these via [mcp_multiplex.servers_config].
 # uvx is NOT a dependency of ToolRecall — users install it themselves.

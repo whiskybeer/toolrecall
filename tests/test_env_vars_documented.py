@@ -30,12 +30,13 @@ def _doc_vars() -> set[str]:
 
 
 def _non_python_vars() -> set[str]:
-    """Names real outside the Python package: the Docker entrypoint, scripts, compose."""
+    """Names real outside the Python package: Docker entrypoint, scripts, compose, test switches."""
     files = [
         *sorted((ROOT / "docker").glob("*")),
         *sorted((ROOT / "scripts").glob("*")),
         ROOT / "Dockerfile",
         ROOT / "docker-compose.yml",
+        ROOT / "tests" / "conftest.py",  # test-suite switches, documented in TESTING.md
     ]
     return set(_TOKEN.findall(_read(files)))
 

@@ -25,7 +25,7 @@ A compromised agent might attempt to read sensitive host files outside its worki
 - Setup: `toolrecall init` walks the user through an interactive security banner explaining these consequences before creating the config.
 
 #### B2. Sensitive File Blocklist (Secondary Safety Net)
-- Even within allowed paths, a built-in blocklist prevents access to known credential files: `.env`, `.ssh/` directories, `.pem`/`.key`/`.cert` files, `.gitconfig`, `.npmrc`, `.netrc`, cloud CLI configs (`.aws/`, `.azure/`, `.config/gcloud/`, `.config/gh/`), and others.
+- Even within allowed paths, a built-in blocklist prevents access to known credential files: `.env`, `.ssh/` directories, `.pem`/`.key`/`.cert` files, `.gitconfig`, `.npmrc`, `.netrc`, cloud CLI configs (`.aws/`, `.azure/`, `.config/gcloud/`, `.config/gh/`), other agents' login files (`~/.claude/.credentials.json`, `~/.claude.json`, `~/.hermes/auth.json`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`, `~/.copilot/config.json`, OpenCode `auth.json`), credential stores (`.git-credentials`, `.pgpass`, `.pypirc`, `.kube/config`, `.gnupg/`, `.password-store/`, keyrings, browser profiles), and shell/REPL history (`.bash_history`, `.zsh_history`, `.python_history`, …), and others.
 - The blocklist is a **path-name regex check** — renaming a file bypasses it. It is a safety net, not a primary security control. Real protection comes from keeping the `allowed_paths` allowlist tightly scoped.
 - Both mechanisms compose: the allowlist defines trust (what the agent *may* touch), the blocklist prevents accidental credential disclosure within trusted directories.
 - **Design rationale:** The allowlist is the trust boundary (deny by default). The blocklist catches slips — a user who adds `~/` to `allowed_paths` still cannot have their `.env` or `.ssh` read through ToolRecall.
@@ -98,6 +98,8 @@ The **MCP Keyword Access Control** (`tool_access_control`) is a **keyword-based 
 ### Air-Gapped API Keys
 Standard agents load API keys into their environment variables, making them trivial to steal via a prompt-injected `echo $GITHUB_TOKEN`.
 ToolRecall manages MCP servers internally as isolated subprocesses. The daemon authenticates with external APIs using `~/.toolrecall/.env`. **The LLM never sees the actual tokens**, preventing exfiltration.
+
+**Second hop — servers.** By default every multiplexed server inherits the daemon's whole environment and every `.env` entry, so a third-party MCP server can read tokens meant for another. `[mcp_multiplex] scoped_env = true` gives each server a minimal environment plus only the secrets it names in `env_passthrough` (see [MCP Multiplexer](docs/MCP_MULTIPLEXER.md#which-server-gets-which-secrets)). It is opt-in because it can remove variables an existing server relied on.
 
 ### Unix Domain Sockets (IPC)
 The Daemon does not open any TCP ports for its IPC layer. All daemon-to-bridge communication happens over Unix Domain Sockets (`/run/user/1000/toolrecall.sock`). This renders the daemon's IPC layer immune to Server-Side Request Forgery (SSRF) and remote port-scanning attacks.

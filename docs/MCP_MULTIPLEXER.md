@@ -159,6 +159,7 @@ Server names are auto-resolved:
 | `idle_minutes` | `15` | Minutes before idle server is killed (RAM saver) |
 | `default_ttl` | `60` | Default cache TTL (seconds) for responses |
 | `transparent_cache` | `true` | Cache responses transparently (same key = same result) |
+| `scoped_env` | `false` | Give each server a minimal environment instead of the daemon's whole one — see [Secrets](#secrets-toolrecallenv) |
 
 ### MCP Cache Stats
 
@@ -224,6 +225,32 @@ GITHUB_TOKEN=<your-token>
 ```
 
 Loaded by `MCPClientSession._start()` on each server boot.
+
+### Which server gets which secrets
+
+The air-gap in [SECURITY.md](../SECURITY.md) means **the LLM never sees these
+tokens**. A second question is which *servers* do. By default every server
+inherits the daemon's whole environment plus **every** entry of `.env` — so a
+third-party server (an npm or uvx package) can read `GITHUB_TOKEN` even if it
+has nothing to do with GitHub. Least privilege between servers is opt-in:
+
+```toml
+[mcp_multiplex]
+scoped_env = true            # or TOOLRECALL_MCP_MULTIPLEX_SCOPED_ENV=1
+
+[mcp_multiplex.servers_config.slack]
+env_passthrough = ["SLACK_BOT_TOKEN"]   # names from the daemon env or .env
+```
+
+With `scoped_env = true` a server gets: a small base environment (`PATH`,
+`HOME`, locale, temp dirs, TLS/proxy settings, `XDG_*`, and ToolRecall's own
+non-secret `TOOLRECALL_*` settings), its own `servers_config.<name>.env` table,
+and **only** the secrets it names in `env_passthrough`. Built-in `github`
+already declares `GITHUB_PERSONAL_ACCESS_TOKEN` / `GITHUB_TOKEN`. Anything a
+server needs that is not on that list (a custom CA path, a vendor variable)
+must be added to `env_passthrough` or its `env` table — that is why this is off
+by default; turn it on, then fix what breaks. `TOOLRECALL_NETWORK_TOKEN` is
+never passed unless named.
 
 ## Lifecycle
 

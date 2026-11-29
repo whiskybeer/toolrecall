@@ -22,7 +22,7 @@ func convo() []Message {
 		{"role": "assistant", "content": "Looks fine. Reading schema."},
 		{"role": "tool", "content": []interface{}{map[string]interface{}{"type": "text", "text": fileB}}}, // first B -> kept
 		{"role": "user", "content": "Re-read both files."},
-		{"role": "tool", "content": fileA}, // dup -> stub
+		{"role": "tool", "content": fileA},                                                                // dup -> stub
 		{"role": "tool", "content": []interface{}{map[string]interface{}{"type": "text", "text": fileB}}}, // dup -> stub
 		{"role": "assistant", "content": "Re-read done."},
 		{"role": "tool", "content": fileA}, // dup but inside protect_last=2 -> kept
@@ -133,7 +133,7 @@ func TestShortBlocksNeverStubbed(t *testing.T) {
 func TestSystemNeverStubbedButRegistered(t *testing.T) {
 	opts := DefaultOptions()
 	opts.MinChars = 1
-	opts.ProtectLast = 0 // so both messages are stubbable-eligible
+	opts.ProtectLast = 0            // so both messages are stubbable-eligible
 	blk := strings.Repeat("x", 500) // stub (~130 chars) must be shorter than the block
 	msgs := []Message{
 		{"role": "system", "content": blk},

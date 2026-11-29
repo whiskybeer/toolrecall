@@ -1,7 +1,6 @@
 // Copyright (c) 2026 Robin Schultka
 // SPDX-License-Identifier: MIT
 // Source: https://github.com/whiskybeer/toolrecall
-//
 package main
 
 import (
@@ -17,21 +16,51 @@ import (
 
 // ─── Protocol ────────────────────────────────────────────
 
+// socketPath mirrors toolrecall/transport.py:_default_socket_path on POSIX.
+// Keep the two in step: a client that resolves a different default than the
+// daemon cannot find it (the old resolver skipped the /run/user/<uid> step, so
+// in cron/agent shells without XDG_RUNTIME_DIR it dialled ~/.toolrecall while
+// the systemd daemon listened under /run/user/<uid>).
 func socketPath() string {
-	// Honor env override
-	if p := os.Getenv("TOOLRECALL_TRANSPORT"); p != "" {
+	return resolveSocketPath(os.Getenv, os.Getuid(), dirExists, os.UserHomeDir)
+}
+
+func dirExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+func resolveSocketPath(
+	getenv func(string) string,
+	uid int,
+	isDir func(string) bool,
+	homeDir func() (string, error),
+) string {
+	// 1. TOOLRECALL_TRANSPORT, 2. TOOLRECALL_UDS_PATH (deprecated alias)
+	if p := getenv("TOOLRECALL_TRANSPORT"); p != "" {
 		return p
 	}
-	// XDG_RUNTIME_DIR
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+	if p := getenv("TOOLRECALL_UDS_PATH"); p != "" {
+		return p
+	}
+	expected := fmt.Sprintf("/run/user/%d", uid)
+	// 3. XDG_RUNTIME_DIR — unless it belongs to another uid (inherited from a
+	//    container/gateway) while this uid has its own runtime dir.
+	if xdg := getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		if xdg != expected && isDir(expected) {
+			return filepath.Join(expected, "toolrecall.sock")
+		}
 		return filepath.Join(xdg, "toolrecall.sock")
 	}
-	// Fallback to home dir
-	home, err := os.UserHomeDir()
-	if err == nil {
+	// 4. XDG unset (cron, agent shells): the systemd daemon is under /run/user/<uid>.
+	if isDir(expected) {
+		return filepath.Join(expected, "toolrecall.sock")
+	}
+	// 5. ~/.toolrecall/toolrecall.sock
+	if home, err := homeDir(); err == nil {
 		return filepath.Join(home, ".toolrecall", "toolrecall.sock")
 	}
-	return "/run/user/1000/toolrecall.sock"
+	return filepath.Join(expected, "toolrecall.sock")
 }
 
 func dial() (net.Conn, error) {

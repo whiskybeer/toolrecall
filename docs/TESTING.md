@@ -20,16 +20,35 @@ The Makefile auto-detects `uv` for speed and falls back to `pip` — zero enviro
 
 ```bash
 # From project root:
-pip install -e ".[dev]"
+pip install -e ".[dev,libsql]"
 # Then:
 python -m pytest tests/ -v
 python -m pytest tests/test_mcp_fetch.py -v
 python -m pytest tests/ -k "registry"
 ```
 
+**Tests that call a real, billed LLM are opt-in.** Anything marked `adk_llm` or
+`live_llm` (the full ADK agent run, the LangChain Gemini cache tests) is skipped
+unless `TOOLRECALL_RUN_LIVE_LLM=1` is set — a marker alone neither selects nor
+skips a test, so before this gate `make test-e2e` attempted a Gemini call whenever
+credentials resolved. Every other e2e test starts its own hermetic daemon (temp
+socket and DB via `tests/e2e_helpers.E2EDaemon`) and never touches the live one.
+
+```bash
+TOOLRECALL_RUN_LIVE_LLM=1 python -m pytest tests/test_e2e_adk_adapter.py -m adk_llm
+```
+
 **Requirements:** Python 3.11+, `pytest` (included via `.[dev]`).
 
-**Current count:** 2580 tests collected across 206 files (as of v0.8.26). The `make validate` gate (`make test-unit`, which excludes e2e/adk/gemini selections) selects 2483 of them; the last full run was 2445 pass, 40 skip. The remainder are opt-in e2e/property/live suites.
+**Skips are missing extras, not dead tests.** `make setup` / `make sync` install
+`dev` and `libsql`. A few suites need packages ToolRecall deliberately does not
+depend on and skip cleanly without them: `google-adk` (ADK adapter),
+`langchain` (LangChain e2e), and the `google-antigravity` SDK. Never delete a
+skipped test to quiet the count — install the package, or run the suite in an
+interpreter that has it. Without the `libsql` extra, 24 backend tests skip
+(`tests/test_libsql_local.py`, `tests/test_libsql_sync.py`).
+
+**Current count:** it changes every release — `pytest --collect-only -q | tail -1` gives the live number. The `make validate` gate (`make test-unit`) excludes the e2e and ADK selections; those run with `make test-e2e`, and billed-LLM tests only with `TOOLRECALL_RUN_LIVE_LLM=1`.
 
 ## Test File Organization
 

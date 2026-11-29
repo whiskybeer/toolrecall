@@ -50,6 +50,23 @@ def _get_cached_config() -> Config:
 #   unaffected — file freshness never keyed on this hash).
 # "md5" — legacy opt-out for a zero-rewarm rollback; fast, non-cryptographic.
 _HASH_ALGORITHM = str(config.get("cache", "hash_algorithm", default="sha256") or "sha256").lower()
+if _HASH_ALGORITHM == "md5":
+    warnings.warn(
+        'ToolRecall: [cache].hash_algorithm = "md5" is deprecated — it was a one-release '
+        "rollback aid (0.8.22) and will be removed; cache keys then become sha256-only. "
+        "Remove the setting (cache rows re-warm once).",
+        FutureWarning,
+        stacklevel=2,
+    )
+elif _HASH_ALGORITHM != "sha256":
+    # Any other value used to select md5 SILENTLY — a typo like "sha-256" changed
+    # every cache key. Fall back to the default instead, loudly.
+    warnings.warn(
+        f"ToolRecall: unknown [cache].hash_algorithm {_HASH_ALGORITHM!r} — using sha256 "
+        '(valid values: "sha256", deprecated "md5")',
+        stacklevel=2,
+    )
+    _HASH_ALGORITHM = "sha256"
 
 
 def _hash(value: str) -> str:
@@ -121,6 +138,29 @@ SENSITIVE_FILE_PATTERNS = [
     # so this does not break normal operation.)
     r"(^|/)\.config/toolrecall/",  # toolrecall.toml (sync token), .env
     r"(^|/)\.toolrecall/.*\.db(-wal|-shm)?$",  # cache.db, cache-libsql.db + sidecars
+    # Credential stores of other agents and tools that live in $HOME — found
+    # readable through an allowlist of "~" (review 2026-11-18). The allowlist is
+    # the real boundary; these are the slips it must not make.
+    r"(^|/)\.claude/\.credentials\.json$",  # Claude Code OAuth tokens
+    r"(^|/)\.claude\.json$",  # Claude Code state: account + per-server MCP env/tokens
+    r"(^|/)\.hermes/auth\.json$",  # Hermes provider logins
+    r"(^|/)\.codex/auth\.json$",  # Codex CLI login
+    r"(^|/)\.gemini/(oauth_creds|google_accounts)\.json$",  # Gemini CLI login
+    r"(^|/)\.copilot/(config|hosts|apps)\.json$",  # Copilot CLI login
+    r"(^|/)opencode/auth\.json$",  # OpenCode provider logins (~/.local/share/opencode/)
+    r"(^|/)\.git-credentials$",  # git credential store (plaintext tokens)
+    r"(^|/)\.pgpass$",  # PostgreSQL passwords
+    r"(^|/)\.pypirc$",  # PyPI upload tokens
+    r"(^|/)\.vault-token$",  # HashiCorp Vault token
+    r"(^|/)\.kube/config$",  # cluster credentials
+    r"(^|/)\.config/rclone/",  # cloud storage credentials
+    r"(^|/)\.gnupg/",  # GPG private keys
+    r"(^|/)\.password-store/",  # pass(1) store
+    r"(^|/)\.local/share/keyrings/",  # GNOME keyring
+    r"(^|/)\.config/(google-chrome|chromium|BraveSoftware|microsoft-edge)/",  # browser profiles: cookies, saved logins
+    r"(^|/)\.mozilla/",  # Firefox profiles
+    # Shell/REPL history routinely contains pasted tokens and `export KEY=...` lines
+    r"(^|/)\.[A-Za-z_]*history$",  # .bash_history, .zsh_history, .python_history, ...
 ]
 
 # Sensitive file extensions (checked on splitext basename)

@@ -10,6 +10,7 @@ Loads toolrecall.toml from (in order of priority):
 
 import logging
 import os
+from typing import Any
 import sys
 from pathlib import Path
 
@@ -58,6 +59,7 @@ ENV_MAP = {
     "TOOLRECALL_MCP_MULTIPLEX_SERVERS": ("mcp_multiplex", "servers"),
     "TOOLRECALL_MCP_MULTIPLEX_TRANSPARENT_CACHE": ("mcp_multiplex", "transparent_cache"),
     "TOOLRECALL_MCP_MULTIPLEX_FETCH_REVALIDATE": ("mcp_multiplex", "fetch_revalidate"),
+    "TOOLRECALL_MCP_MULTIPLEX_SCOPED_ENV": ("mcp_multiplex", "scoped_env"),
     "TOOLRECALL_MCP_MULTIPLEX_DEFAULT_TTL": ("mcp_multiplex", "default_ttl"),
     "TOOLRECALL_STORAGE_BACKEND": ("storage", "backend"),
     "TOOLRECALL_LIBSQL_DB_PATH": ("storage", "libsql_db"),
@@ -158,6 +160,7 @@ def _apply_env_overrides(config: dict) -> dict:
             "fetch_revalidate",
             "gateway",
             "log_shell_fallback",
+            "scoped_env",
             "require_validator",
             "retry",
             "tag_source",
@@ -413,6 +416,7 @@ class Config:
                 "default_ttl",
                 "idle_minutes",
                 "fetch_revalidate",
+                "scoped_env",
             }
         ),
         "security": frozenset(
@@ -616,7 +620,7 @@ class Config:
                                 val[k] = expand(v)
 
     def get(self, *keys, default=None):
-        val = self._data
+        val: Any = self._data
         for k in keys:
             if isinstance(val, dict):
                 val = val.get(k)
@@ -1159,6 +1163,19 @@ class Config:
         usual intent when a server points at a live database.
         """
         return self.get("mcp_multiplex", "gateway_exclude_tools", default=[])
+
+    @property
+    def mcp_multiplex_scoped_env(self) -> bool:
+        """Give each multiplexed MCP server a minimal environment (default: False).
+
+        Off (historical): every server inherits the daemon's whole environment
+        plus every entry of ``~/.toolrecall/.env`` — a third-party server then
+        sees the secrets meant for the others. On: a server gets a small base
+        environment, its own ``[servers_config.<name>].env`` table, and only the
+        secrets it names in ``env_passthrough``. Configured via
+        ``[mcp_multiplex].scoped_env``.
+        """
+        return bool(self.get("mcp_multiplex", "scoped_env", default=False))
 
     @property
     def mcp_multiplex_fetch_revalidate(self) -> bool:

@@ -30,14 +30,17 @@ IS_WINDOWS = sys.platform == "win32"
 def _default_socket_path() -> str:
     """Determine the default transport path.
 
-    Env var priority:
+    Priority (POSIX):
       1. TOOLRECALL_TRANSPORT (read by both client and daemon)
       2. TOOLRECALL_UDS_PATH (alias for backward compat with Docker/docs)
-      3. Platform default: ~/.toolrecall/toolrecall.sock (POSIX) or
-         tcp://127.0.0.1:8568 (Windows)
+      3. $XDG_RUNTIME_DIR/toolrecall.sock — unless XDG belongs to another uid
+         and /run/user/<uid> exists, then that dir wins
+      4. /run/user/<uid>/toolrecall.sock when XDG is unset but the dir exists
+         (cron/agent shells next to a systemd-managed daemon)
+      5. ~/.toolrecall/toolrecall.sock
+    Windows: tcp://127.0.0.1:<TOOLRECALL_PORT or 8568>
 
-    POSIX: Unix Domain Socket at ~/.toolrecall/toolrecall.sock
-    Windows: TCP on 127.0.0.1:port
+    go-client/main.go:resolveSocketPath mirrors this order — change both.
 
     Returns string: file path on POSIX, "tcp://127.0.0.1:PORT" on Windows.
     """

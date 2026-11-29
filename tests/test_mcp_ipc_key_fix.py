@@ -124,3 +124,35 @@ class TestIpcEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHashAlgorithmSetting(unittest.TestCase):
+    """Review 2026-11-18: any non-sha256 value silently selected md5."""
+
+    def _with_warnings(self, algo):
+        import subprocess
+        import sys as _sys
+
+        env = {k: v for k, v in os.environ.items() if k != "TOOLRECALL_HASH_ALGORITHM"}
+        env["TOOLRECALL_HASH_ALGORITHM"] = algo
+        code = (
+            "import warnings; warnings.simplefilter('always');"
+            "import toolrecall._db as db; print(db._HASH_ALGORITHM)"
+        )
+        r = subprocess.run([_sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        return r.stdout.strip(), r.stderr
+
+    def test_a_typo_falls_back_to_sha256_and_says_so(self):
+        algo, err = self._with_warnings("sha-256")
+        self.assertEqual(algo, "sha256")
+        self.assertIn("unknown [cache].hash_algorithm", err)
+
+    def test_md5_still_works_but_is_flagged_deprecated(self):
+        algo, err = self._with_warnings("md5")
+        self.assertEqual(algo, "md5")
+        self.assertIn("deprecated", err)
+
+    def test_the_default_is_silent(self):
+        algo, err = self._with_warnings("sha256")
+        self.assertEqual(algo, "sha256")
+        self.assertNotIn("hash_algorithm", err)

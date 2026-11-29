@@ -29,6 +29,7 @@ import re
 import sys
 import threading
 import time
+import typing
 from socketserver import ThreadingMixIn
 
 from toolrecall import tee_settle
@@ -1535,6 +1536,24 @@ PATH_ROUTES: list[tuple[str, str]] = [
 ]
 
 
+class _RequestPolicy(typing.NamedTuple):
+    """How ForwardProxyHandler treats one request, and its cache key."""
+
+    no_cache: bool  # skip lookup AND store (opt-out header or sampled)
+    sampled: bool  # explicit temperature > 0 with bypass_sampled active
+    canonical_profile: str  # "" = byte-hashed
+    agent_id: str
+    run_id: str | None
+    hash_body: bytes  # canonicalized body the key is computed from
+    body_hash: str
+    request_hash: str
+
+
+def _is_replayable_2xx(cached: dict) -> bool:
+    """A cache row that may be served: present and 2xx."""
+    return bool(cached.get("cached") and 200 <= cached.get("status", 200) < 300)
+
+
 class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
     """Forward proxy handler that caches API responses via ToolRecall daemon.
 
@@ -1550,13 +1569,66 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def __init__(self, *args, **kwargs):
         self._client = TransportClient()
-        self._usage_prompt_tokens_fallback = 0
         super().__init__(*args, **kwargs)
 
     # ── Generic dispatch ────────────────────────────────
 
     def _handle(self, method: str):
         """Handle any HTTP method (GET, POST, etc.) via forwarding proxy.
+
+        Phases, each its own method:
+          1. ``_resolve_target`` — upstream host/path from X-Target-Host, Host,
+             path prefix and the Authorization key prefix (SSRF-checked here);
+          2. ``_read_body`` — read, dedup, prefix-stabilize, egress-scan;
+          3. ``_request_policy`` — no-cache / sampled / canonical profile and
+             the cache key;
+          4. serve: ``_serve_streaming`` | ``_serve_no_cache`` |
+             ``_serve_cache_hit`` | ``_serve_miss``.
+        """
+        # Per-request state. Handler objects live per CONNECTION; under HTTP/1.0
+        # (the default here) that is one request, but reset explicitly so a
+        # keep-alive connection can never carry one request's counts into the next.
+        self._request_dedup_tokens = 0
+        self._run_id: str | None = None
+
+        target_host, target_path = self._resolve_target()
+        target_scheme = "https"
+
+        # SECURITY (py/full-ssrf): target_host is built from caller-controlled
+        # headers (Host / X-Target-Host). Enforce the FORWARD_HOSTS allowlist
+        # BEFORE any outbound connection so a caller can't use this localhost
+        # proxy as an SSRF relay to cloud-metadata or internal services.
+        if not _host_allowed(target_host):
+            log.warning("Blocked SSRF attempt — non-allowlisted target host %r", target_host)
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"error":"Forbidden: non-allowlisted target host. '
+                b"Custom endpoint? Add it to [forward_proxy] extra_hosts in toolrecall.toml "
+                b'(or TOOLRECALL_FORWARD_EXTRA_HOSTS) and restart the daemon."}'
+            )
+            return
+
+        body_bytes = self._read_body(method, target_path)
+        if body_bytes is None:
+            return  # already answered (413 / egress block)
+        # Detect streaming requests — bypass cache, use chunked relay
+        is_streaming = bool(body_bytes and _STREAM_RE.search(body_bytes))
+
+        p = self._request_policy(method, target_host, target_path, body_bytes)
+
+        if is_streaming:
+            self._serve_streaming(method, target_host, target_path, target_scheme, body_bytes, p)
+        elif p.no_cache:
+            self._serve_no_cache(method, target_host, target_path, target_scheme, body_bytes, p)
+        elif not self._serve_cache_hit(method, target_host, target_path, body_bytes, p):
+            self._serve_miss(method, target_host, target_path, target_scheme, body_bytes, p)
+
+    # ── _handle phases ──────────────────────────────────
+
+    def _resolve_target(self) -> tuple[str, str]:
+        """Upstream (host, path) for this request.
 
         Resolves the real target host from:
           1. X-Target-Host header (explicit override, for SDK usage)
@@ -1601,140 +1673,121 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         # Path rewrite: OpenRouter API lives under /api/v1, not /v1
         if target_host == "openrouter.ai" and target_path.startswith("/v1"):
             target_path = "/api" + target_path
+        return target_host, target_path
 
-        target_scheme = "https"
+    def _read_body(self, method: str, target_path: str) -> bytes | None:
+        """Read the request body and apply the opt-in rewrites.
 
-        # SECURITY (py/full-ssrf): target_host is built from caller-controlled
-        # headers (Host / X-Target-Host). Enforce the FORWARD_HOSTS allowlist
-        # BEFORE any outbound connection so a caller can't use this localhost
-        # proxy as an SSRF relay to cloud-metadata or internal services.
-        if not _host_allowed(target_host):
-            log.warning("Blocked SSRF attempt — non-allowlisted target host %r", target_host)
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(
-                b'{"error":"Forbidden: non-allowlisted target host. '
-                b"Custom endpoint? Add it to [forward_proxy] extra_hosts in toolrecall.toml "
-                b'(or TOOLRECALL_FORWARD_EXTRA_HOSTS) and restart the daemon."}'
-            )
-            return
-
+        Returns the bytes the provider will receive, or None when a response
+        was already sent (413 too large, 400 egress block).
+        """
         body_bytes = b""
         content_length = int(self.headers.get("Content-Length", 0))
-        is_streaming = False
-        if content_length > 0:
-            if content_length > MAX_BODY_SIZE:
-                self.send_response(413)
-                self.end_headers()
-                self.wfile.write(b'{"error":"Request too large"}')
-                return
-            body_bytes = self.rfile.read(content_length)
+        if content_length <= 0:
+            return body_bytes
+        if content_length > MAX_BODY_SIZE:
+            self.send_response(413)
+            self.end_headers()
+            self.wfile.write(b'{"error":"Request too large"}')
+            return None
+        body_bytes = self.rfile.read(content_length)
 
-            # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
-            # Rewrites duplicate large text blocks in chat-completions and
-            # messages bodies (keep-first; see _is_dedup_path). Runs BEFORE
-            # streaming detection and the cache key: streaming detection,
-            # canonicalization, hashing, forwarding and the stream tee all see
-            # the same body the provider will receive. Per-request opt-out:
-            # X-ToolRecall-No-Dedup (benchmark baseline arms use this).
-            profile_hint = (
-                self.headers.get("X-ToolRecall-Canonicalize") or ""
-            ).strip().lower() or _canonicalize_default()
-            if (
-                method == "POST"
-                and body_bytes
-                and _is_dedup_path(target_path)
-                and (self.headers.get("X-ToolRecall-No-Dedup") or "").strip()
-                not in ("1", "true", "yes")
-            ):
-                body_bytes, _dedup_stats = _maybe_dedup_body(body_bytes, profile=profile_hint)
-                # Wire-verified not-sent for THIS request (chars//4, same
-                # estimator as the dedup log line). Threaded to the usage
-                # row so every billed request carries its own Y.
-                _dedup_tokens = int(_dedup_stats["chars_saved"]) // 4 if _dedup_stats else 0
-                self._request_dedup_tokens = _dedup_tokens
-                if _dedup_stats and _dedup_tokens:
-                    self._request_dedup_blocks = int(_dedup_stats["blocks"])
-                    # Which tool's output was stubbed — the usage CSV only
-                    # knows the per-request total. Best-effort, never raises.
-                    from toolrecall import dedup_stats
+        # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
+        # Rewrites duplicate large text blocks in chat-completions and
+        # messages bodies (keep-first; see _is_dedup_path). Runs BEFORE
+        # streaming detection and the cache key: streaming detection,
+        # canonicalization, hashing, forwarding and the stream tee all see
+        # the same body the provider will receive. Per-request opt-out:
+        # X-ToolRecall-No-Dedup (benchmark baseline arms use this).
+        profile_hint = (
+            self.headers.get("X-ToolRecall-Canonicalize") or ""
+        ).strip().lower() or _canonicalize_default()
+        if (
+            method == "POST"
+            and body_bytes
+            and _is_dedup_path(target_path)
+            and (self.headers.get("X-ToolRecall-No-Dedup") or "").strip()
+            not in ("1", "true", "yes")
+        ):
+            body_bytes, _dedup_stats = _maybe_dedup_body(body_bytes, profile=profile_hint)
+            # Wire-verified not-sent for THIS request (chars//4, same
+            # estimator as the dedup log line). Threaded to the usage
+            # row so every billed request carries its own Y.
+            _dedup_tokens = int(_dedup_stats["chars_saved"]) // 4 if _dedup_stats else 0
+            self._request_dedup_tokens = _dedup_tokens
+            if _dedup_stats and _dedup_tokens:
+                # Which tool's output was stubbed — the usage CSV only
+                # knows the per-request total. Best-effort, never raises.
+                from toolrecall import dedup_stats
 
-                    dedup_stats.record(_dedup_stats.get("by_tool") or {})
+                dedup_stats.record(_dedup_stats.get("by_tool") or {})
 
-            # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
-            if (
-                method == "POST"
-                and body_bytes
-                and _is_dedup_path(target_path)
-                and _stabilize_prefix_enabled(self.headers)
-            ):
-                body_bytes, _chars_stab = _stabilize_wire_prefix(profile_hint, body_bytes)
+        # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
+        if (
+            method == "POST"
+            and body_bytes
+            and _is_dedup_path(target_path)
+            and _stabilize_prefix_enabled(self.headers)
+        ):
+            body_bytes, _chars_stab = _stabilize_wire_prefix(profile_hint, body_bytes)
 
-            # ── P6 Egress Guard hook ──────────────────────────────────────────
-            if method == "POST" and body_bytes:
-                from toolrecall.egress import egress_mode_from_config, scan_egress
+        # ── P6 Egress Guard hook ──────────────────────────────────────────
+        if method == "POST" and body_bytes:
+            from toolrecall.egress import egress_mode_from_config, scan_egress
 
-                egress_mode, allow_rules = egress_mode_from_config()
-                if egress_mode != "off":
-                    egress_res = scan_egress(body_bytes, mode=egress_mode, allow_rules=allow_rules)
-                    matches = egress_res.get("matches", [])
-                    allowed = egress_res.get("allowed", True)
-                    if matches:
-                        try:
-                            self._client.send(
-                                {
-                                    "cmd": "egress_event",
-                                    "blocked": not allowed,
-                                    "rules": [m["rule"] for m in matches],
-                                }
-                            )
-                        except Exception as e:
-                            log.debug("egress event notify failed: %s", e)
-                    if not allowed:
-                        self.send_response(400)
-                        self.send_header("Content-Type", "application/json")
-                        err_payload = json.dumps(
+            egress_mode, allow_rules = egress_mode_from_config()
+            if egress_mode != "off":
+                egress_res = scan_egress(body_bytes, mode=egress_mode, allow_rules=allow_rules)
+                matches = egress_res.get("matches", [])
+                allowed = egress_res.get("allowed", True)
+                if matches:
+                    try:
+                        self._client.send(
                             {
-                                "error": "Blocked by ToolRecall egress guard",
+                                "cmd": "egress_event",
+                                "blocked": not allowed,
                                 "rules": [m["rule"] for m in matches],
                             }
-                        ).encode("utf-8")
-                        self.send_header("Content-Length", str(len(err_payload)))
-                        self.end_headers()
-                        self.wfile.write(err_payload)
-                        return
-                    if egress_mode == "redact" and matches:
-                        body_bytes = egress_res["redacted_payload"]
+                        )
+                    except Exception as e:
+                        log.debug("egress event notify failed: %s", e)
+                if not allowed:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    err_payload = json.dumps(
+                        {
+                            "error": "Blocked by ToolRecall egress guard",
+                            "rules": [m["rule"] for m in matches],
+                        }
+                    ).encode("utf-8")
+                    self.send_header("Content-Length", str(len(err_payload)))
+                    self.end_headers()
+                    self.wfile.write(err_payload)
+                    return None
+                if egress_mode == "redact" and matches:
+                    body_bytes = egress_res["redacted_payload"]
+        return body_bytes
 
-            # Detect streaming requests — bypass cache, use chunked relay
-            if body_bytes and _STREAM_RE.search(body_bytes):
-                is_streaming = True
+    def _request_policy(
+        self, method: str, target_host: str, target_path: str, body_bytes: bytes
+    ) -> "_RequestPolicy":
+        """Cache policy and cache key for this request (sets ``self._run_id``).
 
-        # Estimate prompt tokens from request body (fallback when response
-        # body has no usage field — e.g. cached HIT or malformed response).
-        self._usage_prompt_tokens_fallback = max(1, len(body_bytes) // 4)
-        # Per-request dedup default (0) — set above only when dedup ran and
-        # stubbed something. Consumed by the usage-log calls downstream.
-        if not hasattr(self, "_request_dedup_tokens"):
-            self._request_dedup_tokens = 0
-
-        # ── Canonicalization (X-ToolRecall-Canonicalize: <profile>) ─────────
-        # Agent harnesses inject per-request volatile fields (run UUIDs,
-        # timestamps, ephemeral env state) into message content. Byte-hashing
-        # then yields a different key for semantically identical requests —
-        # measured live against Warp's server-side harness (2026-09-03):
-        # two identical tasks differed in 4 places, hit rate 0%.
-        # Canonicalization strips/replaces those fields BEFORE hashing so
-        # replay fires for identical semantics. The upstream provider still
-        # receives the ORIGINAL body — only the cache key is canonicalized.
-        # Note: canonical replays serve the cached response for a body that
-        # differs at the stripped positions only; correctness rests on those
-        # positions being genuinely non-semantic.
-        # Build cache key: hash(method + host + path + body)
+        Canonicalization (X-ToolRecall-Canonicalize: <profile>): agent harnesses
+        inject per-request volatile fields (run UUIDs, timestamps, ephemeral env
+        state) into message content. Byte-hashing then yields a different key
+        for semantically identical requests — measured live against Warp's
+        server-side harness (2026-09-03): two identical tasks differed in 4
+        places, hit rate 0%. Canonicalization strips/replaces those fields
+        BEFORE hashing so replay fires for identical semantics. The upstream
+        provider still receives the ORIGINAL body — only the cache key is
+        canonicalized. Canonical replays serve the cached response for a body
+        that differs at the stripped positions only; correctness rests on those
+        positions being genuinely non-semantic.
+        """
         # Opt-out header: X-ToolRecall-No-Cache skips BOTH the HIT lookup and
         # the store. Baseline arms in benchmarks use this to bill every pass.
-        # (Defined BEFORE the canonicalize_default fallback below, which
+        # (Evaluated BEFORE the canonicalize_default fallback below, which
         # must not apply the default profile to no-cache requests.)
         no_cache = (self.headers.get("X-ToolRecall-No-Cache") or "").strip() in (
             "1",
@@ -1768,7 +1821,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             or (os.environ.get("TOOLRECALL_RUN_ID") or "").strip()
             or None
         )
-        self._run_id = run_id
+        self._run_id = run_id  # read by the stream tee in _forward_streaming
 
         sampled = (
             method == "POST"
@@ -1801,245 +1854,279 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 hash_body = canonical
 
         # Build cache key: hash(method + host + path + body)
-        body_hash = content_digest(hash_body)
-        request_hash = api_request_hash(method, target_host, target_path, hash_body)
+        return _RequestPolicy(
+            no_cache=no_cache,
+            sampled=sampled,
+            canonical_profile=canonical_profile,
+            agent_id=agent_id,
+            run_id=run_id,
+            hash_body=hash_body,
+            body_hash=content_digest(hash_body),
+            request_hash=api_request_hash(method, target_host, target_path, hash_body),
+        )
 
-        if is_streaming:
-            # Stream cache (canonical profiles): streaming requests normally
-            # bypass the cache, but Warp's harness ALWAYS streams — so without
-            # this the api_cache is dead behind Warp (measured 2026-09-03:
-            # 0% hits despite canonical keys matching). For canonical-profile
-            # requests we (a) serve cache HITs as synthesized SSE and
-            # (b) tee MISS streams into a non-stream cache entry.
-            if canonical_profile:
-                check_cmd = {
-                    "cmd": "cached_api_check",
-                    "request_hash": request_hash,
-                    "category": _api_cache_category(method, target_path),
-                }
-                if agent_id:
-                    check_cmd["agent_id"] = agent_id
-                cached = self._client.send(check_cmd)
-                _key_trace(
-                    canonical_profile,
-                    request_hash,
-                    hash_body,
-                    bool(cached.get("cached") and 200 <= cached.get("status", 200) < 300),
-                    run_id=run_id,
-                )
-                if cached.get("cached") and 200 <= cached.get("status", 200) < 300:
-                    n = self._replay_stream_from_cache(
-                        cached, target_host, target_path, request_hash
-                    )
-                    if n is not None:
-                        raw_cached_body = cached.get("body", "")
-                        usage = _try_parse_usage(raw_cached_body) or _parse_sse_usage_tail(
-                            raw_cached_body
-                        )
-                        crt = _extract_cache_read_tokens(usage)
-                        p_hash, bust_tokens = _evaluate_prefix_bust(
-                            body_bytes, profile=canonical_profile, cache_read_tokens=crt
-                        )
-                        _log_proxy_usage(
-                            "HIT",
-                            target_host,
-                            target_path,
-                            request_hash,
-                            prompt_tokens_override=n,
-                            dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-                            prefix_hash=p_hash,
-                            cache_bust_tokens=bust_tokens,
-                        )
-                        self._maybe_notify_attribution(
-                            method, target_path, body_bytes, usage=usage, prompt_tokens=n
-                        )
-                        return  # replay written
-                # MISS (or replay failed). Two sub-cases:
-                #  - another thread is tee-storing THIS hash right now →
-                #    wait for its commit and re-check (closes the store
-                #    race: r2 fired right after r1's stream end);
-                #  - genuinely absent → go live.
-                if tee_settle.wait_settled(request_hash):
-                    cached = self._client.send(check_cmd)
-                    if cached.get("cached") and 200 <= cached.get("status", 200) < 300:
-                        n = self._replay_stream_from_cache(
-                            cached, target_host, target_path, request_hash
-                        )
-                        if n is not None:
-                            raw_cached_body = cached.get("body", "")
-                            usage = _try_parse_usage(raw_cached_body) or _parse_sse_usage_tail(
-                                raw_cached_body
-                            )
-                            crt = _extract_cache_read_tokens(usage)
-                            p_hash, bust_tokens = _evaluate_prefix_bust(
-                                body_bytes, profile=canonical_profile, cache_read_tokens=crt
-                            )
-                            _log_proxy_usage(
-                                "HIT",
-                                target_host,
-                                target_path,
-                                request_hash,
-                                prompt_tokens_override=n,
-                                dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-                                prefix_hash=p_hash,
-                                cache_bust_tokens=bust_tokens,
-                            )
-                            self._maybe_notify_attribution(
-                                method, target_path, body_bytes, usage=usage, prompt_tokens=n
-                            )
-                            return  # replay written
-                # still a MISS → live streaming, which will tee the response.
-
-            log.info(
-                "STREAM: %s %s%s — %s",
-                method,
-                target_host,
-                target_path,
-                "cache miss, tee-to-cache" if canonical_profile else "bypassing cache",
-            )
-            self._forward_streaming(
-                method,
-                target_host,
-                target_path,
-                target_scheme,
-                body_bytes,
-                canonical_profile=canonical_profile,
-                request_hash=request_hash,
-                body_for_tee=body_bytes,
-                dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-            )
-            return
-
-        if no_cache:
-            log.info(
-                "NO-CACHE: %s %s%s — %s, forwarding directly",
-                method,
-                target_host,
-                target_path,
-                "temperature > 0 (bypass_sampled)" if sampled else "opt-out header",
-            )
-            resp_status, resp_headers, resp_body = self._forward(
-                method,
-                target_host,
-                target_path,
-                target_scheme,
-                body_bytes,
-            )
-            resp_usage = _try_parse_usage(
-                resp_body.decode("utf-8", "replace") if isinstance(resp_body, bytes) else resp_body
-            )
-            crt = _extract_cache_read_tokens(resp_usage)
-            p_hash, bust_tokens = _evaluate_prefix_bust(
-                body_bytes, profile=canonical_profile, cache_read_tokens=crt
-            )
-            _log_proxy_usage(
-                "STREAM",  # counted as cache-ineligible, like streaming
-                target_host,
-                target_path,
-                request_hash,
-                resp_body.decode("utf-8", "replace"),
-                dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-                prefix_hash=p_hash,
-                cache_bust_tokens=bust_tokens,
-            )
-            self._maybe_notify_attribution(method, target_path, body_bytes, usage=resp_usage)
-            resp_body_bytes = (
-                resp_body if isinstance(resp_body, bytes) else resp_body.encode("utf-8")
-            )
-            self.send_response(resp_status)
-            self.send_header("Content-Length", str(len(resp_body_bytes)))
-            for k, v in resp_headers:
-                if k.lower() not in ("transfer-encoding", "content-encoding"):
-                    self.send_header(k, v)
-            self.send_header("X-ToolRecall-Cache", "NOCACHE")
-            self.end_headers()
-            self.wfile.write(resp_body_bytes)
-            return
-
-        # Check cache — only serve cached 2xx responses
-        check_cmd = {
+    def _api_check_cmd(self, method: str, target_path: str, p: "_RequestPolicy") -> dict:
+        cmd = {
             "cmd": "cached_api_check",
-            "request_hash": request_hash,
+            "request_hash": p.request_hash,
             "category": _api_cache_category(method, target_path),
         }
-        if agent_id:
-            check_cmd["agent_id"] = agent_id
-        cached = self._client.send(check_cmd)
-        if canonical_profile:
-            _key_trace(
-                canonical_profile,
-                request_hash,
-                hash_body,
-                bool(cached.get("cached") and 200 <= cached.get("status", 200) < 300),
-                run_id=run_id,
-            )
-        if cached.get("cached"):
-            status = cached.get("status", 200)
-            # Don't replay non-2xx responses even if cached
-            if status < 200 or status >= 300:
-                log.warning(
-                    "Skipping cached non-2xx response (status %d) for %s %s%s",
-                    status,
-                    method,
-                    target_host,
-                    target_path,
-                )
-            else:
-                log.info(
-                    "API CACHE HIT: %s %s%s (hash=%s, saved ~%s tokens)",
-                    method,
-                    target_host,
-                    target_path,
-                    request_hash[:12],
-                    cached.get("tokens_not_read_from_disk", "?"),
-                )
-                self.send_response(status)
-                for hdr_key, hdr_val in cached.get("headers", {}).items():
-                    # connection is OUR framing decision — a stored upstream
-                    # "Connection: keep-alive" makes HTTP/1.0 clients mis-frame
-                    # the replayed body (truncation/hang on socket reuse).
-                    if hdr_key.lower() not in (
-                        "transfer-encoding",
-                        "content-encoding",
-                        "connection",
-                    ):
-                        self.send_header(hdr_key, hdr_val)
-                self.send_header("X-ToolRecall-Cache", "HIT")
-                cached_body = cached["body"]
-                cached_body_bytes = (
-                    cached_body.encode("utf-8") if isinstance(cached_body, str) else cached_body
-                )
-                # Content-Length MUST be set explicitly on HIT replays: the
-                # cached header dict may lack it (or carry a stale value), and
-                # a close-delimited/keep-alive response with no length makes
-                # HTTP/1.1 clients (e.g. the Warp edge relay) block waiting for
-                # the declared body until their read timeout fires.
-                # MUST count BYTES, not str chars — multibyte UTF-8 in model
-                # output makes len(str) < len(utf-8 bytes), which truncates
-                # the client-side read and corrupts the replayed JSON.
-                self.send_header("Content-Length", str(len(cached_body_bytes)))
-                self.end_headers()
-                self.wfile.write(cached_body_bytes)
-                # Log usage — the cached body still contains the original usage field
-                cached_usage = _try_parse_usage(cached_body)
-                crt = _extract_cache_read_tokens(cached_usage)
-                p_hash, bust_tokens = _evaluate_prefix_bust(
-                    body_bytes, profile=canonical_profile, cache_read_tokens=crt
-                )
-                _log_proxy_usage(
-                    "HIT",
-                    target_host,
-                    target_path,
-                    request_hash,
-                    cached_body,
-                    dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-                    prefix_hash=p_hash,
-                    cache_bust_tokens=bust_tokens,
-                )
-                self._maybe_notify_attribution(method, target_path, body_bytes, usage=cached_usage)
-                return
+        if p.agent_id:
+            cmd["agent_id"] = p.agent_id
+        return cmd
 
-        # Cache MISS — forward to real API
+    def _record_usage(
+        self,
+        kind: str,
+        method: str,
+        target_host: str,
+        target_path: str,
+        body_bytes: bytes,
+        p: "_RequestPolicy",
+        usage: dict,
+        *,
+        response_body=None,
+        prompt_tokens: int | None = None,
+    ) -> None:
+        """Usage CSV row (+ prefix-bust fingerprint) and context-cost attribution.
+
+        One place for the tail every outcome shares; ``response_body`` is the
+        body the usage row parses (omitted for non-2xx MISS), ``prompt_tokens``
+        the replay's prompt size when the body carries none.
+        """
+        crt = _extract_cache_read_tokens(usage)
+        p_hash, bust_tokens = _evaluate_prefix_bust(
+            body_bytes, profile=p.canonical_profile, cache_read_tokens=crt
+        )
+        _log_proxy_usage(
+            kind,
+            target_host,
+            target_path,
+            p.request_hash,
+            "" if response_body is None else response_body,
+            prompt_tokens_override=prompt_tokens or 0,
+            dedup_tokens=self._request_dedup_tokens,
+            prefix_hash=p_hash,
+            cache_bust_tokens=bust_tokens,
+        )
+        self._maybe_notify_attribution(
+            method, target_path, body_bytes, usage=usage, prompt_tokens=prompt_tokens or 0
+        )
+
+    def _replay_stream_hit(
+        self,
+        cached: dict,
+        method: str,
+        target_host: str,
+        target_path: str,
+        body_bytes: bytes,
+        p: "_RequestPolicy",
+    ) -> bool:
+        """Serve a cached 2xx as synthesized SSE. True when the replay was written."""
+        if not _is_replayable_2xx(cached):
+            return False
+        n = self._replay_stream_from_cache(cached, target_host, target_path, p.request_hash)
+        if n is None:
+            return False
+        raw_cached_body = cached.get("body", "")
+        usage = _try_parse_usage(raw_cached_body) or _parse_sse_usage_tail(raw_cached_body)
+        self._record_usage(
+            "HIT", method, target_host, target_path, body_bytes, p, usage, prompt_tokens=n
+        )
+        return True
+
+    def _serve_streaming(
+        self,
+        method: str,
+        target_host: str,
+        target_path: str,
+        target_scheme: str,
+        body_bytes: bytes,
+        p: "_RequestPolicy",
+    ) -> None:
+        # Stream cache (canonical profiles): streaming requests normally
+        # bypass the cache, but Warp's harness ALWAYS streams — so without
+        # this the api_cache is dead behind Warp (measured 2026-09-03:
+        # 0% hits despite canonical keys matching). For canonical-profile
+        # requests we (a) serve cache HITs as synthesized SSE and
+        # (b) tee MISS streams into a non-stream cache entry.
+        if p.canonical_profile:
+            check_cmd = self._api_check_cmd(method, target_path, p)
+            cached = self._client.send(check_cmd)
+            _key_trace(
+                p.canonical_profile,
+                p.request_hash,
+                p.hash_body,
+                _is_replayable_2xx(cached),
+                run_id=p.run_id,
+            )
+            if self._replay_stream_hit(cached, method, target_host, target_path, body_bytes, p):
+                return
+            # MISS (or replay failed). Two sub-cases:
+            #  - another thread is tee-storing THIS hash right now →
+            #    wait for its commit and re-check (closes the store
+            #    race: r2 fired right after r1's stream end);
+            #  - genuinely absent → go live.
+            if tee_settle.wait_settled(p.request_hash):
+                cached = self._client.send(check_cmd)
+                if self._replay_stream_hit(cached, method, target_host, target_path, body_bytes, p):
+                    return
+            # still a MISS → live streaming, which will tee the response.
+
+        log.info(
+            "STREAM: %s %s%s — %s",
+            method,
+            target_host,
+            target_path,
+            "cache miss, tee-to-cache" if p.canonical_profile else "bypassing cache",
+        )
+        self._forward_streaming(
+            method,
+            target_host,
+            target_path,
+            target_scheme,
+            body_bytes,
+            canonical_profile=p.canonical_profile,
+            request_hash=p.request_hash,
+            body_for_tee=body_bytes,
+            dedup_tokens=self._request_dedup_tokens,
+        )
+
+    def _serve_no_cache(
+        self,
+        method: str,
+        target_host: str,
+        target_path: str,
+        target_scheme: str,
+        body_bytes: bytes,
+        p: "_RequestPolicy",
+    ) -> None:
+        log.info(
+            "NO-CACHE: %s %s%s — %s, forwarding directly",
+            method,
+            target_host,
+            target_path,
+            "temperature > 0 (bypass_sampled)" if p.sampled else "opt-out header",
+        )
+        resp_status, resp_headers, resp_body = self._forward(
+            method,
+            target_host,
+            target_path,
+            target_scheme,
+            body_bytes,
+        )
+        resp_usage = _try_parse_usage(
+            resp_body.decode("utf-8", "replace") if isinstance(resp_body, bytes) else resp_body
+        )
+        self._record_usage(
+            "STREAM",  # counted as cache-ineligible, like streaming
+            method,
+            target_host,
+            target_path,
+            body_bytes,
+            p,
+            resp_usage,
+            response_body=resp_body.decode("utf-8", "replace"),
+        )
+        resp_body_bytes = resp_body if isinstance(resp_body, bytes) else resp_body.encode("utf-8")
+        self.send_response(resp_status)
+        self.send_header("Content-Length", str(len(resp_body_bytes)))
+        for k, v in resp_headers:
+            if k.lower() not in ("transfer-encoding", "content-encoding"):
+                self.send_header(k, v)
+        self.send_header("X-ToolRecall-Cache", "NOCACHE")
+        self.end_headers()
+        self.wfile.write(resp_body_bytes)
+
+    def _serve_cache_hit(
+        self,
+        method: str,
+        target_host: str,
+        target_path: str,
+        body_bytes: bytes,
+        p: "_RequestPolicy",
+    ) -> bool:
+        """Replay a cached 2xx response. True when the HIT was written."""
+        cached = self._client.send(self._api_check_cmd(method, target_path, p))
+        if p.canonical_profile:
+            _key_trace(
+                p.canonical_profile,
+                p.request_hash,
+                p.hash_body,
+                _is_replayable_2xx(cached),
+                run_id=p.run_id,
+            )
+        if not cached.get("cached"):
+            return False
+        status = cached.get("status", 200)
+        # Don't replay non-2xx responses even if cached
+        if status < 200 or status >= 300:
+            log.warning(
+                "Skipping cached non-2xx response (status %d) for %s %s%s",
+                status,
+                method,
+                target_host,
+                target_path,
+            )
+            return False
+        log.info(
+            "API CACHE HIT: %s %s%s (hash=%s, saved ~%s tokens)",
+            method,
+            target_host,
+            target_path,
+            p.request_hash[:12],
+            cached.get("tokens_not_read_from_disk", "?"),
+        )
+        self.send_response(status)
+        for hdr_key, hdr_val in cached.get("headers", {}).items():
+            # connection is OUR framing decision — a stored upstream
+            # "Connection: keep-alive" makes HTTP/1.0 clients mis-frame
+            # the replayed body (truncation/hang on socket reuse).
+            if hdr_key.lower() not in (
+                "transfer-encoding",
+                "content-encoding",
+                "connection",
+            ):
+                self.send_header(hdr_key, hdr_val)
+        self.send_header("X-ToolRecall-Cache", "HIT")
+        cached_body = cached["body"]
+        cached_body_bytes = (
+            cached_body.encode("utf-8") if isinstance(cached_body, str) else cached_body
+        )
+        # Content-Length MUST be set explicitly on HIT replays: the
+        # cached header dict may lack it (or carry a stale value), and
+        # a close-delimited/keep-alive response with no length makes
+        # HTTP/1.1 clients (e.g. the Warp edge relay) block waiting for
+        # the declared body until their read timeout fires.
+        # MUST count BYTES, not str chars — multibyte UTF-8 in model
+        # output makes len(str) < len(utf-8 bytes), which truncates
+        # the client-side read and corrupts the replayed JSON.
+        self.send_header("Content-Length", str(len(cached_body_bytes)))
+        self.end_headers()
+        self.wfile.write(cached_body_bytes)
+        # Log usage — the cached body still contains the original usage field
+        self._record_usage(
+            "HIT",
+            method,
+            target_host,
+            target_path,
+            body_bytes,
+            p,
+            _try_parse_usage(cached_body),
+            response_body=cached_body,
+        )
+        return True
+
+    def _serve_miss(
+        self,
+        method: str,
+        target_host: str,
+        target_path: str,
+        target_scheme: str,
+        body_bytes: bytes,
+        p: "_RequestPolicy",
+    ) -> None:
+        """Forward to the real API, store a 2xx, relay the response."""
         log.info("API CACHE MISS: %s %s%s — forwarding...", method, target_host, target_path)
         _t_fwd = time.perf_counter()
         resp_status, resp_headers, resp_body = self._forward(
@@ -2081,18 +2168,18 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             headers_dict.pop("connection", None)
             store_cmd = {
                 "cmd": "cached_api_store",
-                "request_hash": request_hash,
+                "request_hash": p.request_hash,
                 "method": method,
                 "host": target_host,
                 "path": target_path,
-                "request_body_hash": body_hash,
+                "request_body_hash": p.body_hash,
                 "response_status": resp_status,
                 "response_headers": headers_dict,
                 "response_body": body_str,
                 "ttl": int(os.environ.get("TOOLRECALL_API_TTL", "300")),
             }
-            if getattr(self, "_run_id", None):
-                store_cmd["run_id"] = self._run_id
+            if p.run_id:
+                store_cmd["run_id"] = p.run_id
             self._client.send(store_cmd)
 
         # Respond with Content-Length (body is flat from .read())
@@ -2106,34 +2193,17 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(resp_body_bytes)
 
-        # Log usage from the live response body
-        resp_usage = _try_parse_usage(body_str)
-        crt = _extract_cache_read_tokens(resp_usage)
-        p_hash, bust_tokens = _evaluate_prefix_bust(
-            body_bytes, profile=canonical_profile, cache_read_tokens=crt
+        # Log usage from the live response body (non-2xx rows carry no body)
+        self._record_usage(
+            "MISS",
+            method,
+            target_host,
+            target_path,
+            body_bytes,
+            p,
+            _try_parse_usage(body_str),
+            response_body=body_str if 200 <= resp_status < 300 else None,
         )
-        if 200 <= resp_status < 300:
-            _log_proxy_usage(
-                "MISS",
-                target_host,
-                target_path,
-                request_hash,
-                body_str,
-                dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-                prefix_hash=p_hash,
-                cache_bust_tokens=bust_tokens,
-            )
-        else:
-            _log_proxy_usage(
-                "MISS",
-                target_host,
-                target_path,
-                request_hash,
-                dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
-                prefix_hash=p_hash,
-                cache_bust_tokens=bust_tokens,
-            )
-        self._maybe_notify_attribution(method, target_path, body_bytes, usage=resp_usage)
 
     def _maybe_notify_attribution(
         self,

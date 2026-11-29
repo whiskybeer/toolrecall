@@ -7,6 +7,7 @@ Requires:
   - ToolRecall daemon running
   - langchain, langchain-core, langchain-google-genai installed
   - GOOGLE_API_KEY env var set
+  - TOOLRECALL_RUN_LIVE_LLM=1 for TestToolRecallCacheE2E (billed Gemini calls; skipped otherwise)
 """
 
 import pytest
@@ -17,6 +18,7 @@ pytest.importorskip("langchain_core", reason="langchain-core not installed")
 pytestmark = [pytest.mark.e2e, pytest.mark.langchain]
 
 
+@pytest.mark.live_llm  # every test here makes billed Gemini calls
 class TestToolRecallCacheE2E:
     """Real daemon tests for ToolRecallCache (LangChain LLM cache)."""
 

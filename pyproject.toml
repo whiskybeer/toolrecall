@@ -29,9 +29,10 @@ testpaths = ["tests"]
 markers = [
     "e2e: End-to-end tests that spawn a real daemon subprocess",
     "adk: Google ADK adapter tests (requires google-adk)",
-    "adk_llm: Google ADK full agent tests (requires GEMINI_API_KEY)",
+    "adk_llm: Google ADK full agent tests (requires GEMINI_API_KEY; skipped unless TOOLRECALL_RUN_LIVE_LLM=1)",
     "slow: Tests with real sleeps, socket timeouts, or heavy I/O",
     "langchain: LangChain adapter tests (requires langchain-core)",
+    "live_llm: Calls a real, billed LLM; skipped unless TOOLRECALL_RUN_LIVE_LLM=1",
 ]
 
 [project.optional-dependencies]

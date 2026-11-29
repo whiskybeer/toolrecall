@@ -484,14 +484,14 @@ def get_saver(ttl: Optional[int] = None, serde: Optional[Any] = None):
             if parsed is None:
                 return None
             chk = parsed["checkpoint"]
-            cfg = {
+            cfg: Any = {  # a RunnableConfig (TypedDict) at runtime
                 "configurable": {
                     "thread_id": thread_id,
                     "checkpoint_ns": ns,
                     "checkpoint_id": parsed["checkpoint_id"],
                 }
             }
-            parent_cfg = None
+            parent_cfg: Any = None
             if parsed["parent"] is not None:
                 parent_cfg = {
                     "configurable": {

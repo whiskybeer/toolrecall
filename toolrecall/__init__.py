@@ -33,9 +33,9 @@ def __getattr__(name):
 
         return getattr(_mod, name)
     if name in ("docs_search", "docs_get_page"):
-        from toolrecall import docs as _mod
+        from toolrecall import docs as _docs_mod
 
-        return getattr(_mod, name)
+        return getattr(_docs_mod, name)
     if name == "Config":
         from toolrecall.config import Config
 

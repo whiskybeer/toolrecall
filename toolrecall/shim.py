@@ -40,7 +40,12 @@ import threading
 import time
 from collections import OrderedDict
 
+from typing import TYPE_CHECKING
+
 from toolrecall.lazylog import get_logger as _get_logger
+
+if TYPE_CHECKING:
+    from typing import Any, Callable
 
 _log = _get_logger("toolrecall.shim")  # `import logging` costs ~35 ms per process; defer it
 
@@ -108,7 +113,7 @@ def _exit_shim(prev: bool):
 
 
 # ─── Lazy-load client on first call ───
-_TR = None
+_TR: "dict[str, Callable[..., Any]] | bool | None" = None
 
 
 def _get_tr():
