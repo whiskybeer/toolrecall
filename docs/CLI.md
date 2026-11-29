@@ -128,12 +128,26 @@ Most commands accept `--help` / `-h` for per-command usage and options
   `dedup-stats` attributes stubbed duplicates to the specific tool that produced
   them (e.g. `skills_list`, `read_file`, `git_status`) via the OpenAI `tool_call_id`
   or `name` field.
+- **Flags:**
+  - `--by-agent` — split the ledger by calling agent. The table is keyed
+    `(tool, agent_id)`, so two agents stubbing the same tool stay separate
+    (one daemon can serve several agents at once). Identity precedence is
+    `X-ToolRecall-Agent` header → `TOOLRECALL_AGENT_ID` → unattributed.
+  - `--agent-id <id>` — only that agent's rows (same output shape as `--by-agent`).
+  - `--by-agent` and `--agent-id` are additive: without them the view is
+    aggregated across agents, which reconciles with the CSV, and it prints a
+    `merged across N agents` line when more than one agent contributed so a
+    merged number is never mistaken for an attributable one.
 - **Output:** Columns for `tool`, `stubs` (duplicate blocks stubbed), `tokens saved`
   (estimated as `chars // 4` matching `proxy_usage.csv`), `share` percentage,
-  `requests` affected, and timestamp of the `last` stub event.
+  `requests` affected, and timestamp of the `last` stub event. The per-agent view
+  adds an `agent` column and lists each agent's tools beneath it;
+  `(unattributed)` is the `agent_id = ''` bucket (legacy rows and callers that
+  declared no identity), never a guess at who was running.
 - **Fail-safe:** Reads from the lazy `dedup_by_tool` table. If no duplicate blocks
   have been stubbed yet, explains that dedup only stubs identical blocks (≥800 chars)
-  and notes that an empty table is not proof of breakage.
+  and notes that an empty table is not proof of breakage. A legacy single-key
+  table is upgraded in place on first use, with old rows kept as `''`.
 
 ### `toolrecall index`
 

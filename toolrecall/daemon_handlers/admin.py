@@ -48,6 +48,7 @@ class AdminHandlersMixin:
             "emit_context_hints": self.cfg.mcp_emit_context_hints,
             "client_hint_policy": self.cfg.mcp_client_hint_policy,
             "recall_enabled": self.cfg.recall_enabled,
+            "spill_enabled": self.cfg.spill_enabled is True,
             "failure_ledger_enabled": bool(self.cfg.get("cache", "failure_ledger", default=True)),
             "multiplex_servers": list(self.multiplexer._sessions.keys()),
             "gateway": bool(self.cfg.mcp_multiplex_gateway),
@@ -144,21 +145,88 @@ class AdminHandlersMixin:
         return {"node_id": nid}
 
     def _handle_recall_get(self, req: dict) -> dict:
-        """Restore a persisted block by node_id."""
-        if not self.cfg.recall_enabled:
-            return {"error": "recall tier disabled (enable [recall].enabled)"}
+        """Restore a persisted block by node_id (full, sliced, or query-filtered)."""
+        # Explicit True check avoids treating an unconfigured MagicMock attribute as enabled.
+        if not (self.cfg.recall_enabled or self.cfg.spill_enabled is True):
+            return {"error": "recall tier disabled (enable [recall].enabled or [spill].enabled)"}
         node_id_ = req.get("node_id", "")
         if not node_id_:
             return {"error": "Missing 'node_id'"}
+
+        def _opt_int(key: str) -> int | None:
+            val = req.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                raise ValueError(f"Invalid '{key}'")
+            return int(val)
+
+        try:
+            start_line = _opt_int("start_line")
+            end_line = _opt_int("end_line")
+        except (TypeError, ValueError):
+            return {"error": "Invalid 'start_line' or 'end_line'"}
+
+        raw_query = req.get("query")
+        query = str(raw_query) if raw_query is not None and raw_query != "" else None
+
         from toolrecall import recall
 
-        entry = recall.get(node_id_)
+        entry = recall.get(
+            node_id_,
+            start_line=start_line,
+            end_line=end_line,
+            query=query,
+        )
         if entry is not None:
             # Accounting: a get hit = tokens served from the recall sink
             # that would have been re-sent into the context.
             tokens = int(entry.get("tokens") or 0)
             _cache_record("recall", hit=True, io_tokens_saved=tokens, context_tokens=tokens)
         return {"entry": entry}
+
+    def _handle_spill_output(self, req: dict) -> dict:
+        """Spill an oversized tool output to ``recall_cache`` and return a bounded preview."""
+        if self.cfg.spill_enabled is not True:
+            return {
+                "spilled": False,
+                "disabled": True,
+                "reason": "spill disabled (enable [spill].enabled)",
+            }
+        content = req.get("content", "")
+        tool_name = str(req.get("tool_name") or "terminal")
+        agent_id = req.get("agent_id")
+        raw_max = req.get("max_bytes")
+        if raw_max is not None and not isinstance(raw_max, bool):
+            try:
+                max_bytes = max(512, int(raw_max))
+            except (TypeError, ValueError):
+                max_bytes = self.cfg.spill_max_bytes
+        else:
+            max_bytes = self.cfg.spill_max_bytes
+
+        from toolrecall import spill
+
+        allowed = (
+            self.cfg.spill_tools if self.cfg.spill_tools is not None else spill.DEFAULT_SPILL_TOOLS
+        )
+        res = spill.spill_payload(
+            content,
+            tool_name=tool_name,
+            max_bytes=max_bytes,
+            ttl=self.cfg.spill_ttl,
+            allowed_tools=allowed,
+            exclude_tools=self.cfg.spill_exclude_tools,
+        )
+        if res.get("spilled"):
+            _cache_record(
+                "spill",
+                hit=False,
+                tokens_not_sent_measured=int(res["saved_tokens"]),
+                path=tool_name,
+                agent_id=agent_id,
+            )
+        return res
 
     def _handle_recall_stats(self, req: dict) -> dict:
         """Return recall-cache aggregate totals."""

@@ -1232,6 +1232,7 @@ class DaemonServer(  # noqa: E302 — placed immediately before its section
         "recall_store": "_handle_recall_store",
         "recall_get": "_handle_recall_get",
         "recall_stats": "_handle_recall_stats",
+        "spill_output": "_handle_spill_output",
     }
     # Agent-facing tools whose calls are counted for `toolrecall tool-usage`.
     _COUNTED_ROUTES: frozenset[str] = frozenset(

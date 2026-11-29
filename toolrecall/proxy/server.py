@@ -202,6 +202,24 @@ PATH_ROUTES: list[tuple[str, str]] = [
 ]
 
 
+def _resolve_request_agent(headers) -> str:
+    """Caller identity for this request, or ``''`` when it declared none.
+
+    Precedence is header → env → nothing, and it is defined ONCE because two
+    call sites depend on it: the per-agent dedup ledger (which must not merge
+    two agents' stubs of the same tool) and the ``agent_id`` stamped onto
+    daemon commands. They drifting apart would silently split attribution.
+
+    Explicitly not authenticated metadata — see docs/AGENT_TRACKING.md.
+    """
+    return (
+        ((headers.get("X-ToolRecall-Agent") or "").strip())
+        or os.environ.get("TOOLRECALL_AGENT_ID")
+        or os.environ.get("TOOLRECALL_AGENT")
+        or ""
+    )
+
+
 class _RequestPolicy(typing.NamedTuple):
     """How ForwardProxyHandler treats one request, and its cache key."""
 
@@ -386,7 +404,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 # knows the per-request total. Best-effort, never raises.
                 from toolrecall import dedup_stats
 
-                dedup_stats.record(_dedup_stats.get("by_tool") or {})
+                dedup_stats.record(
+                    _dedup_stats.get("by_tool") or {},
+                    agent_id=_resolve_request_agent(self.headers),
+                )
 
         # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
         if (
@@ -471,12 +492,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             "yes",
         )
 
-        agent_id = (
-            (self.headers.get("X-ToolRecall-Agent") or "").strip()
-            or os.environ.get("TOOLRECALL_AGENT_ID")
-            or os.environ.get("TOOLRECALL_AGENT")
-            or ""
-        )
+        agent_id = _resolve_request_agent(self.headers)
 
         run_id = (
             (

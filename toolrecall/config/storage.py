@@ -162,6 +162,55 @@ class StorageConfigMixin:
             return 0.0
 
     @property
+    def spill_enabled(self) -> bool:
+        """Enable spill-at-write-time output blobs (opt-in, default OFF).
+
+        Env override: TOOLRECALL_SPILL_ENABLED=true
+        """
+        val = self.get("spill", "enabled", default=False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+
+    @property
+    def spill_max_bytes(self) -> int:
+        """Byte threshold above which tool outputs spill to ``recall_cache`` (min 512)."""
+        val = self.get("spill", "max_bytes", default=4096)
+        if isinstance(val, bool) or val is None:
+            return 4096
+        try:
+            return max(512, int(val))
+        except (TypeError, ValueError):
+            return 4096
+
+    @property
+    def spill_ttl(self) -> float:
+        """Seconds before spilled blobs expire (default 86400; 0 = never)."""
+        val = self.get("spill", "ttl", default=86400.0)
+        if isinstance(val, bool) or val is None:
+            return 86400.0
+        try:
+            return max(0.0, float(val))
+        except (TypeError, ValueError):
+            return 86400.0
+
+    @property
+    def spill_tools(self) -> frozenset[str] | None:
+        """Optional tool allowlist overriding ``spill.DEFAULT_SPILL_TOOLS``."""
+        val = self.get("spill", "tools", default=None)
+        if isinstance(val, (list, tuple, set, frozenset)):
+            return frozenset(str(x).strip() for x in val if str(x).strip())
+        return None
+
+    @property
+    def spill_exclude_tools(self) -> frozenset[str]:
+        """Additional tool names excluded from spilling."""
+        val = self.get("spill", "exclude_tools", default=None)
+        if isinstance(val, (list, tuple, set, frozenset)):
+            return frozenset(str(x).strip() for x in val if str(x).strip())
+        return frozenset()
+
+    @property
     def turso_api_base(self) -> str:
         """Turso Platform API base URL. Customizable for self-hosted/proxy.
         Default: https://api.turso.tech

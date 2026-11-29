@@ -524,19 +524,25 @@ def cmd_dedup_stats():
 
     The usage CSV carries one dedup_tokens figure per request; this is the
     per-tool breakdown (same chars//4 estimator, so the sums reconcile).
+
+    Flags:
+      --by-agent         Split by calling agent (a shared daemon serves several)
+      --agent-id <id>    Only this agent's stubs
     """
     import time as _time
 
-    from toolrecall.dedup_stats import per_tool
+    from toolrecall import dedup_stats
 
-    rows = per_tool()
+    agent_filter = _cli_arg_value("--agent-id")
+    by_agent = "--by-agent" in sys.argv or agent_filter is not None
+
+    if by_agent:
+        _print_dedup_by_agent(_time, dedup_stats, agent_filter)
+        return
+
+    rows = dedup_stats.per_tool()
     if not rows:
-        print("No request-dedup stubs recorded yet.")
-        print()
-        print("  Dedup only fires when a request contains the SAME large block twice")
-        print("  (>= 800 chars, byte-identical). Measured 2026-10-01 over 385 sessions:")
-        print("  that is rare — about 1 % of large tool outputs, 43 % for skills_list.")
-        print("  An empty table is NOT proof that dedup is broken.")
+        _print_no_dedup_yet()
         return
     total = sum(r["tokens_saved"] for r in rows) or 1
     print(f"{'tool':24} {'stubs':>7} {'tokens saved':>13} {'share':>7} {'requests':>9}  last")
@@ -547,6 +553,66 @@ def cmd_dedup_stats():
             f"{100 * r['tokens_saved'] / total:>6.1f}% {r['requests']:>9}  {last}"
         )
     print()
+    # A merged row is only honest if the reader knows it is merged: on a shared
+    # daemon two agents stubbing the same tool land in one line here. Point at
+    # the attributable view instead of silently averaging them.
+    contributors = [a for a in dedup_stats.agents() if a["tokens_saved"]]
+    if len(contributors) > 1:
+        parts = " · ".join(
+            f"{a['agent_id'] or '(unknown)'} {a['tokens_saved']:,}" for a in contributors[:4]
+        )
+        print(f"  merged across {len(contributors)} agents: {parts}")
+        print("  run `toolrecall dedup-stats --by-agent` to attribute it")
+        print()
+    print("  tokens = chars // 4, the same estimator as dedup_tokens in proxy_usage.csv")
+
+
+def _print_no_dedup_yet() -> None:
+    print("No request-dedup stubs recorded yet.")
+    print()
+    print("  Dedup only fires when a request contains the SAME large block twice")
+    print("  (>= 800 chars, byte-identical). Measured 2026-10-01 over 385 sessions:")
+    print("  that is rare — about 1 % of large tool outputs, 43 % for skills_list.")
+    print("  An empty table is NOT proof that dedup is broken.")
+
+
+def _print_dedup_by_agent(_time, dedup_stats, agent_filter):
+    """Attributable view: per-agent totals, then that agent's tools beneath."""
+    rows = dedup_stats.per_agent(agent_id=agent_filter)
+    if not rows:
+        if agent_filter:
+            print(f"No request-dedup stubs recorded for agent {agent_filter!r}.")
+        else:
+            _print_no_dedup_yet()
+        return
+
+    by_agent: dict = {}
+    for r in rows:
+        by_agent.setdefault(r["agent_id"], []).append(r)
+    total = sum(r["tokens_saved"] for r in rows) or 1
+
+    label = " (filtered)" if agent_filter else ""
+    print(f"Per-agent request-dedup stubs{label}")
+    print(f"{'agent':30} {'stubs':>7} {'tokens saved':>13} {'share':>7}  last")
+    for who, items in sorted(
+        by_agent.items(), key=lambda kv: -sum(r["tokens_saved"] for r in kv[1])
+    ):
+        saved = sum(r["tokens_saved"] for r in items)
+        blocks = sum(r["blocks"] for r in items)
+        last = max((r["last_at"] or 0) for r in items)
+        name = who or "(unattributed)"
+        print(
+            f"{name[:30]:30} {blocks:>7} {saved:>13,} "
+            f"{100 * saved / total:>6.1f}%  {_time.strftime('%Y-%m-%d %H:%M', _time.localtime(last))}"
+        )
+        for r in items:
+            print(f"    {r['tool'][:26]:26} {r['blocks']:>7} {r['tokens_saved']:>13,}")
+    print()
+    if any(not r["agent_id"] for r in rows):
+        print("  (unattributed) = caller sent no X-ToolRecall-Agent header and no")
+        print("  TOOLRECALL_AGENT_ID. Legacy rows are kept here rather than credited")
+        print("  to whichever agent happened to be running at migration time.")
+        print()
     print("  tokens = chars // 4, the same estimator as dedup_tokens in proxy_usage.csv")
 
 

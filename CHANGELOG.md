@@ -62,6 +62,9 @@
 - `toolrecall hook claude print-config` prints an absolute command; re-run it if your hook config still says `python3 -m …`.
 - Reading `~/.claude.json`, `~/.claude/.credentials.json`, `~/.hermes/auth.json`, shell history and similar through ToolRecall is now refused even inside an allowed directory.
 - `[cache].hash_algorithm = "md5"` warns (deprecated); an unrecognised value warns and uses sha256 instead of silently using md5.
+- **Request-dedup savings are attributable per agent** (`toolrecall/dedup_stats.py`, `toolrecall/proxy/server.py`, `toolrecall/cli/stats.py`). The ledger is keyed `(tool, agent_id)`; on a shared daemon two agents stubbing the same tool previously merged into one row, which made any per-agent dedup claim unverifiable. `dedup-stats --by-agent` / `--agent-id <id>` read the new dimension, and the merged default view says so when N agents contributed. The legacy single-key table is rebuilt in place on first use with its rows kept as unattributed (`''`), never credited to whoever was running. New `toolrecall dedup-stats --by-agent`.
+- The MCP bridge's identity is now carried through `mcp_cache` rows and the shim's `dedup_tokens` counter, so `access_log.agent_id` is populated for MCP and shim stubs instead of `NULL`.
+- To attribute **Hermes' own LLM traffic** (request-body dedup happens in the proxy, not the bridge): `hermes config set model.default_headers.X-ToolRecall-Agent hermes`. Takes effect for new agent sessions; no prompt-cache cost. Harness compactors must send `agent_id` with their `dedup_tokens` telemetry — a path prefix is not attribution (see `docs/AGENT_TRACKING.md`).
 
 ## [0.8.26] — 2026-11-17
 

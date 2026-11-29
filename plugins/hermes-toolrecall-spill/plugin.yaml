@@ -1,0 +1,12 @@
+name: toolrecall-spill
+version: 1.0.0
+description: >-
+  Spills oversized Hermes tool outputs into ToolRecall's recall_cache before they
+  enter the prompt, returning a bounded head+tail preview with a recall_get
+  pointer while preserving append-only provider prefix caching. Optional
+  integration: toolrecall absent, daemon down, or [spill].enabled=false is a
+  silent fail-open no-op. Lives outside hermes-agent so it survives `hermes update`.
+author: Robin Schultka
+kind: backend
+provides_hooks:
+  - transform_tool_result

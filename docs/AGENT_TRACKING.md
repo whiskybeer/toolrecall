@@ -203,6 +203,78 @@ CREATE TABLE IF NOT EXISTS agent_cache_stats (
 
 The `access_log` table also has an `agent_id TEXT` column (nullable) for per-operation traces.
 
+## Request-dedup attribution (`dedup_by_tool`)
+
+The per-tool dedup ledger is keyed `(tool, agent_id)`, not `tool` alone. The
+question it answers is "which agent's stubbed block was that?", and on a machine
+where two agents share one daemon a single-key table cannot answer it — the
+Hermes stub and the Antigravity stub of the same tool would land in one row.
+
+Identity resolution for the proxy path is, in order:
+
+1. `X-ToolRecall-Agent` request header
+2. `TOOLRECALL_AGENT_ID` in the proxy's environment
+3. `''` — recorded as **unattributed**, never guessed
+
+The MCP bridge resolves `TOOLRECALL_AGENT_ID` (falling back to the `clientInfo`
+handshake name) and stamps `agent_id` on every daemon command, so bridge-served
+reads and stubs are attributed without any extra setup. The shim stub counter
+does the same for shim-origin stubs.
+
+View it with:
+
+```bash
+toolrecall dedup-stats --by-agent        # per-agent totals, tools beneath each
+toolrecall dedup-stats --agent-id hermes # one agent
+toolrecall dedup-stats                   # merged; says so when N agents contributed
+```
+
+An `agent_id` of `''` in the ledger is not a bug: it is the honest bucket for
+legacy rows (written before the key existed) and for callers that declared no
+identity. The upgrade rebuilds the table in place and keeps those rows there
+rather than crediting them to whoever happened to be running at migration time.
+
+**To attribute Hermes' own LLM traffic**, the proxy must receive the header —
+Hermes' provider entry needs it, because that traffic never passes through the
+MCP bridge. In this build the header goes on the model client, not on a
+`providers.<name>` entry:
+
+```bash
+hermes config set model.default_headers.X-ToolRecall-Agent hermes
+```
+
+which writes:
+
+```yaml
+model:
+  default_headers:
+    X-ToolRecall-Agent: hermes
+```
+
+`AIAgent._apply_user_default_headers()` merges it into the OpenAI client kwargs
+(`model.default_headers` → user wins over SDK defaults), and the proxy resolves
+it per request. Headers do not participate in the provider's prompt-prefix
+cache, so the change costs nothing at billing. It takes effect for **new agent
+sessions** — an already-running session keeps the client it was built with, so
+no gateway restart is required to adopt it, only a new session.
+
+### Harness-side compactors (Antigravity / Claude Code / OpenCode)
+
+A compactor that replaces a command's output with a summary reports its saving
+through the same `dedup_tokens` command, and **must send `agent_id`**. A path
+prefix alone (`antigravity:compact:git`) is documentation, not attribution: the
+row lands in the `''` bucket and merges with every other agent compacting the
+same command. `toolrecall/compact.py` now sends `agent_id=<slug>` with
+`path=<slug>:compact:<label>`, so agy-compacted savings appear as
+`antigravity` in `dedup-stats --by-agent` rather than as unattributed.
+
+Any other compactor has the same two-line obligation:
+
+```python
+{"cmd": "dedup_tokens", "tokens": n, "agent_id": "my-harness",
+ "path": "my-harness:compact:git"}
+```
+
 ## Principles
 
 | Principle | How agent tracking respects it |

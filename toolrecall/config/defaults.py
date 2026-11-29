@@ -63,6 +63,9 @@ ENV_MAP = {
     "TOOLRECALL_TRACKER_PERSIST_TTL": ("tracker", "persist_ttl"),
     "TOOLRECALL_RECALL_ENABLED": ("recall", "enabled"),
     "TOOLRECALL_RECALL_TTL": ("recall", "ttl"),
+    "TOOLRECALL_SPILL_ENABLED": ("spill", "enabled"),
+    "TOOLRECALL_SPILL_MAX_BYTES": ("spill", "max_bytes"),
+    "TOOLRECALL_SPILL_TTL": ("spill", "ttl"),
     "TOOLRECALL_DOCS_INDEX_TTL": ("docs", "index_ttl"),
     # Knowledge-index compaction (see toolrecall.docs _maybe_compact_index)
     "TOOLRECALL_DOCS_COMPACT": ("docs", "compact"),
@@ -181,6 +184,7 @@ def _apply_env_overrides(config: dict) -> dict:
             "compact_ratio",
             "compact_min_fts_mb",
             "delta_min_saving_ratio",
+            "ttl",
         }
     )
     # List-typed keys: an env value without a comma is still a one-element

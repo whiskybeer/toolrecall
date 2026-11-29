@@ -76,6 +76,15 @@ log_shell_fallback = true
 enabled = false
 # summarizer = ""   # Phase 2: optional external summarize command for enrichment
 
+# ─── Spill-at-Write-Time (opt-in, default OFF) ───────
+# Persist oversized tool outputs in recall_cache before they enter context,
+# leaving a bounded head+tail preview + recall_get(node_id) pointer.
+# OFF by default — zero change to tool outputs until enabled.
+[spill]
+enabled = false
+max_bytes = 4096
+ttl = 86400
+
 # ─── Shared Network Daemon (opt-in, default OFF) ──────
 # A6: let a whole team share one warm cache over TCP.
 # OFF by default — with this section untouched the daemon is byte-identical

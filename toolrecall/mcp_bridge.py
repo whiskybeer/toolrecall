@@ -309,14 +309,26 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "recall_get",
-        "description": "Restore a persisted content block by node_id (raw bytes + summary).",
+        "description": "Restore a persisted content block by node_id (full, line-sliced, or query-filtered).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "node_id": {
                     "type": "string",
-                    "description": "node_id returned by recall_store.",
-                }
+                    "description": "node_id returned by recall_store or a [toolrecall spill] preview.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional 1-based start line for sliced retrieval.",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional 1-based inclusive end line for sliced retrieval.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter returning matching hunks.",
+                },
             },
             "required": ["node_id"],
         },
@@ -827,6 +839,7 @@ class MCPBridge:
         allow_invalidate = info.get("allow_invalidate", False)
         multiplex_enabled = info.get("multiplex_enabled", False)
         recall_enabled = info.get("recall_enabled", False)
+        spill_enabled = info.get("spill_enabled", False)
         gateway = info.get("gateway", False)
 
         tools = []
@@ -836,7 +849,9 @@ class MCPBridge:
                 continue
             if name == "cache_invalidate" and not allow_invalidate:
                 continue
-            if name in ("recall_store", "recall_get") and not recall_enabled:
+            if name == "recall_store" and not recall_enabled:
+                continue
+            if name == "recall_get" and not (recall_enabled or spill_enabled):
                 continue
             if name in ("mcp_call", "mcp_list_servers") and not multiplex_enabled:
                 continue

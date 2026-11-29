@@ -777,10 +777,42 @@ def recall_store(
     return client.send(payload)
 
 
-def recall_get(node_id: str) -> dict:
-    """Restore a persisted block by node_id (raw bytes + summary)."""
+def recall_get(
+    node_id: str,
+    *,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    query: str | None = None,
+) -> dict:
+    """Restore a persisted block by node_id (verbatim, sliced, or query-filtered)."""
     client = _get_client()
-    payload = {"cmd": "recall_get", "node_id": node_id}
+    payload: dict = {"cmd": "recall_get", "node_id": node_id}
+    if start_line is not None:
+        payload["start_line"] = start_line
+    if end_line is not None:
+        payload["end_line"] = end_line
+    if query is not None:
+        payload["query"] = query
+    return client.send(payload)
+
+
+def spill_output(
+    content: str,
+    *,
+    tool_name: str = "terminal",
+    max_bytes: int | None = None,
+    agent_id: str | None = None,
+) -> dict:
+    """Persist an oversized tool output in the daemon and return a bounded preview."""
+    client = _get_client()
+    payload: dict = {
+        "cmd": "spill_output",
+        "content": content,
+        "tool_name": tool_name,
+    }
+    if max_bytes is not None:
+        payload["max_bytes"] = max_bytes
+    _add_agent_id(payload, agent_id)
     return client.send(payload)
 
 

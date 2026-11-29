@@ -65,15 +65,36 @@ _lock = threading.Lock()
 _instance: FileStubSession | None = None
 
 
+def _agent_for_counter() -> str:
+    """Identity for the measured-tier counter: env first, then shim detection.
+
+    Same precedence as the MCP bridge. Without it the ``dedup_tokens`` row lands
+    with ``agent_id = NULL`` and the stub is unattributable — which is exactly
+    how shim-origin stubs were showing up in the ledger.
+    """
+    explicit = (
+        os.environ.get("TOOLRECALL_AGENT_ID") or os.environ.get("TOOLRECALL_AGENT") or ""
+    ).strip()
+    if explicit:
+        return explicit
+    try:
+        from toolrecall.shim import _agent_identity
+
+        return (_agent_identity() or "").strip()
+    except Exception:
+        return ""
+
+
 def _counter(tokens: int, path: str, note: str = "") -> None:
     """Measured-tier counter: fire-and-forget daemon cmd (stub_core calls this)."""
     from toolrecall.transport import DEFAULT_PATH as _dp
     from toolrecall.transport import TransportClient as _tc
 
-    _tc(_dp).send(
-        {"cmd": "dedup_tokens", "tokens": int(tokens), "path": path},
-        timeout=2.0,
-    )
+    payload = {"cmd": "dedup_tokens", "tokens": int(tokens), "path": path}
+    who = _agent_for_counter()
+    if who:
+        payload["agent_id"] = who
+    _tc(_dp).send(payload, timeout=2.0)
 
 
 def _resolve_ttl() -> float:

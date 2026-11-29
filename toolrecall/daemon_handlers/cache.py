@@ -139,9 +139,16 @@ class CacheHandlersMixin:
         from toolrecall.cache import cached_shell_exec
 
         result = cached_shell_exec(command, cwd=req.get("cwd"))
-        # Record mcp_cache stats when request originates from MCP bridge
+        # Record mcp_cache stats when request originates from MCP bridge.
+        # Identity is threaded through: the bridge stamps agent_id on every
+        # request, and dropping it here is what made MCP rows unattributable.
         if req.get("mcp_origin"):
-            _cache_record("mcp_cache", hit=result.get("cached", False), path=inner)
+            _cache_record(
+                "mcp_cache",
+                hit=result.get("cached", False),
+                path=inner,
+                agent_id=req.get("agent_id") or req.get("client"),
+            )
         return result
 
     def _handle_terminal(self, req: dict) -> dict:
@@ -164,7 +171,12 @@ class CacheHandlersMixin:
         result = _cache_terminal(command, ttl=ttl, cwd=req.get("cwd"), agent_id=agent_id)
         # Record mcp_cache stats when request originates from MCP bridge
         if req.get("mcp_origin"):
-            _cache_record("mcp_cache", hit=result.get("cached", False), path=command)
+            _cache_record(
+                "mcp_cache",
+                hit=result.get("cached", False),
+                path=command,
+                agent_id=agent_id,
+            )
         # Compaction epoch (see __init__): same signal as the read path, so a
         # terminal-only turn cannot miss a compaction. Defensive read for the
         # same reason as the read stamp.
@@ -200,7 +212,12 @@ class CacheHandlersMixin:
             self._context.mark_dirty(path)
         # Record mcp_cache stats when request originates from MCP bridge
         if req.get("mcp_origin"):
-            _cache_record("mcp_cache", hit=result.get("unchanged", False), path=path)
+            _cache_record(
+                "mcp_cache",
+                hit=result.get("unchanged", False),
+                path=path,
+                agent_id=req.get("agent_id") or req.get("client"),
+            )
         return result
 
     def _handle_patch(self, req: dict) -> dict:
@@ -229,7 +246,12 @@ class CacheHandlersMixin:
             self._context.mark_dirty(path)
         # Record mcp_cache stats when request originates from MCP bridge
         if req.get("mcp_origin"):
-            _cache_record("mcp_cache", hit=result.get("unchanged", False), path=path)
+            _cache_record(
+                "mcp_cache",
+                hit=result.get("unchanged", False),
+                path=path,
+                agent_id=req.get("agent_id") or req.get("client"),
+            )
         return result
 
     def _handle_status(self, req: dict) -> dict:
