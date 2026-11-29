@@ -7,7 +7,7 @@ real local transcripts; methodology and raw figures are in
 
 > **Verdict.** ToolRecall helps **Claude Code** mainly in one situation clearly (repeat headless runs) and one opt-in headroom situation (marathon sessions):
 > 1. **Repeat headless runs of the same task** (CI re-runs, eval/benchmark iteration, agent regression tests): forward-proxy replay serves repeated calls from cache at $0 (**−45%** after 2 runs, **−72%** after 4 on SWE-bench Sonnet; first run no saving).
-> 2. **Opt-in lossless context headroom on marathon sessions (`working_set_anthropic = true`):** Because Claude Code uses `ttl: "1h"` prompt caching (`20:1` write:read at API list rates; `~40:1` under Claude CLI quota accounting) and already dedups unchanged reads natively, proxy **Working Set eviction is OFF by default for Anthropic/Claude** (`TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=0`). Opting in cuts peak context (**−30.1%** on 40 SWE-bench issues; **−21.9%** on 4-task DeepSWE) and prompt tokens (**−21.3%** / **−21.4%**), while billed cost ranges from modest reductions to slight increases depending on session length (**−7.6%** 5m / **−4.1%** 1h API cost, **`+4.5%`** CLI 1h cost on 40 issues; **`+13.0%`** CLI cost on 4-task DeepSWE). *(Sign convention: negative `%` = cheaper / fewer tokens; positive `%` = costlier / more tokens.)*
+> 2. **Opt-in context headroom on marathon sessions (`working_set_anthropic = true`):** Because Claude Code uses `ttl: "1h"` prompt caching (`20:1` write:read at API list rates; `~40:1` under Claude CLI quota accounting) and already dedups unchanged reads natively, proxy **Working Set eviction is OFF by default for Anthropic/Claude** (`TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=0`). Opting in cuts peak context (**−30.1%** on 40 SWE-bench issues; **−21.9%** on 4-task DeepSWE) and prompt tokens (**−21.3%** / **−21.4%**). Treat it as headroom, not a saving: cost is roughly neutral to worse (**−7.6%** 5m / **−4.1%** 1h API cost but **`+4.5%`** CLI 1h cost on 40 issues at the `30k` trigger; **`+7.9%`** 5m / **`+10.4%`** 1h API and **`+13.0%`** CLI cost on 4 DeepSWE tasks at the shipped `60k` `ttl: "1h"` default). Every figure is one run per arm. *(Sign convention: negative `%` = cheaper / fewer tokens; positive `%` = costlier / more tokens.)*
 >
 > For **short one-off or interactive sessions** (`< 30k` tokens 5m / `< 60k` 1h), Working Set does not fire even when enabled and token savings are ~0%: Claude Code already stubs unchanged re-reads, and repeated identical tool output rarely occurs in real sessions (0 of 3,015 tool results in 193 local sessions).
 >
@@ -18,7 +18,7 @@ real local transcripts; methodology and raw figures are in
 | Your Claude Code Setup & Workflow | ToolRecall Value | Why |
 |-----------------------------------|:----------------:|-----|
 | **Short / Medium Interactive Chat (solo)** | ❌ **Skip for token savings** | Working Set is **OFF by default** for Anthropic/Claude; Claude Code's native prompt cache and `file_unchanged` stubs already handle short/medium runs. |
-| **Marathon Interactive / Continuous Sessions** (`ANTHROPIC_BASE_URL` + `working_set_anthropic = true`) | ⚠️ **Opt-in headroom (`−30%` peak; cost marginal)** | Shrinks peak context `−30.1%` and prompt tokens `−21.3%` (`36/40` vs `35/40` pass), delaying native `/compact`. API cost moved `−7.6%` (5m) / `−4.1%` (1h) on 40 issues while `ttl: "1h"` CLI quota cost `+4.5%` (40 issues) / `+13.0%` (4 DeepSWE tasks). |
+| **Marathon Interactive / Continuous Sessions** (`ANTHROPIC_BASE_URL` + `working_set_anthropic = true`) | ⚠️ **Opt-in headroom (`−30%` peak; cost neutral to worse)** | Shrinks peak context `−30.1%` and prompt tokens `−21.3%` (`36/40` vs `35/40` pass, n=1). API cost moved `−7.6%` (5m) / `−4.1%` (1h) on 40 issues while `ttl: "1h"` CLI cost `+4.5%`; at the `60k` default on 4 DeepSWE tasks, cost rose `+8%` to `+13%`. Effect on native auto-compaction not measured. |
 | **Headless CI / Batch Evals / Nightly Loops** (`claude -p`) | 🟢 **High (−45% to −96% cost)** | Forward-proxy stream replay caches identical requests and answers repeats with zero LLM API cost. |
 | **Multiple Sessions with Local STDIO MCPs** (Postgres, Git, Playwright) | 🟢 **High (−70% RAM)** | MCP multiplexer pools local daemon subprocesses across all open terminal windows instead of spawning copies. |
 | **Multi-Agent Fleets** (Claude Code alongside Hermes, Antigravity, Cline) | 🟢 **High** | Unified host-wide rate limits, FTS5 skills indexing, and centralized `toolrecall top` token telemetry. |
@@ -98,7 +98,8 @@ in every turn's prompt. While forward-proxy **Working Set eviction** is default 
 OpenAI/OpenRouter agents, it is **OFF by default for Anthropic/Claude** because Claude
 Code's `ttl: "1h"` cache writes cost `20:1` vs reads at API list rates (`~40:1` in Claude
 CLI quota accounting), making cost savings sensitive to remaining session length. Opt in
-explicitly when you want lossless context headroom to postpone native `/compact`:
+explicitly when you want reversible context headroom (a smaller peak prompt). Whether
+this postpones Claude Code's own auto-compaction has not been measured:
 
 ```bash
 export ANTHROPIC_BASE_URL=http://localhost:8569
@@ -113,6 +114,8 @@ claude
     step up to **`trigger=60,000`, `target=20,000`, `min_batch=25,000`**.
     *Why:* Waiting until `60k` resident (~`115k–130k` real prompt tokens) leaves short and
     medium sessions untouched and fires larger, higher-leverage cuts on marathon runs.
+    *Evidence:* the `60k` tier was derived from the `30k` run below; its only direct
+    measurement is the 4-task DeepSWE run (n=1), where it cost more on every pricing basis.
 - **4-slot pinned breakpoint & concurrent interactive tabs:** Anthropic caps
   `cache_control` at 4 slots, and Claude Code puts redundant breakpoints near the
   tail (`messages[-2]`). The proxy relocates that redundant slot to pin the boundary
@@ -120,13 +123,13 @@ claude
   conversation's pin key under `__ws_pin__:` in `working_set_state.json`, so parallel
   interactive Claude tabs stay independent and Wave 2+ reuses the prior wave's cache
   instead of falling back to system+tools.
-- **Lossless preservation & automatic disk pruning:** Evicts bulky `tool_result` outputs
+- **Reversible eviction & automatic disk pruning:** Evicts bulky `tool_result` outputs
   (`>= 384` chars) and superseded file reads while keeping recent turns (`protect_last=6`),
   paths/tool names, assistant `tool_use` inputs (opt-in via `"evict_tool_inputs": true`),
   and `thinking` blocks + signatures intact. Archived blobs under `~/.toolrecall/ws_evicted/`
   auto-prune past `7` days / `50 MB` / `2,000` files.
 - **Measured benchmarks (opt-in active):**
-  - **40-issue continuous Sonnet sprint** (at `30k` trigger, [BENCHMARK_SWEBENCH_SPRINT.md §8](BENCHMARK_SWEBENCH_SPRINT.md#8-40-issue-continuous-swe-bench-benchmark--claude-code-sonnet-v2-pinned-breakpoints--tool_use-eviction)):
+  - **40-issue continuous Sonnet sprint** (at `30k` trigger, one run per arm, [BENCHMARK_SWEBENCH_SPRINT.md §8](BENCHMARK_SWEBENCH_SPRINT.md#8-40-issue-continuous-swe-bench-benchmark--claude-code-sonnet-v2-pinned-breakpoints--tool_use-eviction)):
     **−30.1% peak context** (`131,367` vs `187,973`), **−21.3% total prompt tokens**
     (`15.31M` vs `19.45M`), **−7.6%** cost at standard `5m` API rates (`$6.89` vs `$7.45`),
     **−4.1%** cost at standard `1h` API rates (`$7.54` vs `$7.86`), **`36/40`** pass vs `35/40`,
@@ -134,7 +137,8 @@ claude
     `cost_usd` at **`+4.5%`** (`$3.46` vs `$3.31`).
   - **4-task continuous DeepSWE (`60k` `ttl: "1h"`):** **`2/4` vs `2/4`** pass, **−21.4%**
     prompt tokens (`3.32M` vs `4.23M`), **−21.9%** peak context (`118.3k` vs `151.6k`),
-    **`0` re-opens**, with **`+13.0%`** CLI cost (`$1.92` vs `$1.70`) because Wave 1 fired
+    **`0` re-opens**, with **`+13.0%`** CLI cost (`$1.92` vs `$1.70`; also **`+7.9%`** 5m and
+    **`+10.4%`** 1h at API list rates, one run per arm) because Wave 1 fired
     late in the session (`+8` turns total; Task 4 post-wave reads fell `−49.0%` per turn). See
     [FORWARD_PROXY.md](FORWARD_PROXY.md#working-set-eviction).
 

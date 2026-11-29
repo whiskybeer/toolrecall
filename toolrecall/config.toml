@@ -462,7 +462,7 @@ enabled = true
 # ─── Forward Proxy Policies ───────────────────────────
 # Wire optimization for OpenAI/OpenRouter/Anthropic agents pointed at
 # http://127.0.0.1:8569:
-#   working_set           : lossless cache-aware eviction of stale reads and tool
+#   working_set           : reversible cache-aware eviction of stale reads and tool
 #                           outputs (default ON for OpenAI/OpenRouter; opt out with
 #                           working_set = false or X-ToolRecall-No-Working-Set: 1).
 #                           OpenAI/OpenRouter defaults: 60k trigger / 20k target / 25k min batch.
@@ -470,7 +470,7 @@ enabled = true
 #                           assistant tool-call stub imitation on DeepSeek-class models.
 #                           Archived evicted blobs under ~/.toolrecall/ws_evicted/ auto-prune
 #                           past 7 days, 50 MB, or 2,000 files.
-#   working_set_anthropic : lossless Working Set for Anthropic/Claude (default OFF; opt in
+#   working_set_anthropic : reversible Working Set for Anthropic/Claude (default OFF; opt in
 #                           with working_set_anthropic = true or
 #                           TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=1 or "anthropic_enabled": true
 #                           in working_set.json). Uses 30k/10k/15k for 5m TTL and 60k/20k/25k

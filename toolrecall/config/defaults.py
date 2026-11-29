@@ -106,7 +106,7 @@ ENV_MAP = {
     # Forward-proxy request-body dedup (opt-in — proxy.py _maybe_dedup_body).
     # Default OFF: the proxy never rewrites request bodies silently.
     "TOOLRECALL_FORWARD_DEDUP": ("forward_proxy", "dedup"),
-    # Forward-proxy lossless working-set eviction (default ON for OpenAI/OpenRouter;
+    # Forward-proxy reversible working-set eviction (default ON for OpenAI/OpenRouter;
     # opt-out via working_set = false).
     "TOOLRECALL_FORWARD_WORKING_SET": ("forward_proxy", "working_set"),
     # Opt-in forward-proxy working-set eviction for Anthropic/Claude (default OFF).
