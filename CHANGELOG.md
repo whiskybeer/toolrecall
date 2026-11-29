@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixes
+- **`forget_run()`'s containment check is written in the shape static analysis can verify** (`toolrecall/caching/api.py`). The runtime check was already correct — the path must sit inside an `mcp.allowed_paths` root — but it was expressed as `any(candidate.startswith(root + os.sep) for root in roots)`, which CodeQL's `py/path-injection` query does not model as a sanitizer, so the same three sinks stayed open as alerts (#48–#50) after #43–#47 were fixed. It now resolves the matching root first and builds the candidate from that root, guarded by a plain `startswith(root + os.sep)` — the shape the neighbouring `_resolve_trace_file` uses.
+
 ## [0.8.28] — 2026-11-29
 
 ### Features & Working Set

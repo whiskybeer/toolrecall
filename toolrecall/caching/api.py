@@ -287,12 +287,38 @@ def _resolve_allowed_trace_path(target: str) -> str | None:
     roots = [os.path.realpath(os.path.expanduser(p)) for p in allowed]
     if not roots:
         return None
-    candidate = os.path.realpath(os.path.expanduser(target))
+    # Pick the allowlist root that contains the request, then build the
+    # candidate FROM that root: realpath(join(root, relpath(request))), and
+    # assert containment with a plain ``startswith(root + os.sep)``.
+    #
+    # The shape matters. CodeQL's py/path-injection query models exactly this
+    # (single ``root`` variable, realpath-built candidate, ``startswith``
+    # guard — see ``_resolve_trace_file`` above, which is never flagged). The
+    # equivalent ``any(candidate.startswith(r + os.sep) for r in roots)`` is
+    # NOT recognised as a sanitizer, so the isdir/isfile sinks below were
+    # re-reported as open alerts even though the runtime check was the same.
+    lexical = os.path.realpath(os.path.expanduser(target))
+    root = None
+    for allowed_root in roots:
+        if lexical == allowed_root or lexical.startswith(allowed_root + os.sep):
+            root = allowed_root
+            break
+    if root is None:
+        return None
+    candidate = os.path.realpath(os.path.join(root, os.path.relpath(lexical, root)))
+    if candidate == root:
+        # The allowlist root itself was requested: a recorded trace lives one
+        # level in, so build the candidate from the root (never from the input).
+        candidate = os.path.realpath(os.path.join(root, "trace.jsonl"))
+    if not candidate.startswith(root + os.sep):
+        return None
     if os.path.isdir(candidate):
         candidate = os.path.realpath(os.path.join(candidate, "trace.jsonl"))
-    if not any(candidate == r or candidate.startswith(r + os.sep) for r in roots):
+        if not candidate.startswith(root + os.sep):
+            return None
+    if not os.path.isfile(candidate):
         return None
-    return candidate if os.path.isfile(candidate) else None
+    return candidate
 
 
 def forget_run(target: str) -> dict:
