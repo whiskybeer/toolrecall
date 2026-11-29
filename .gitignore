@@ -37,3 +37,4 @@ bench/loop/
 bench/results/django_endurance_*.json
 bench/results/flask_endurance_*.json
 bench/results/hermes_real_suites_*.json
+.hypothesis/
