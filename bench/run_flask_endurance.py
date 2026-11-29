@@ -32,7 +32,6 @@ import csv
 import datetime as _dt
 import json
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -47,7 +46,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
-DEFAULT_FLASK_SRC = Path("/home/hermes/workspace/flask")
+# No machine-specific default: set FLASK_SRC, or keep a sibling "flask" checkout
+# next to this repository.
+DEFAULT_FLASK_SRC = Path(os.environ.get("FLASK_SRC") or REPO_ROOT.parent / "flask")
 RESULTS_DIR = REPO_ROOT / "bench" / "results"
 DATA_DIR = REPO_ROOT / "bench" / "data"
 

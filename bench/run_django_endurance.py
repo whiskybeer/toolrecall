@@ -37,7 +37,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
-DEFAULT_DJANGO_SRC = Path("/home/hermes/workspace/django")
+# No machine-specific default: set DJANGO_SRC, or keep a sibling "django" checkout
+# next to this repository.
+DEFAULT_DJANGO_SRC = Path(os.environ.get("DJANGO_SRC") or REPO_ROOT.parent / "django")
 RESULTS_DIR = REPO_ROOT / "bench" / "results"
 DATA_DIR = REPO_ROOT / "bench" / "data"
 
@@ -945,7 +947,9 @@ def run_single_endurance(
     full_reads: bool = False,
     rounds: int = 1,
 ) -> dict:
-    prefix = "django20full" if full_reads else (f"django{20 * rounds}" if rounds > 1 else "django20")
+    prefix = (
+        "django20full" if full_reads else (f"django{20 * rounds}" if rounds > 1 else "django20")
+    )
     run_tag = f"{prefix}-{harness}-{arm}-s{seed}"
     ws_dir = Path(tempfile.mkdtemp(prefix=f"django-ws-{run_tag}-"))
     seed_django_workspace(django_src, ws_dir)
@@ -1133,8 +1137,17 @@ def main() -> int:
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--max-turns-per-bug", type=int, default=10)
     ap.add_argument("--django-src", type=Path, default=DEFAULT_DJANGO_SRC)
-    ap.add_argument("--full-reads", action="store_true", help="Disable offset/limit on read_file to push 350K+ tokens")
-    ap.add_argument("--rounds", type=int, default=1, help="Number of 20-bug rounds in one continuous session (3 => ~400 turns)")
+    ap.add_argument(
+        "--full-reads",
+        action="store_true",
+        help="Disable offset/limit on read_file to push 350K+ tokens",
+    )
+    ap.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Number of 20-bug rounds in one continuous session (3 => ~400 turns)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
