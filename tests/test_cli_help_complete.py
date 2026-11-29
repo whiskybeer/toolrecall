@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-CLI_SRC = (Path(__file__).resolve().parent.parent / "toolrecall" / "cli.py").read_text()
+CLI_SRC = (
+    Path(__file__).resolve().parent.parent / "toolrecall" / "cli" / "__init__.py"
+).read_text()
 
 
 def _dispatch_names() -> set[str]:
