@@ -97,21 +97,6 @@ class TestGoogleADKAdapter:
         result = add(3, 4)
         assert result == 7
 
-    def test_build_args_keyword(self):
-        """_build_args returns correct kwargs dict."""
-        from toolrecall.adapters.google_adk import _build_args
-
-        args = _build_args((), {"query": "hello", "limit": 10})
-        assert args["query"] == "hello"
-        assert args["limit"] == 10
-
-    def test_build_args_positional(self):
-        """_build_args captures positional args."""
-        from toolrecall.adapters.google_adk import _build_args
-
-        args = _build_args(("hello", 10), {})
-        assert args["_pos"] == ["hello", "10"]
-
     def test_decorator_preserves_metadata(self):
         """@cached_tool preserves function name and docstring."""
         from toolrecall.adapters.google_adk import cached_tool

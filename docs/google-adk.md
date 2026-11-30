@@ -1,13 +1,21 @@
 # ToolRecall + Google ADK (Agent Development Kit)
 
-> **Date:** July 2026 · ADK Python 2.4.0+ (google/adk-python)
-> **Principle:** ToolRecall is agent-agnostic. No ADK code changes required.
+> **Date:** July 2026 · ADK Python 2.x (google/adk-python; `@cached_tool` benchmarked on 2.15.1)
+> **Principle:** ToolRecall is agent-agnostic. Paths 1–2 need no ADK code changes.
 
 ## Table of Contents
 
 - [Why ADK?](#why-adk)
-- [Three Integration Paths](#three-integration-paths)
-  - [1. Forward Proxy — no code, maximum impact](#1-forward-proxy---n
+- [Four Integration Paths](#four-integration-paths)
+  - [1. Forward Proxy — no code, maximum impact](#1-forward-proxy---no-code-maximum-impact)
+  - [2. Agent-Agnostic Runtime Patch — file-read level](#2-agent-agnostic-runtime-patch--file-read-level)
+  - [3. Embedded Library — deepest integration](#3-embedded-library--deepest-integration)
+  - [4. `@cached_tool` — cache ADK tool results](#4-cached_tool--cache-adk-tool-results)
+- [ADK-Specific Considerations](#adk-specific-considerations)
+- [Expected Benchmark Impact](#expected-benchmark-impact)
+- [Limitations](#limitations)
+
+---
 
 > **Stateful harness? Use the Antigravity rules instead.** ADK's file-cache
 > and proxy wins assume the **stateless** harness ADK itself provides (full
@@ -16,13 +24,6 @@
 > the harness that owns the context window decides: file caching off (2.4×
 > trap), proxy per that harness's capability. See
 > [Antigravity vs Google ADK](antigravity.md#antigravity-vs-google-adk--stateful-vs-stateless).
-
-o-code-maximum-impact)
-  - [2. Agent-Agnostic Runtime Patch — file-read level](#2-agent-agnostic-runtime-patch--file-read-level)
-  - [3. Embedded Library — deepest integration](#3-embedded-library--deepest-integration)
-- [ADK-Specific Considerations](#adk-specific-considerations)
-- [Expected Benchmark Impact](#expected-benchmark-impact)
-- [Limitations](#limitations)
 
 ---
 
@@ -36,7 +37,7 @@ ToolRecall fills this gap — without changing ADK internally.
 
 ---
 
-## Three Integration Paths
+## Four Integration Paths
 
 ### 1. Forward Proxy — no code, maximum impact
 
@@ -106,11 +107,11 @@ The patch covers:
 
 ### 3. Embedded Library — deepest integration
 
-|| Aspect | Value |
-||--------|-------|
-|| **ADK changes** | ⚡ Minimal — wrappers around ADK tools |
-|| **Setup** | `from toolrecall import cached_read, cached_write` in custom tools |
-|| **Control** | Full — invalidation, mtime-check, write dedup |
+| Aspect | Value |
+|--------|-------|
+| **ADK changes** | ⚡ Minimal — wrappers around ADK tools |
+| **Setup** | `from toolrecall import cached_read, cached_write` in custom tools |
+| **Control** | Full — invalidation, mtime-check, write dedup |
 
 See the [CLI Reference](CLI.md) and [API usage in `toolrecall/cache.py`](https://github.com/whiskybeer/toolrecall/blob/main/toolrecall/cache.py) for the full API.
 
@@ -149,7 +150,54 @@ ADK's `MCPToolset` wraps MCP tools into ADK tools. The Forward Proxy caches *API
 | TR MCP Bridge (direct) | ❌ | ADK uses its own mcp session, not TR |
 | TR Forward Proxy | ✅ | Caches API responses before they reach Gemini |
 | TR Embedded Library | ✅ | In `FunctionTool` wrappers for file operations |
+| TR `@cached_tool` | ✅ | Tool results (API/search/DB lookups), with write guard and state replay |
 | TR Agent-Agnostic Patch | ✅ | Catches `open()` inside MCP server processes |
+
+### 4. `@cached_tool` — cache ADK tool results
+
+| Aspect | Value |
+|--------|-------|
+| **ADK changes** | ⚡ One decorator per tool |
+| **Setup** | `from toolrecall.adapters.google_adk import cached_tool` (daemon running) |
+| **Caches** | Return values of tools that call APIs, search or query — code the `open()` shim can't see |
+
+```python
+from toolrecall.adapters.google_adk import cached_tool
+
+@cached_tool(ttl=300, scope="tracker")
+def get_issue(issue_id: int, tool_context: ToolContext) -> dict:
+    """Fetch an issue."""
+    tool_context.state["last_issue"] = issue_id   # replayed on a cache hit
+    return tracker_api(issue_id)
+
+@cached_tool                       # default scope
+def read_config(path: str) -> str: ...
+
+@cached_tool                       # name says "write": always runs, then drops its scope
+def apply_fix(path: str, old: str, new: str) -> str: ...
+```
+
+A wrong cache hit is a bug, not a missed saving, so the decorator is conservative:
+
+| Rule | Behaviour |
+|------|-----------|
+| **Key** | `<module>.<qualname>` + bound arguments (defaults applied). `f("a")`, `f(q="a")` and `f("a", limit=<default>)` share one entry; same-named tools in different modules never collide. |
+| **Context parameter** | `ToolContext` (found by annotation, or the name `tool_context`) is injected by ADK per call and is **not** part of the key. Writes the tool makes to `tool_context.state` are recorded on a miss and re-applied on a hit. A tool that *reads* state to compute its result must not be cached (`read_only=False`). |
+| **Writes** | Cacheability comes from the daemon's MCP classifier (`mcp_tool_is_cacheable`) plus extra verbs (`apply`, `fix`, `save`, `add`, …). A non-cacheable tool always runs and then drops every cached entry **in its scope**. Override with `read_only=True` / `False`. |
+| **Scope** | Tools without `scope=` share one default scope, so any write evicts all of them. Give independent lookups their own scope (`scope="tracker"`) to keep them across writes elsewhere; a write never touches another scope, so keep a read and the writes that affect it in the same scope. |
+| **Fidelity** | Only results that survive a JSON round trip unchanged are stored. Tuples, dataclasses, `bytes`, sets and non-string dict keys are returned live and not cached, so a hit never has a different type from a miss. Non-JSON arguments bypass the cache for that call. |
+| **Daemon down** | Runs live; nothing is read, written or invalidated. |
+
+**Measured** (scripted fix-a-bug agent, DeepSeek V4.1 Flash via OpenRouter, 4 sessions per arm, own DB per arm; one remote lookup per session with a simulated 150 ms latency). This measures the *tool layer*: caching a tool result does not by itself reduce LLM tokens.
+
+| Arm | Sessions fixed | Tool calls | LLM input tokens | Live remote lookups |
+|-----|:--:|:--:|:--:|:--:|
+| no cache | 4/4 | 24 | 17.1k | 4 |
+| `@cached_tool` before the fix (every tool cached, no write guard) | **1/4** | 55 | 49.2k | 4 |
+| `@cached_tool`, default scope | 4/4 | 24 | 17.9k | 4 |
+| `@cached_tool`, lookup in its own scope | 4/4 | 24 | 17.7k | **1** |
+
+Before the fix, a cached `apply_fix` was skipped and a re-read returned the old file, so the model kept retrying (3 of 4 sessions never fixed the file). With the default scope a repeated session gets no hits, because the write in each session evicts the lookup — safe, and what the scope option is for. One model, one task, n = 4: it shows the failure mode and the fix, not a general saving.
 
 ---
 
@@ -196,7 +244,7 @@ ADK 2.0 has **graph-based workflows** and the **Coordinator-Specialist pattern**
 | Batch Processing (N configs) | 100% | ~20-40% | ~20-40% |
 | Code Review (10 files, 5 iterations) | 100% | ~30-45% | ~25-35% |
 
-Forward Proxy values are **estimates** based on ToolRecall benchmarks (55K tokens in 13h real Hermes debugging). Exact ADK benchmarks do not exist yet.
+Forward Proxy values are **estimates** based on ToolRecall benchmarks (55K tokens in 13h real Hermes debugging). The only measured ADK numbers are the `@cached_tool` table above.
 
 ---
 

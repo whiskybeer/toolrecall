@@ -3,6 +3,12 @@
 ## [Unreleased]
 
 ### Fixed
+- **ADK `@cached_tool` served wrong results.** Found by running a real ADK agent (DeepSeek V4.1 Flash) against it: in 3 of 4 sessions the model never fixed the file.
+  - A write tool (`apply_fix`) was cached: the write was skipped and later reads returned the pre-write file. Cacheability now comes from `mcp_tool_is_cacheable` plus extra verbs; a non-cacheable tool always runs and drops the cached entries of its scope. New `read_only=` and `scope=` arguments.
+  - `ToolContext` was stringified into the key (it contains the object address), so such tools never hit and added a row per call. The context is no longer keyed, and writes to `tool_context.state` are replayed on a hit.
+  - The key had no module, so two `search` tools in different modules shared entries. It is now `<module>.<qualname>` plus the bound arguments, so positional, keyword and default-valued calls share one key.
+  - A hit could return another type than the miss (tuple → list, dataclass → `str`, non-string dict keys). Only results that survive a JSON round trip unchanged are stored.
+  - The ~0.6 ms daemon ping on every call is memoized for 2 s.
 - **Docker health checks never passed.** `Dockerfile` and `docker-compose.yml` wrote raw JSON (`{"action": "ping"}`) to the daemon socket, but the IPC protocol is length-prefixed JSON keyed by `cmd`, so the daemon reset the connection. They now ping through `toolrecall.transport.TransportClient`. Not verified in a container (no Docker daemon in the dev environment); the replacement command was checked against a live daemon socket. `DOCKER.md` also documented a `:8569/health` probe, which the proxy's SSRF allowlist refuses.
 - **The Go client `tr` shadowed coreutils `tr(1)`.** Installed as `/usr/local/bin/tr`, it broke every `tr a-z A-Z` in shell scripts. Arguments that are not one of its subcommands are now handed to the next `tr` on `PATH`.
 - **Odysseus `install_agent_cache()` / `install_mcp_cache()` logged "cache installed" but patched nothing.** Three docs presented them as the way to enable caching. They now emit a `RuntimeWarning`, and the docs point to the `@cached_tool` decorators and the MCP bridge, which do work.
