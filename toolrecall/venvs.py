@@ -1,4 +1,15 @@
-"""Backwards-compatible alias for ``toolrecall.extras.venvs``."""
+"""Backwards-compatible alias for ``toolrecall.extras.venvs``.
+
+The implementation moved to ``toolrecall/extras/`` (optional parts the core
+never imports). This module keeps the old import path working:
+``toolrecall shim`` and ``toolrecall setup`` still import it under this name.
+
+How: on import it replaces itself in ``sys.modules`` with the real module, so
+attribute access and monkeypatching hit the implementation (it is a library,
+not runnable). The ``TYPE_CHECKING``
+block only re-declares names for type checkers. Add new code to
+``toolrecall.extras.venvs``, never here.
+"""
 
 import sys
 from typing import TYPE_CHECKING

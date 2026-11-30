@@ -1,7 +1,7 @@
 # ToolRecall MCP Config Templates
 
 Config templates for non-Python agents (Claude Code, Cursor, Cline, Windsurf,
-Continue, Aider). These agents are not Python processes, so the `.pth` shim
+Continue). These agents are not Python processes, so the `.pth` shim
 doesn't apply. They access the cache through the MCP bridge (`toolrecall mcp`)
 which connects to the daemon over UDS.
 

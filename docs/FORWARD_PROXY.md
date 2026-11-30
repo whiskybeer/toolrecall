@@ -33,7 +33,7 @@ export OPENAI_BASE_URL=http://localhost:8569/v1
 export ANTHROPIC_BASE_URL=http://localhost:8569
 ```
 
-Any agent (Hermes, Aider, OpenCode, curl) that reads these env vars will transparently route through the proxy.
+Any agent (Hermes, OpenCode, curl) that reads these env vars will transparently route through the proxy. Aider takes the URL as `--openai-api-base` / `AIDER_OPENAI_API_BASE`.
 
 For **Hermes Agent** specifically:
 

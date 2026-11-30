@@ -13,7 +13,7 @@ Pick your agent and integration layer. The table tells you what value to expect 
 | **Hermes** | ✅ | ✅ (cache + dedup + Working Set) | ✅ | **High** | Optimized for Hermes — stateless, small context = biggest win. Context Tracker emits drop-clean hints, and forward-proxy Working Set eviction (**default ON**, opt out via `working_set = false`) cuts billed cost **−44.5%** (`−50.4%` prompt tokens, `0` vs `3` timeouts on DeepSWE; `−42.6%` per-turn cost after cleanup with 1-turn payback on OpenRouter/DeepSeek). |
 | **OpenCode** | ✅ Multiplexer-only (`--multiplexer-only`) | ⚠️ Headless repeats | ❌ N/A (Node.js) | **Selective** | OpenCode uses its own native `read`/`edit`/`bash`/`grep`/`glob` tools, so MCP file caching is skipped (`--multiplexer-only` default). On single-shot coding tasks without third-party stdio MCP servers, `--multiplexer-only` adds ~1.4k schema tokens/turn with no token saving. Value comes from pooling slow third-party stdio MCP servers across sessions and forward-proxy replay on headless/eval repeats. |
 | **Cline** | ✅ | ✅ | ❌ N/A (Node.js) | **Selective** | VS Code extension (TypeScript) that keeps its own conversation state. Value comes from the MCP bridge (pooled servers, security gate) and forward-proxy replay on headless repeats; expect ~0% token saving on short interactive sessions. |
-| **Aider** | ✅ Via `--mcp-toolrecall` | ✅ | ✅ | **Medium** | Diff-patch based, fewer tool re-reads. |
+| **Aider** | ❌ No MCP support | ✅ | ✅ | **Medium** | Python program; use the forward proxy (`--openai-api-base`) and the shim. Diff-patch based, fewer tool re-reads. |
 | **Google ADK** | ✅ | ✅ | ✅ | **High** | Python SDK, no built-in tool caching; shim catches `open()` in tools. |
 | **Claude Code (CLI)** | ❌ Not for file cache — use multiplexer + proxy only | ✅ Headless repeats (`claude-code`) + opt-in WS headroom | ❌ | **Selective** | Short/medium sessions (`< 30k` 5m / `< 60k` `ttl: "1h"`): ~0% token saving (Working Set is **default OFF** for Anthropic/Claude; Claude Code already dedups unchanged re-reads). **Marathon sessions (opt-in `working_set_anthropic = true`):** headroom, not cost: peak context `−30.1%`, total prompt tokens `−21.3%` (40 issues, n=1); cost `−7.6%` (5m) / `−4.1%` (1h) at API rates but `+4.5%` CLI, and `+8%` to `+13%` at the `60k` 1h default on 4 DeepSWE tasks. **Headless repeats:** proxy replay (`claude-code` profile) replays identical reruns at `$0` (`−45%` / `−72%` cumulative after 2 / 4 runs). File caching via MCP increases cost `2.4×` — `toolrecall setup` registers multiplexer-only. |
 | **Claude Desktop (App)** | ✅ Multiplexer only (`claude_desktop_config.json`) | ❌ N/A (no proxy base URL) | ❌ | **Low** | MCP server multiplexing (shares subprocesses to cut RAM) and local skill/doc FTS5 search (`docs_search`) only. Electron app with internal auth does not support proxy routing or CLI lifecycle hooks. Like Claude Code, it is an append-only chat interface — do not route file tools through MCP. |
@@ -107,12 +107,26 @@ when the VS Code extension is installed, otherwise to `~/.config/cline/mcp_setti
 
 Aider's architecture is diff-patch based: it reads files, produces diffs, applies them. Fewer repeated tool calls than agents that iterate via tool loops.
 
-**Config:**
+Aider has no MCP support, so the MCP bridge does not apply. Two paths work:
+
+**Forward proxy** — for OpenAI-compatible models, point Aider at the proxy:
+
 ```bash
-aider --mcp-toolrecall
+aider --openai-api-base http://localhost:8569/v1    # or AIDER_OPENAI_API_BASE
 ```
 
-**Shim benefit:** The Python shim catches `read_file` calls from Aider's tool execution layer. Worth enabling for projects with large files read multiple times.
+Identical requests replay from the cache (useful for scripted reruns), and long
+sessions get Working Set eviction. Aider's options have no Anthropic base-URL
+setting.
+
+**Shim** — Aider is a Python program, so the `.pth` shim caches its `open()`
+file reads when installed into Aider's venv:
+
+```bash
+toolrecall shim --install --venv <aider's venv>    # e.g. ~/.local/share/pipx/venvs/aider-chat
+```
+
+Worth it for projects with large files read repeatedly.
 
 ---
 

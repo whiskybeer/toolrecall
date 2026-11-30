@@ -1,4 +1,16 @@
-"""Backwards-compatible alias for ``toolrecall.extras.tui_top``."""
+"""Backwards-compatible alias for ``toolrecall.extras.tui_top``.
+
+The implementation moved to ``toolrecall/extras/`` (optional parts the core
+never imports). This module keeps the old import path working:
+``toolrecall top`` (``cli/daemon.py``) and several tests still import it under
+this name, and ``python -m toolrecall.tui_top`` keeps working.
+
+How: on import it replaces itself in ``sys.modules`` with the real module, so
+attribute access and monkeypatching hit the implementation; run as
+``__main__`` it calls the implementation's ``main()``. The ``TYPE_CHECKING``
+block only re-declares names for type checkers. Add new code to
+``toolrecall.extras.tui_top``, never here.
+"""
 
 import sys
 from typing import TYPE_CHECKING

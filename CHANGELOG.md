@@ -19,6 +19,8 @@
 - **Shim drift detection ignored the whole `config/` package** (`toolrecall/extras/venvs.py`). The content fingerprint that decides whether a venv runs current shim code still listed `config.py`, which had become the `config/` package. The file hashed as `<missing>` on both sides, so a venv with outdated config code (`load_config` runs in every shimmed process) reported ✅ in sync. A manifest entry ending in `/` now covers every `.py` file in that subpackage, including modules added later. A new test fails if a manifest entry does not exist in the package.
 
 ### Documentation
+- **Aider has no MCP support.** `AGENT_COMPATIBILITY.md` told users to run `aider --mcp-toolrecall`, an option Aider doesn't have. It now documents the paths that work: the forward proxy (`--openai-api-base`) and the `.pth` shim in Aider's venv. `configs/README.md` and `FORWARD_PROXY.md` are corrected too.
+- The remaining one-line module docstrings (`__main__` and the eight `toolrecall.<name>` compatibility aliases for `extras/`) now explain why each alias still exists and how it swaps itself for the real module.
 - **Older docs re-checked against the code.**
   - `DOCKER.md`: health check; network-daemon example (inside a container the listener needs `0.0.0.0` + `allow_public`; publish on a private host address).
   - `NORMALIZER.md`: introduced in 0.8.7, not "0.9.0"; list sorting and its switch documented; script cache is not normalised.
