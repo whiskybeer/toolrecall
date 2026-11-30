@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Documentation
+- **References to modules that became packages are fixed, and the guard now catches them** (`tests/test_module_integrity.py`). `docs/CLI.md`, `docs/CONFIG_REFERENCE.md` and `docs/TESTING.md` still cited `toolrecall/cli.py`, `config.py` and `proxy.py`. The test accepted a cited `x.py` whenever an `x/` package existed, so it never flagged them. Each `CLI.md` command now names the module that defines it.
+- **`docs/CLI.md` covers every command.** New sections: `tool-usage`, `index-remote`, `docs-rejects`, `index-compact`, `logs`, `update`. `init` writes `.env` to `~/.config/toolrecall/`, not `~/.toolrecall/`. The `debug` section notes that its default port `8570` is also the `[network].port` default.
+- **Removed two commands that do not exist:** `toolrecall refresh-file` (`SECURITY.md`; the MCP tool `cache_refresh_file` does this) and `toolrecall cache-status` (`docs/PERF_ACCESS_LOG_PRUNE.md`).
+- **`docs/HOW_IT_WORKS.md` corrections:** a forward-proxy hit never reaches the provider, so it does not "qualify for prefix caching". The proxy key is method + host + path + (canonicalized) body. Terminal keys include the cwd. The terminal speedup uses the measured 5.33 ms → 0.014 ms instead of an unsourced "~1.5 s fork".
+- **The shim does not cache subprocesses** (since v0.8.19). `google-adk.md` and `AGENT_COMPATIBILITY.md` still said it caches `subprocess.run`/`Popen`. Cline is a TypeScript VS Code extension, not a Python agent; it is now rated *Selective* and the shim is marked N/A.
+- **Broken anchors fixed:** `AGENT_COMPATIBILITY.md#claude-code` (5 inbound links), the Warp row, the `google-adk.md` TOC and `CANONICALIZATION.md#controls-run`.
+- **`ARCHITECTURE.md` module map** now lists `working_set.py`, `spill.py`, `compact.py`, `proxy/working_set_policy.py`, `proxy/attribution.py` and every adapter.
+- **CLI strings:** `toolrecall init` names `toolrecall.toml`, not `config.toml`. `--help` lists `turso enable`/`disable`. The `turso_cli` docstring says `toolrecall turso`, not `tr turso`.
+- `COST_SAVINGS.md`: Gemini has implicit prefix caching, and Cline is removed from the stateless-agent list.
+
 ## [0.8.28] — 2026-11-29
 
 ### Features & Working Set

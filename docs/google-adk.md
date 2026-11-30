@@ -18,8 +18,8 @@
 > [Antigravity vs Google ADK](antigravity.md#antigravity-vs-google-adk--stateful-vs-stateless).
 
 o-code-maximum-impact)
-  - [2. Agent-Agnostic Runtime Patch — file/subprocess level](#2-agent-agnostic-runtime-patch---filesubprocess-level)
-  - [3. Embedded Library — deepest integration](#3-embedded-library---deepest-integration)
+  - [2. Agent-Agnostic Runtime Patch — file-read level](#2-agent-agnostic-runtime-patch--file-read-level)
+  - [3. Embedded Library — deepest integration](#3-embedded-library--deepest-integration)
 - [ADK-Specific Considerations](#adk-specific-considerations)
 - [Expected Benchmark Impact](#expected-benchmark-impact)
 - [Limitations](#limitations)
@@ -69,12 +69,12 @@ This works because ADK (like all modern frameworks) respects `GEMINI_BASE_URL` /
 - Repeated generation with identical prompt
 - Batch processing: same request, different params → cache miss, but **same responses** → hit
 
-### 2. Agent-Agnostic Runtime Patch — file/subprocess level
+### 2. Agent-Agnostic Runtime Patch — file-read level
 
 | Aspect | Value |
 |--------|-------|
 | **ADK changes** | ❌ None |
-| **What it caches** | `builtins.open()` + `subprocess.run()` + `subprocess.Popen()` |
+| **What it caches** | `builtins.open()` in read mode (subprocesses run natively) |
 | **Setup** | `.pth` file installed via `toolrecall shim --install` |
 
 See the [Hermes Transparent Cache guide](HERMES_TRANSPARENT_CACHE.md) for full documentation on the OS-level `.pth` shim.
@@ -95,10 +95,12 @@ def read_config() -> str:
 ```
 
 The patch covers:
-1. `builtins.open()` → mtime-based caching (file reads)
-2. `subprocess.run()` → TTL-based caching (read-only commands like `ls`, `hostname`)
-3. `subprocess.Popen()` is left untouched (background processes can't cache meaningfully)
-4. Security: binary files, `.env`, `.ssh` etc. are never cached
+1. `builtins.open()` in read mode → mtime-validated caching (file reads)
+2. `subprocess.run()` / `subprocess.Popen()` are left untouched since v0.8.19 — caching
+   command output at this layer is lossy (see
+   [Hermes Transparent Cache](HERMES_TRANSPARENT_CACHE.md)). For cached commands, call
+   `cached_terminal` through the client or the MCP bridge.
+3. Security: binary files, `.env`, `.ssh` etc. are never cached
 
 **ADK advantage:** Because ADK is written in Python and defines tools as Python functions, **every tool call benefits automatically** — no tool needs to know TR exists.
 

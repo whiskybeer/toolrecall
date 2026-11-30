@@ -5,7 +5,7 @@
 > (`X-ToolRecall-Canonicalize: warp`). The ToolRecall edge adds this header automatically
 > (TOOLRECALL_EDGE_CANONICALIZE=auto); nothing else sets it. Both gating controls
 > (Pass@1 delta, same-prompt/different-environment) ran on 2026-09-08 and passed —
-> see [Controls run](#controls-run) below. [The Warp benchmark page](https://toolrecall.dev/warp-benchmark)
+> see [Controls run](#controls-run-2026-09-08--both-passed) below. [The Warp benchmark page](https://toolrecall.dev/warp-benchmark)
 > carries the full measured evaluation.
 
 ## What it is

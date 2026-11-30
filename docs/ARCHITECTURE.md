@@ -320,7 +320,10 @@ via AST inspection.
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/proxy/` | Forward proxy subpackage: `server.py` (`ForwardProxyHandler`), `canon.py` (provider canonicalizers), `prefix.py` (fingerprinting/stabilization), `usage.py` (CSV/SSE usage), `dedup_policy.py`, `debug.py` |
+| `toolrecall/proxy/` | Forward proxy subpackage: `server.py` (`ForwardProxyHandler`), `canon.py` (provider canonicalizers), `prefix.py` (fingerprinting/stabilization), `usage.py` (CSV/SSE usage), `attribution.py` (agent/model/session attribution for the usage log — never part of a key), `dedup_policy.py`, `working_set_policy.py` (per-provider Working Set trigger/target policy, sticky state), `debug.py` (`toolrecall debug` demo server) |
+| `toolrecall/working_set.py` | Working Set eviction engine: lossless, cache-aware eviction of clean file bodies and completed tool outputs from proxied requests; archives evicted blobs under `~/.toolrecall/ws_evicted/` |
+| `toolrecall/spill.py` | Spill-at-write-time: oversized tool outputs are stored in `recall_cache` before they enter context and replaced by a pointer for `recall_get` paging |
+| `toolrecall/compact.py` | Agent-agnostic progressive-disclosure compaction of noisy shell output and large file reads; full output kept verbatim on disk (used by the Claude Code / Antigravity hook adapters) |
 | `toolrecall/dedup.py` | Request-level duplicate-content dedup (transport-neutral core) |
 | `toolrecall/dedup_stats.py` | Per-tool dedup token savings ledger (`dedup_stats.jsonl`) |
 | `toolrecall/tee_settle.py` | Tee-settle registry: closes the stream-cache store race in-process |
@@ -357,7 +360,7 @@ via AST inspection.
 
 | File | Purpose |
 |------|---------|
-| `toolrecall/adapters/` | Framework adapters (ADK, LangChain, LangGraph, Langfuse, LiteLLM, herdr, Odysseus, Warp, GEPA) |
+| `toolrecall/adapters/` | Framework and agent adapters: `google_adk.py`, `langchain.py`, `langgraph.py`, `langfuse.py`, `litellm.py`, `herdr.py`, `odysseus.py`, `warp.py` (`tr-warp-edge`), `gepa.py`, `openevolve.py`; agent hooks and auditors: `claude_code.py` (`tr-cc-hook`), `claude_code_audit.py`, `antigravity.py`, `antigravity_hooks.py`, `antigravity_audit.py`, `antigravity_compact.py`. Usage: [`toolrecall/adapters/README.md`](../toolrecall/adapters/README.md) |
 
 **CLI, UI & support**
 
@@ -1037,7 +1040,8 @@ See [Context Tracker](CONTEXT_TRACKER.md) for the full workflow.
 | `toolrecall/runtime.py` | `RuntimeContext` dependency container for daemon services |
 | `toolrecall/security/gate.py` | `SecurityGate` — injection scan (cognitive + AST), read-path/terminal/MCP policy checks |
 | `toolrecall/mcp/multiplexer.py` | `MCPClientSession` + `MCPMultiplexer` — persistent stdio MCP pool |
-| `toolrecall/proxy/` | Forward proxy (`server.py`, `canon.py`, `prefix.py`, `usage.py`, `dedup_policy.py`, `debug.py`) |
+| `toolrecall/proxy/` | Forward proxy (`server.py`, `canon.py`, `prefix.py`, `usage.py`, `attribution.py`, `dedup_policy.py`, `working_set_policy.py`, `debug.py`) |
+| `toolrecall/working_set.py` | Working Set eviction engine used by the forward proxy |
 | `toolrecall/cli/` | Modular CLI subcommands (`setup.py`, `daemon.py`, `stats.py`, `docs.py`, `shim.py`, `doctor.py`) |
 | `toolrecall/config/` | Modular configuration (`defaults.py`, `storage.py`, `network.py`, `mcp.py`, `runtime.py`, `views.py`) |
 | `toolrecall/extras/` | Optional bundled MCP servers, TUI, venv helper, and updater (aliased at `toolrecall/<name>.py`) |
@@ -1045,7 +1049,7 @@ See [Context Tracker](CONTEXT_TRACKER.md) for the full workflow.
 | `toolrecall/path_utils.py` | Shared path allowlist validation (daemon + client) |
 | `toolrecall/storage/` | Storage backend layer (sqlite, libsql, libsql-sync) |
 | `toolrecall/transport.py` | UDS transport client/server |
-| `toolrecall/adapters/` | Framework adapters (ADK, LangChain, LangGraph, Langfuse, herdr, Odysseus) |
+| `toolrecall/adapters/` | Framework adapters and agent hooks/auditors (see §4.0) |
 
 ### E. FAQ
 

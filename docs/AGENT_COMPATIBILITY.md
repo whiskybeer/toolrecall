@@ -12,14 +12,14 @@ Pick your agent and integration layer. The table tells you what value to expect 
 |-------|-----------|---------------|------|-------|-------|
 | **Hermes** | ✅ | ✅ (cache + dedup + Working Set) | ✅ | **High** | Optimized for Hermes — stateless, small context = biggest win. Context Tracker emits drop-clean hints, and forward-proxy Working Set eviction (**default ON**, opt out via `working_set = false`) cuts billed cost **−44.5%** (`−50.4%` prompt tokens, `0` vs `3` timeouts on DeepSWE; `−42.6%` per-turn cost after cleanup with 1-turn payback on OpenRouter/DeepSeek). |
 | **OpenCode** | ✅ Multiplexer-only (`--multiplexer-only`) | ⚠️ Headless repeats | ❌ N/A (Node.js) | **Selective** | OpenCode uses its own native `read`/`edit`/`bash`/`grep`/`glob` tools, so MCP file caching is skipped (`--multiplexer-only` default). On single-shot coding tasks without third-party stdio MCP servers, `--multiplexer-only` adds ~1.4k schema tokens/turn with no token saving. Value comes from pooling slow third-party stdio MCP servers across sessions and forward-proxy replay on headless/eval repeats. |
-| **Cline** | ✅ | ✅ | ✅ | **High** | Benefits from both MCP bridge and shim. |
+| **Cline** | ✅ | ✅ | ❌ N/A (Node.js) | **Selective** | VS Code extension (TypeScript) that keeps its own conversation state. Value comes from the MCP bridge (pooled servers, security gate) and forward-proxy replay on headless repeats; expect ~0% token saving on short interactive sessions. |
 | **Aider** | ✅ Via `--mcp-toolrecall` | ✅ | ✅ | **Medium** | Diff-patch based, fewer tool re-reads. |
 | **Google ADK** | ✅ | ✅ | ✅ | **High** | Python SDK, no built-in tool caching; shim catches `open()` in tools. |
 | **Claude Code (CLI)** | ❌ Not for file cache — use multiplexer + proxy only | ✅ Headless repeats (`claude-code`) + opt-in WS headroom | ❌ | **Selective** | Short/medium sessions (`< 30k` 5m / `< 60k` `ttl: "1h"`): ~0% token saving (Working Set is **default OFF** for Anthropic/Claude; Claude Code already dedups unchanged re-reads). **Marathon sessions (opt-in `working_set_anthropic = true`):** headroom, not cost: peak context `−30.1%`, total prompt tokens `−21.3%` (40 issues, n=1); cost `−7.6%` (5m) / `−4.1%` (1h) at API rates but `+4.5%` CLI, and `+8%` to `+13%` at the `60k` 1h default on 4 DeepSWE tasks. **Headless repeats:** proxy replay (`claude-code` profile) replays identical reruns at `$0` (`−45%` / `−72%` cumulative after 2 / 4 runs). File caching via MCP increases cost `2.4×` — `toolrecall setup` registers multiplexer-only. |
 | **Claude Desktop (App)** | ✅ Multiplexer only (`claude_desktop_config.json`) | ❌ N/A (no proxy base URL) | ❌ | **Low** | MCP server multiplexing (shares subprocesses to cut RAM) and local skill/doc FTS5 search (`docs_search`) only. Electron app with internal auth does not support proxy routing or CLI lifecycle hooks. Like Claude Code, it is an append-only chat interface — do not route file tools through MCP. |
 | **Codex CLI** | ⚠️ Multiplex only (static tools) | ✅ | ❌ N/A (Node.js) | **Selective** | MCP bridge for static tool multiplexing only; skip file caching. |
 | **Cursor** | ✅ Multiplexer only (`~/.cursor/mcp.json`) | ✅ | ⚠️ Safe but redundant | **Low** | Cursor manages context natively. `toolrecall setup` configures `~/.cursor/mcp.json` with `--multiplexer-only` to pool MCP servers host-wide, plus :8569 for proxy dedup. |
-| **Warp** | ❌ N/A | ✅ via [warp adapter](#warp-⚠️-selective--strong-for-platform-workloads) | ❌ N/A (Rust) | **Selective** | Strong for platform workloads (agent fleets, Factories replay, cross-model evals); skip the file cache — Warp manages its own context. Requires a public HTTPS endpoint (Warp's backend calls your endpoint; localhost is rejected). |
+| **Warp** | ❌ N/A | ✅ via the warp adapter ([Warp](#warp) section below) | ❌ N/A (Rust) | **Selective** | Strong for platform workloads (agent fleets, Factories replay, cross-model evals); skip the file cache — Warp manages its own context. Requires a public HTTPS endpoint (Warp's backend calls your endpoint; localhost is rejected). |
 | **Antigravity** | ✅ Multiplexer-only (`--multiplexer-only`) + Hooks + Replay + FTS | ❌ N/A interactive (Google-hosted); ✅ headless/eval | ⚠️ SDK only, opt-in | **Selective** | Configured with `--multiplexer-only` by default to pool MCP servers and provide 0.6ms skills search without file cache schema bloat (avoiding 2.4× cost trap). Lifecycle hooks (`toolrecall hook antigravity` / `.agents/hooks.json`) provide WAF security gate, disk drift detection, and context staleness alerts. SDK tools are plain callables → `@cached_tool` with subagent pooling (`tag_agent_role`) and Recall Tier pointers (`@recall_pointer`). Forward proxy `antigravity` canonical profile normalizes volatile metadata and sorts parallel tool results across OpenAI and Gemini wire formats for $0 headless reruns. Diagnostic audit (`toolrecall audit antigravity`) and environment doctor (`toolrecall doctor antigravity`). |
 
 ---
@@ -79,11 +79,16 @@ OpenCode is a Node.js agent (the Python shim doesn't apply) with its own built-i
 
 ---
 
-## Cline — ✅ High value
+## Cline — ⚠️ Selective
 
-Cline is a Python agent that benefits from both the shim and MCP bridge.
+Cline is a VS Code extension written in TypeScript. The `.pth` shim only patches
+`open()` in Python processes, so it does nothing for Cline itself. Cline keeps its own
+conversation state, so the Context Tracker's drop hints don't apply either. The MCP
+bridge and the forward proxy work.
 
-**Config:** Add to `~/.config/cline/mcp_settings.json`:
+**Config:** `toolrecall setup` writes the MCP entry automatically — to
+`~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`
+when the VS Code extension is installed, otherwise to `~/.config/cline/mcp_settings.json`:
 ```json
 {
   "mcpServers": {
@@ -95,9 +100,6 @@ Cline is a Python agent that benefits from both the shim and MCP bridge.
 }
 ```
 
-The `.pth` shim auto-caches `open()`, `subprocess.run()`, and `subprocess.Popen()` in every Cline session.
-
-`toolrecall setup` writes this automatically.
 
 ---
 
@@ -119,7 +121,7 @@ aider --mcp-toolrecall
 Google's Agent Development Kit (ADK) is a Python framework with no built-in tool-output caching. Every tool call runs through `run_async()` fresh — even repeated reads of the same file.
 
 **Why it works:**
-- ADK tools are plain Python functions, so the `.pth` shim transparently caches `open()`, `subprocess.run()`, and `subprocess.Popen()` calls inside them.
+- ADK tools are plain Python functions, so the `.pth` shim transparently caches `open()` reads inside them (subprocesses run natively).
 - The MCP Bridge gives ADK access to shared, persistent MCP server subprocesses (time, fetch, GitHub, etc.).
 - For deepest integration, wrap tools with `cached_read`, `cached_write`, etc.
 
@@ -132,6 +134,8 @@ pipx install toolrecall && toolrecall setup
 For detailed ADK-specific patterns, see [ToolRecall + Google ADK](google-adk.md).
 
 ---
+
+<a id="claude-code"></a>
 
 <a id="claude-code"></a>
 
@@ -473,6 +477,8 @@ Cursor has its own tool-execution plumbing. The shim is safe (Python process) bu
 
 ---
 
+<a id="warp"></a>
+
 ## Warp — ⚠️ Selective — strong for platform workloads
 
 [Warp](https://www.warp.dev/) routes agent inference through its own backend, so ToolRecall integrates via the **custom inference endpoint** surface — not env vars, not the shim (Warp is Rust). The `warp` adapter exposes a small public HTTPS edge that fronts the ToolRecall forward proxy.
@@ -569,5 +575,5 @@ See [Agent Tracking](AGENT_TRACKING.md) for full setup, schema details, and cros
 |-------|-------------|----------|----------|
 | **MCP Bridge** (`toolrecall mcp`) | Single MCP entry point → daemon → multiplexed servers + caching | MCP-compatible agent | Any agent. The default. |
 | **Forward Proxy** (`:8569`) | Caches API responses by body hash | SDK pointed at `http://localhost:8569` | Any agent making API calls. Saves $ in dev loops. |
-| **Python Shim** (`.pth` file) | Transparently caches `open()`, `subprocess.run()`, and `subprocess.Popen()`, auto-strips agent shell wrappers | Python agent, pipx or `toolrecall shim --install` | Python agents without native TR support. Marked experimental. |
+| **Python Shim** (`.pth` file) | Transparently caches read-mode `open()` (subprocesses run natively) | Python agent, pipx or `toolrecall shim --install` | Python agents without native TR support. Marked experimental. |
 | **Go Client** (`tr` binary) | Direct UDS connection to daemon | `go build` in `go-client/` | Shell scripts, CI/CD, non-Python agents, herdr panes. |

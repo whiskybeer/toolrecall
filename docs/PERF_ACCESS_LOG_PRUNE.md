@@ -78,12 +78,13 @@ triggers recovery.
 Pragma changes (`synchronous`, `wal_autocheckpoint`). The daemon already runs
 `synchronous=NORMAL` (`toolrecall/storage/sqlite.py:16`); an earlier
 investigation blamed `synchronous=FULL` and was corrected — see
-`LOCAL_FLOOR_ANALYSIS.md` §"Correction to my earlier attribution".
+`LOCAL_FLOOR_ANALYSIS.md` §"Correction to my earlier attribution" (a workspace
+note outside this repository).
 
 ## Verification after merge
 
 ```bash
-toolrecall cache-status                     # sanity
+toolrecall status                           # sanity
 tail -50 ~/.toolrecall/logs/toolrecall.log | grep cached_read
 ```
 

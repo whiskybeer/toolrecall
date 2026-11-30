@@ -70,7 +70,7 @@ def cmd_init():
         paths = list(default_paths)
         print("📄 Non-interactive shell detected — using default allowed paths.")
         print(f"   Allowed: {', '.join(default_paths)}")
-        print("   Edit config.toml later to add more paths.")
+        print("   Edit ~/.config/toolrecall/toolrecall.toml later to add more paths.")
         print()
     else:
         print("Enter the directories your agent should be able to read.")
@@ -207,7 +207,7 @@ GITHUB_PERSONAL_ACCESS_TOKEN=""
             f.write(cfg_content)
         created_cfg = True
     else:
-        print("ℹ️  config.toml already exists — not overwriting.")
+        print("ℹ️  toolrecall.toml already exists — not overwriting.")
         print("   Run `toolrecall config-set mcp.allowed_paths [...]` to update paths.")
         print()
 
@@ -220,7 +220,7 @@ GITHUB_PERSONAL_ACCESS_TOKEN=""
 
     print(f"ToolRecall directory: {cfg_dir}")
     if created_cfg:
-        print("✅ Created config.toml")
+        print("✅ Created ~/.config/toolrecall/toolrecall.toml")
         print(f"   Allowed paths: {', '.join(paths)}")
     if created_env:
         print("✅ Created .env (API keys — keep secret!)")

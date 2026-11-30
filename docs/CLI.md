@@ -1,6 +1,8 @@
-# CLI Reference — `toolrecall/cli.py`
+# CLI Reference — `toolrecall/cli/`
 
-The CLI entry point (`toolrecall`) dispatches commands via `toolrecall/cli.py`.  
+The CLI entry point (`toolrecall`) dispatches commands via `toolrecall/cli/__init__.py` (`main()`).
+The `cmd_*` functions live in the `toolrecall/cli/` package — `setup.py`, `daemon.py`,
+`stats.py`, `docs.py`, `shim.py`, `doctor.py` — plus `replay_cli.py` and `turso_cli.py`.  
 Each subcommand is a standalone function — the dispatch table maps `sys.argv[1]` to the function.
 
 ## Architecture
@@ -9,48 +11,53 @@ Each subcommand is a standalone function — the dispatch table maps `sys.argv[1
 toolrecall <command> [subcommand] [options]
 ```
 
-The dispatcher in `cli.py` maps the first argument to a `cmd_*` function:
+The dispatcher in `cli/__init__.py` maps the first argument to a `cmd_*` function:
 
 | Call | Function | File |
 |------|----------|------|
-| `toolrecall setup` | `cmd_setup()` | `toolrecall/cli.py` |
-| `toolrecall restart` | `cmd_restart()` | `toolrecall/cli.py` |
-| `toolrecall stop` | `cmd_stop()` | `toolrecall/cli.py` |
-| `toolrecall init` | `cmd_init()` | `toolrecall/cli.py` |
-| `toolrecall status` | `cmd_status()` | `toolrecall/cli.py` |
-| `toolrecall stats` | `cmd_stats()` | `toolrecall/cli.py` |
-| `toolrecall trend` | `cmd_trend()` | `toolrecall/cli.py` |
-| `toolrecall invalidate` | `cmd_invalidate()` | `toolrecall/cli.py` |
-| `toolrecall reset-stats` | `cmd_reset_stats()` | `toolrecall/cli.py` |
-| `toolrecall dedup-stats` | `cmd_dedup_stats()` | `toolrecall/cli.py` |
-| `toolrecall index` | `cmd_index()` | `toolrecall/cli.py` |
-| `toolrecall index-compact` | `cmd_index_compact()` | `toolrecall/cli.py` |
-| `toolrecall index-memory` | `cmd_index_memory()` | `toolrecall/cli.py` |
-| `toolrecall index-dir` | `cmd_index_dir()` | `toolrecall/cli.py` |
-| `toolrecall config-set` | `cmd_config_set()` | `toolrecall/cli.py` |
-| `toolrecall daemon` | `cmd_daemon()` | `toolrecall/cli.py` |
-| `toolrecall serve` | `cmd_serve()` | `toolrecall/cli.py` |
-| `toolrecall debug` | `cmd_debug()` | `toolrecall/cli.py` |
-| `toolrecall mcp` | `cmd_mcp()` → dispatches subcommands | `toolrecall/cli.py` |
-| `toolrecall mcp list` | `cmd_mcp_list()` | `toolrecall/cli.py` |
-| `toolrecall shim` | `cmd_shim()` | `toolrecall/cli.py` |
-| `toolrecall nginx` | `cmd_nginx()` | `toolrecall/cli.py` |
+| `toolrecall setup` | `cmd_setup()` | `toolrecall/cli/setup.py` |
+| `toolrecall restart` | `cmd_restart()` | `toolrecall/cli/daemon.py` |
+| `toolrecall stop` | `cmd_stop()` | `toolrecall/cli/daemon.py` |
+| `toolrecall init` | `cmd_init()` | `toolrecall/cli/setup.py` |
+| `toolrecall status` | `cmd_status()` | `toolrecall/cli/stats.py` |
+| `toolrecall stats` | `cmd_stats()` | `toolrecall/cli/stats.py` |
+| `toolrecall trend` | `cmd_trend()` | `toolrecall/cli/stats.py` |
+| `toolrecall invalidate` | `cmd_invalidate()` | `toolrecall/cli/stats.py` |
+| `toolrecall reset-stats` | `cmd_reset_stats()` | `toolrecall/cli/stats.py` |
+| `toolrecall dedup-stats` | `cmd_dedup_stats()` | `toolrecall/cli/stats.py` |
+| `toolrecall index` | `cmd_index()` | `toolrecall/cli/docs.py` |
+| `toolrecall index-compact` | `cmd_index_compact()` | `toolrecall/cli/docs.py` |
+| `toolrecall index-memory` | `cmd_index_memory()` | `toolrecall/cli/docs.py` |
+| `toolrecall index-dir` | `cmd_index_dir()` | `toolrecall/cli/docs.py` |
+| `toolrecall config-set` | `cmd_config_set()` | `toolrecall/cli/daemon.py` |
+| `toolrecall daemon` | `cmd_daemon()` | `toolrecall/cli/daemon.py` |
+| `toolrecall serve` | `cmd_serve()` | `toolrecall/cli/daemon.py` |
+| `toolrecall debug` | `cmd_debug()` | `toolrecall/cli/daemon.py` |
+| `toolrecall mcp` | `cmd_mcp()` → dispatches subcommands | `toolrecall/cli/daemon.py` |
+| `toolrecall mcp list` | `cmd_mcp_list()` | `toolrecall/cli/daemon.py` |
+| `toolrecall shim` | `cmd_shim()` | `toolrecall/cli/shim.py` |
+| `toolrecall nginx` | `cmd_nginx()` | `toolrecall/cli/daemon.py` |
 | `toolrecall replay` | `cmd_replay()` → dispatches subcommands | `toolrecall/replay_cli.py` |
 | `toolrecall turso` | `cmd_turso()` → dispatches subcommands | `toolrecall/turso_cli.py` |
-| `toolrecall agent` | `cmd_agent()` → dispatches subcommands | `toolrecall/cli.py` |
-| `toolrecall context` | `cmd_context()` → dispatches subcommands | `toolrecall/cli.py` |
-| `toolrecall logs` | `cmd_logs()` | `toolrecall/cli.py` |
-| `toolrecall update` | `cmd_update()` | `toolrecall/cli.py` |
-| `toolrecall top` | `cmd_top()` → `toolrecall/tui_top.py` | `toolrecall/cli.py` |
-| `toolrecall proxy` | `cmd_proxy()` → dispatches subcommands | `toolrecall/cli.py` |
-| `toolrecall healthcheck` | `cmd_healthcheck()` | `toolrecall/cli.py` |
-| `toolrecall hook` | `cmd_hook()` → Claude Code or Antigravity adapter | `toolrecall/cli.py` |
-| `toolrecall audit` | `cmd_audit()` → Claude Code or Antigravity transcript auditor | `toolrecall/cli.py` |
-| `toolrecall doctor` | `cmd_doctor()` → `_diagnose_claude_code()` / `_diagnose_antigravity()` | `toolrecall/cli.py` |
-| `toolrecall index-antigravity` | `cmd_index_antigravity()` → `docs.index_antigravity()` | `toolrecall/cli.py` |
-| `toolrecall keytrace` | `cmd_keytrace()` → `toolrecall/keytrace.py` | `toolrecall/cli.py` |
+| `toolrecall agent` | `cmd_agent()` → dispatches subcommands | `toolrecall/cli/stats.py` |
+| `toolrecall context` | `cmd_context()` → dispatches subcommands | `toolrecall/cli/stats.py` |
+| `toolrecall logs` | `cmd_logs()` | `toolrecall/cli/daemon.py` |
+| `toolrecall update` | `cmd_update()` | `toolrecall/cli/doctor.py` |
+| `toolrecall top` | `cmd_top()` → `toolrecall/extras/tui_top.py` | `toolrecall/cli/daemon.py` |
+| `toolrecall proxy` | `cmd_proxy()` → dispatches subcommands | `toolrecall/cli/daemon.py` |
+| `toolrecall healthcheck` | `cmd_healthcheck()` | `toolrecall/cli/daemon.py` |
+| `toolrecall hook` | `cmd_hook()` → Claude Code or Antigravity adapter | `toolrecall/cli/doctor.py` |
+| `toolrecall audit` | `cmd_audit()` → Claude Code or Antigravity transcript auditor | `toolrecall/cli/doctor.py` |
+| `toolrecall doctor` | `cmd_doctor()` → `_diagnose_claude_code()` / `_diagnose_antigravity()` | `toolrecall/cli/doctor.py` |
+| `toolrecall index-antigravity` | `cmd_index_antigravity()` → `docs.index_antigravity()` | `toolrecall/cli/docs.py` |
+| `toolrecall keytrace` | `cmd_keytrace()` → `toolrecall/keytrace.py` | `toolrecall/cli/doctor.py` |
+| `toolrecall index-claude` | `cmd_index_claude()` → `docs.index_claude_code()` | `toolrecall/cli/docs.py` |
+| `toolrecall index-remote` | `cmd_index_remote()` → `toolrecall/docs_sources.py` | `toolrecall/cli/docs.py` |
+| `toolrecall docs-rejects` | `cmd_docs_rejects()` → `toolrecall/docs_sources.py` | `toolrecall/cli/docs.py` |
+| `toolrecall tool-usage` | `cmd_tool_usage()` | `toolrecall/cli/stats.py` |
+| `toolrecall failures` | `cmd_failures()` → dispatches subcommands | `toolrecall/cli/stats.py` |
 
-Each function imports its dependencies lazily — running `toolrecall status` does not load `daemon.py` or `proxy.py`.
+Each function imports its dependencies lazily — running `toolrecall status` does not load `daemon.py` or the `proxy/` package.
 
 Most commands accept `--help` / `-h` for per-command usage and options
 (`toolrecall trend --help`, `toolrecall mcp --help`, `toolrecall update --help`,
@@ -60,20 +67,20 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall init`
 
-- **File:** `cli.py : cmd_init()`
-- **Purpose:** Interactive first-time setup. Creates `~/.config/toolrecall/toolrecall.toml` and `~/.toolrecall/.env`.
+- **File:** `cli/setup.py : cmd_init()`
+- **Purpose:** Interactive first-time setup. Creates `~/.config/toolrecall/toolrecall.toml` and `~/.config/toolrecall/.env` (mode 600).
 - **Security:** Shows a default-deny path banner, asks the user which directories the agent may read.
 - **Idempotent:** Does not overwrite existing config files.
 
 ### `toolrecall status`
 
-- **File:** `cli.py : cmd_status()`
+- **File:** `cli/stats.py : cmd_status()`
 - **Purpose:** Show cache hit/miss statistics from the daemon. Falls back to direct SQLite if no daemon is running.
 - **Output:** Human-readable table with hits, misses, hit rate, tokens intercepted per cache layer.
 
 ### `toolrecall stats`
 
-- **File:** `cli.py : cmd_stats()`
+- **File:** `cli/stats.py : cmd_stats()`
 - **Purpose:** Same as `status` but returns JSON-formatted detailed statistics.
 - **Flags:**
   - `--by-agent`: Print human-readable per-agent breakdown from `agent_cache_stats`.
@@ -88,7 +95,7 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall agent`
 
-- **File:** `cli.py : cmd_agent()`
+- **File:** `cli/stats.py : cmd_agent()`
 - **Purpose:** Manage per-agent cache statistics (see `docs/AGENT_TRACKING.md`).
 - **Subcommands:**
   - `toolrecall agent ls [--json]`: List all known agents with hit/miss and token counts.
@@ -100,7 +107,7 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall trend`
 
-- **File:** `cli.py : cmd_trend()`, aggregation in `toolrecall/trend.py`
+- **File:** `cli/stats.py : cmd_trend()`, aggregation in `toolrecall/trend.py`
 - **Purpose:** Daily hit-rate trend + worst miss-heavy path classes, computed at query time from the `access_log` rolling window (`[cache] access_log_keep`, default 50k rows) plus the durable `access_log_banked` rollup (day/category/path counts that the prune and `reset-stats` move aside instead of deleting). Lets users verify how well the cache serves *their* workload over time and identify never-cacheable classes (rewritten-on-every-access files) that cap the headline rate. See README section "Verifying Your Hit Rate".
 - **Flags:** `--days N` (default 7), `--json` (machine-readable: `{"trend", "miss_classes", "coverage"}`).
 - **No daemon:** opens the cache DB read-only (WAL-safe); works even when the daemon is down. Not in `_DAEMON_REQUIRED`.
@@ -108,12 +115,12 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall invalidate`
 
-- **File:** `cli.py : cmd_invalidate()`
+- **File:** `cli/stats.py : cmd_invalidate()`
 - **Purpose:** Clear agent caches (file, terminal, MCP, script) — api_cache (billed LLM responses) is deliberately kept; pass scope="api" to include it. Uses daemon if running, else direct SQLite.
 
 ### `toolrecall reset-stats`
 
-- **File:** `cli.py : cmd_reset_stats()`
+- **File:** `cli/stats.py : cmd_reset_stats()`
 - **Purpose:** Reset the statistics *window* (hit/miss/token counters and the
   `access_log` trend window). Both are **moved into banked lifetime totals**
   (`cache_stats_banked`, `access_log_banked`) instead of being deleted, so
@@ -122,7 +129,7 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall dedup-stats`
 
-- **File:** `cli.py : cmd_dedup_stats()`, ledger in `toolrecall/dedup_stats.py`
+- **File:** `cli/stats.py : cmd_dedup_stats()`, ledger in `toolrecall/dedup_stats.py`
 - **Purpose:** Prints a per-tool breakdown of request-body deduplication savings.
   While the proxy usage log records aggregate `dedup_tokens` per request,
   `dedup-stats` attributes stubbed duplicates to the specific tool that produced
@@ -151,25 +158,57 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall index`
 
-- **File:** `cli.py : cmd_index()`
+- **File:** `cli/docs.py : cmd_index()`
 - **Purpose:** Build/update the FTS5 knowledge database from configured `scan_dirs`.
-- **Options:** `--memory` also indexes agent memory stores (MEMORY.md, USER.md).
+- **Options:** `--memory` also indexes agent memory stores (MEMORY.md, USER.md);
+  `--antigravity` / `--claude` also run `index-antigravity` / `index-claude`;
+  `--all` indexes every detected agent; `--no-artifacts` skips Antigravity
+  conversation artifacts.
 
 ### `toolrecall index-memory`
 
-- **File:** `cli.py : cmd_index_memory()`
+- **File:** `cli/docs.py : cmd_index_memory()`
 - **Purpose:** Index agent persistent memory stores into the knowledge DB separately.
 - **Options:** `--source label` sets a custom source label (default: `agent-memory`).
 
 ### `toolrecall index-dir`
 
-- **File:** `cli.py : cmd_index_dir()`
+- **File:** `cli/docs.py : cmd_index_dir()`
 - **Purpose:** Index a specific directory (e.g., an Obsidian vault) into the FTS5 knowledge DB for full-text search (`docs_search()`). This is **not** file-cache pre-warming — the daemon's file/terminal cache warms naturally as files are read during normal use.
 - **Options:** `--source label` overrides the auto-detected source label (default: basename of the directory).
 
+### `toolrecall index-compact`
+
+- **File:** `cli/docs.py : cmd_index_compact()` → `docs.compact_knowledge_db()`
+- **Purpose:** Rebuild the FTS5 index and `VACUUM` the knowledge DB to reclaim
+  bloat. Prints the FTS size against the content size before compacting and the
+  bytes reclaimed after.
+- **Automatic variant:** the index also compacts itself when the FTS index
+  exceeds both `[docs].compact_ratio` × content and `[docs].compact_min_fts_mb`
+  (see [Configuration Reference](CONFIG_REFERENCE.md)).
+
+### `toolrecall index-remote`
+
+- **File:** `cli/docs.py : cmd_index_remote()` → `docs_sources.sync_all()`
+- **Purpose:** Sync opt-in remote documentation sources (`[[sources.remote]]`)
+  into the knowledge DB. Nothing is fetched unless a source is configured;
+  local content (skills, memories, scanned dirs) is untouched. With no source
+  configured it prints a sample `[[sources.remote]]` block.
+- **Options:** `--source NAME` (one source), `--force` (ignore
+  `ETag`/`Last-Modified` and refetch).
+- **Output:** pages indexed / flagged / skipped per run, plus fetch errors.
+- **Full reference:** [Remote Sources](REMOTE_SOURCES.md)
+
+### `toolrecall docs-rejects`
+
+- **File:** `cli/docs.py : cmd_docs_rejects()` → `docs_sources.rejection_stats()`
+- **Purpose:** Show which remote pages `index-remote` skipped or flagged most
+  often, and why.
+- **Options:** `--source NAME`, `--top N` (default 20).
+
 ### `toolrecall config-set`
 
-- **File:** `cli.py : cmd_config_set()`
+- **File:** `cli/daemon.py : cmd_config_set()`
 - **Purpose:** Set a config value in `~/.config/toolrecall/toolrecall.toml`.
 - **Usage:** `toolrecall config-set <section.key> <value>`
 - **Parsing:** Auto-detects booleans, integers, floats, lists (`[...]`), and strings.
@@ -177,7 +216,7 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall daemon`
 
-- **File:** `cli.py : cmd_daemon()`
+- **File:** `cli/daemon.py : cmd_daemon()`
 - **Purpose:** Start the cache daemon (background or foreground).
 - **Also starts:** MCP bridge (stdin/stdout) and forward proxy (`:8569`).
 - **Subcommands:**
@@ -188,15 +227,18 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall serve`
 
-- **File:** `cli.py : cmd_serve()`
+- **File:** `cli/daemon.py : cmd_serve()`
 - **Purpose:** Start standalone forward proxy (caches LLM API responses).
 - **Also started automatically** with `toolrecall daemon`. Use standalone for custom ports.
 - **Options:** `--port PORT` (default: 8569, or `TOOLRECALL_FORWARD_PORT` env var).
 
 ### `toolrecall debug`
 
-- **File:** `cli.py : cmd_debug()`
-- **Purpose:** Start minimal debug/demo server on `:8570`.
+- **File:** `cli/daemon.py : cmd_debug()`
+- **Purpose:** Start minimal debug/demo server on `:8570` (`--port PORT` to change).
+- **Port clash:** `[network].port` (the shared network daemon) also defaults to
+  `8570`. If the network daemon is enabled, start the debug server with
+  `--port` set to another value.
 - **Endpoints:**
   - `GET /read?path=X` — cached file read demo
   - `GET /term?cmd=X` — cached terminal demo
@@ -205,15 +247,24 @@ Most commands accept `--help` / `-h` for per-command usage and options
 
 ### `toolrecall mcp`
 
-- **File:** `cli.py : cmd_mcp()`
+- **File:** `cli/daemon.py : cmd_mcp()`
 - **Purpose:** MCP Bridge entry point. Dispatches subcommands.
 - **Subcommands:**
   - `toolrecall mcp` — start the MCP Bridge (stdio → daemon). Connect any MCP agent by adding `toolrecall mcp` to its MCP config.
   - `toolrecall mcp list` — list all registered MCP servers with their source (builtin/external), command, and args. Also warns if `uvx` is not installed.
 
+### `toolrecall logs`
+
+- **File:** `cli/daemon.py : cmd_logs()`
+- **Purpose:** Tail and filter the rotating ToolRecall log
+  (`~/.toolrecall/logs/toolrecall.log`; payload-free, redacted).
+- **Options:** `--tail N` / `-n N` (default 50), `--level DEBUG|INFO|WARNING|ERROR`
+  (minimum level), `--file PATH` (log file override).
+- **Retention:** `[log] max_days` / `TOOLRECALL_LOG_MAX_DAYS` (default 7).
+
 ### `toolrecall shim`
 
-- **File:** `cli.py : cmd_shim()`
+- **File:** `cli/shim.py : cmd_shim()`
 - **Purpose:** Install/uninstall/inspect the OS-level cache shim (agent-agnostic).
 - **What it does:** Installs `tr_shim.pth` into a target venv's site-packages so
   every Python process there auto-imports `toolrecall.shim`. **Opt-in, default
@@ -300,13 +351,13 @@ Safer options:
 
 ### `toolrecall nginx`
 
-- **File:** `cli.py : cmd_nginx()`
+- **File:** `cli/daemon.py : cmd_nginx()`
 - **Purpose:** Generate an nginx reverse-proxy config for the forward proxy.
 - **Uses:** `[nginx]` section in `config.toml` (domain, SSL, etc.).
 
 ### `toolrecall setup`
 
-- **File:** `cli.py : cmd_setup()`
+- **File:** `cli/setup.py : cmd_setup()`
 - **Purpose:** One-shot installation: creates config, systemd user service,
   OS-level `.pth` shim, and starts the daemon. Detects installed agents
   (Hermes, OpenCode, Antigravity, Claude Code, Cline, Cursor) and wires up the MCP
@@ -317,13 +368,13 @@ Safer options:
 
 ### `toolrecall restart`
 
-- **File:** `cli.py : cmd_restart()`
+- **File:** `cli/daemon.py : cmd_restart()`
 - **Purpose:** Health check + clean daemon restart. Verifies config integrity
   before restarting the systemd service.
 
 ### `toolrecall stop`
 
-- **File:** `cli.py : cmd_stop()`
+- **File:** `cli/daemon.py : cmd_stop()`
 - **Purpose:** Stop the daemon and **revert the forward-proxy base-URL wiring** agents
   were pointed at, so they call their providers directly again.
 - **Note:** The forward proxy (`:8569`) is owned by the daemon process and stops with
@@ -335,7 +386,7 @@ Safer options:
 
 ### `toolrecall replay`
 
-- **File:** `cli.py : cmd_replay()` → dispatches subcommands
+- **File:** `replay_cli.py : cmd_replay()` → dispatches subcommands
 - **Purpose:** Record/replay mode for deterministic CI testing.
 - **Subcommands:**
   - `toolrecall replay record <scenario>` — start recording
@@ -356,7 +407,7 @@ Safer options:
 
 ### `toolrecall turso`
 
-- **File:** `cli.py : cmd_turso()`
+- **File:** `turso_cli.py : cmd_turso()`
 - **Purpose:** Turso Cloud sync management.
 - **Subcommands:**
   - `toolrecall turso init` — create Turso database + generate token
@@ -365,9 +416,21 @@ Safer options:
   - `toolrecall turso status` — show sync status
 - **Full reference:** [libSQL Backend](LIBSQL_COMPARISON.md)
 
+### `toolrecall update`
+
+- **File:** `cli/doctor.py : cmd_update()` → `toolrecall/extras/updater.py`
+- **Purpose:** Check the pinned package index (default PyPI) for a newer
+  release and apply the upgrade.
+- **Options:** `--check` / `-c` (report only, do not apply), `--status` / `-s`
+  (show updater state — last check/apply, failures — with no network access).
+- **Background check:** a check also runs at CLI entry (interval-gated). By
+  default a newer release is only announced, never installed silently; see
+  [Auto-Update](CONFIG_REFERENCE.md#auto-update-update) for `auto_apply` and
+  `index_url`.
+
 ### `toolrecall healthcheck`
 
-- **File:** `cli.py : cmd_healthcheck()` → `toolrecall/healthcheck.py`
+- **File:** `cli/daemon.py : cmd_healthcheck()` → `toolrecall/healthcheck.py`
 - **Purpose:** One-shot daemon/cache health status for operators and cron
   watchdogs. Reuses ToolRecall's **own** transport/pid/lock paths — no
   hardcoded per-machine config.
@@ -411,7 +474,7 @@ Safer options:
 
 ### `toolrecall context`
 
-- **File:** `cli.py : cmd_context()` → dispatches subcommands
+- **File:** `cli/stats.py : cmd_context()` → dispatches subcommands
 - **Purpose:** Query context tracker state without an MCP agent.
 - **Subcommands:**
   - `toolrecall context status` — show checkpoint, dirty/clean/stale counts
@@ -426,16 +489,27 @@ Safer options:
 
 ### `toolrecall failures`
 
-- **File:** `cli.py : cmd_failures()`, ledger in [FAILURE_LEDGER.md](FAILURE_LEDGER.md)
+- **File:** `cli/stats.py : cmd_failures()`, ledger in [FAILURE_LEDGER.md](FAILURE_LEDGER.md)
 - **Purpose:** Inspect and annotate normalized cross-agent failure signatures in SQLite (`[cache].failure_ledger`, default `true`).
 - **Subcommands:**
   - `toolrecall failures search <query> [--tool X] [--limit N] [--json]`
   - `toolrecall failures stats [--json]`
   - `toolrecall failures resolve <signature_hash> --resolution <text>`
 
+### `toolrecall tool-usage`
+
+- **File:** `cli/stats.py : cmd_tool_usage()` → `cache.tool_usage_counts()`
+- **Purpose:** Show which agent-facing ToolRecall tools are actually called,
+  and how often: calls, errors and last call per tool.
+- **Counted:** knowledge-base tools (`docs_search`, `docs_get_page`, …), the
+  MCP surface and `cache_status`. File and shim reads are not counted (a
+  different question with far higher volume).
+- **Reading it:** an empty table means none of the counted tools ran since the
+  counter was added. It does not prove that agents don't use ToolRecall.
+
 ### `toolrecall hook`
 
-- **File:** `cli.py : cmd_hook()` → `adapters/claude_code.py` or `adapters/antigravity_hooks.py`
+- **File:** `cli/doctor.py : cmd_hook()` → `adapters/claude_code.py` or `adapters/antigravity_hooks.py`
 - **Subcommands:**
   - `toolrecall hook claude [print-config|ci-env]` — Claude Code lifecycle hooks (`settings.json`).
   - `toolrecall hook antigravity [print-config|pre-tool|post-tool|pre-invocation|session-start]` — Antigravity lifecycle hooks (`.agents/hooks.json`):
@@ -447,14 +521,14 @@ Safer options:
 
 ### `toolrecall audit`
 
-- **File:** `cli.py : cmd_audit()` → `adapters/claude_code_audit.py` or `adapters/antigravity_audit.py`
+- **File:** `cli/doctor.py : cmd_audit()` → `adapters/claude_code_audit.py` or `adapters/antigravity_audit.py`
 - **Usage:**
   - `toolrecall audit claude-code [--days N] [--projects DIR] [--json]` — Token distribution and fixed prompt cost report for Claude Code.
   - `toolrecall audit antigravity [--days N] [--all] [--json]` — Antigravity transcript token auditor. Scans `transcript.jsonl` files across brain directories, reporting turn counts, token distribution (input, cache read, output), heavily executed tools, redundant file reads, and subagent spawns.
 
 ### `toolrecall doctor`
 
-- **File:** `cli.py : cmd_doctor()` → `_diagnose_claude_code()`, `_diagnose_antigravity()`
+- **File:** `cli/doctor.py : cmd_doctor()` → `_diagnose_claude_code()`, `_diagnose_antigravity()`
 - **Purpose:** environment and agent compatibility diagnostics.
 - **Usage:** `toolrecall doctor [claude|antigravity|all] [--headless|--interactive]`
 - **Checks for Antigravity:**
@@ -466,19 +540,19 @@ Safer options:
 
 ### `toolrecall index-antigravity`
 
-- **File:** `cli.py : cmd_index_antigravity()` → `docs.index_antigravity()`
+- **File:** `cli/docs.py : cmd_index_antigravity()` → `docs.index_antigravity()`
 - **Purpose:** Automatically scans and indexes all Antigravity built-in skills, workspace skills (`.agents/skills`), plugin skills (`~/.gemini/config/plugins/**/skills`), and conversation markdown artifacts into the SQLite FTS5 database. Triggered automatically by `toolrecall setup` when Antigravity is detected.
 - **Options:** `--no-artifacts` (skip conversation artifacts), `--source <label>` (custom source label). Enables sub-millisecond keyword retrieval through the bridge's `docs_search` tool.
 
 ### `toolrecall index-claude`
 
-- **File:** `cli.py : cmd_index_claude()` → `docs.index_claude_code()`
+- **File:** `cli/docs.py : cmd_index_claude()` → `docs.index_claude_code()`
 - **Purpose:** Automatically scans and indexes Claude Code user commands (`~/.claude/commands`), skills (`~/.claude/skills`), project instructions (`CLAUDE.md`), and memory into the SQLite FTS5 database. Triggered automatically by `toolrecall setup` when Claude Code is detected.
 - **Options:** `--json`. Enables sub-millisecond keyword retrieval through the bridge's `docs_search` tool.
 
 ### `toolrecall keytrace`
 
-- **File:** `cli.py : cmd_keytrace()` → `keytrace.py : main()`
+- **File:** `cli/doctor.py : cmd_keytrace()` → `keytrace.py : main()`
 - **Purpose:** explain forward-proxy replay misses. Start the proxy with
   `TOOLRECALL_KEY_TRACE_DIR=<dir>`, run the workload, then `toolrecall keytrace <dir>
   [--json]`: each MISS shows the first field that differs from the closest earlier
@@ -486,7 +560,7 @@ Safer options:
 
 ### `toolrecall proxy`
 
-- **File:** `cli.py : cmd_proxy()` → `_attach_hermes_to_proxy()` / `_detach_hermes_from_proxy()`
+- **File:** `cli/daemon.py : cmd_proxy()` → `_attach_hermes_to_proxy()` / `_detach_hermes_from_proxy()`
 - **Purpose:** Point Hermes' LLM traffic at the ToolRecall forward proxy —
   the billed-savings path (`api_cache` replay + provider usage capture,
   i.e. the MONEY metric tier).
@@ -516,7 +590,7 @@ Safer options:
 
 ### `toolrecall top`
 
-- **File:** `cli.py : cmd_top()` → `toolrecall/tui_top.py`
+- **File:** `cli/daemon.py : cmd_top()` → `toolrecall/extras/tui_top.py`
 - **Purpose:** Interactive TUI dashboard (stdlib `curses`, zero deps).
   Read-only by design: the only write actions are the safe ones (refresh
   a stale file, set a context checkpoint). No invalidate/reset keys.
@@ -567,20 +641,23 @@ Safer options:
 |------------|----------------|
 | `status`, `stats`, `invalidate` | `toolrecall/client.py` (daemon IPC), `toolrecall/cache.py` (direct SQLite) |
 | `daemon` | `toolrecall/daemon.py` |
-| `serve`, `debug` | `toolrecall/proxy.py` |
+| `serve`, `debug` | `toolrecall/proxy/` (`server.py`, `debug.py`) |
 | `mcp` | `toolrecall/mcp_bridge.py` (bridge), `toolrecall/mcp_registry.py` (list) |
-| `index`, `index-memory`, `index-dir` | `toolrecall/docs.py` |
-| `config-set` | `toolrecall/config.py` |
-| `init` | Direct file writes to `~/.toolrecall/` |
-| `shim` | `toolrecall/shim.py` |
+| `index`, `index-*` | `toolrecall/docs.py` |
+| `index-remote`, `docs-rejects` | `toolrecall/docs_sources.py` |
+| `config-set` | `toolrecall/config/` (`save_config`), `toolrecall/toml_serializer.py` |
+| `shim` | `toolrecall/shim.py`, `toolrecall/extras/venvs.py` |
 | `replay` | `toolrecall/replay.py` |
 | `turso` | Direct REST + config writes |
 | `context` | `toolrecall/context_tracker.py` |
-| `setup`, `restart` | `toolrecall/cli.py` (setup/restart logic) |
+| `setup`, `init` | `toolrecall/cli/setup.py` |
+| `restart`, `stop`, `logs`, `proxy`, `top` | `toolrecall/cli/daemon.py` |
+| `doctor`, `hook`, `audit`, `update`, `keytrace` | `toolrecall/cli/doctor.py` → adapters / `keytrace.py` / `extras/updater.py` |
+| `tool-usage`, `failures`, `trend`, `agent` | `toolrecall/cli/stats.py` → `telemetry/`, `failures.py`, `trend.py` |
 
 ## See Also
 
-- [Configuration Reference](CONFIG_REFERENCE.md) — `config.toml`, `config.py`, env vars
+- [Configuration Reference](CONFIG_REFERENCE.md) — `config.toml`, the `toolrecall/config/` loader, env vars
 - [MCP Multiplexer](MCP_MULTIPLEXER.md) — server registry, `mcp list`, auto-resolution
 - [Hermes Transparent Cache](HERMES_TRANSPARENT_CACHE.md) — agent-side integration via the OS-level .pth shim
 - [Replay Mode](REPLAY_MODE.md) — record/replay tool calls for deterministic CI

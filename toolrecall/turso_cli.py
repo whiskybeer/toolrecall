@@ -1,11 +1,11 @@
-"""ToolRecall Turso Cloud integration — `tr turso <cmd>` CLI commands.
+"""ToolRecall Turso Cloud integration — `toolrecall turso <cmd>` CLI commands.
 
 Provides:
-  - `tr turso init`     — Setup: create Turso DB, generate sync token, write config.
-                          Writes sync_enabled=false unless explicitly confirmed.
-  - `tr turso enable`   — Flip sync_enabled=true in config
-  - `tr turso disable`  — Flip sync_enabled=false in config
-  - `tr turso status`   — Show sync configuration
+  - `toolrecall turso init`     — Setup: create Turso DB, generate sync token, write config.
+                                Writes sync_enabled=false unless explicitly confirmed.
+  - `toolrecall turso enable`   — Flip sync_enabled=true in config
+  - `toolrecall turso disable`  — Flip sync_enabled=false in config
+  - `toolrecall turso status`   — Show sync configuration
 
 The whole integration is OPTIONAL and OFF by default:
   - It only matters when storage.backend = "libsql".

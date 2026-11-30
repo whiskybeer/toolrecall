@@ -1,6 +1,6 @@
-# Configuration Reference — `config.toml`, `config.py`, and Environment Variables
+# Configuration Reference — `config.toml`, the `toolrecall/config/` Loader, and Environment Variables
 
-ToolRecall uses a single configuration file (`config.toml`) loaded by `toolrecall/config.py`.  
+ToolRecall uses a single configuration file (`config.toml`) loaded by the `toolrecall/config/` package.  
 All settings have defaults — you only need to override what you want to change.
 
 ## File: `toolrecall/config.toml`
@@ -40,14 +40,19 @@ CWD: toolrecall.toml
 Package default: config.toml          ← base defaults
 ```
 
-## File: `toolrecall/config.py`
+## Package: `toolrecall/config/`
 
-The Python configuration loader (`Config` class). Responsibilities:
+The Python configuration loader. `Config`, `load_config()` and `save_config()` live in
+`config/__init__.py`; `Config` combines per-domain mixins — `storage.py`
+(`StorageConfigMixin`: paths, backend, agent home, skill dirs), `network.py`
+(`NetworkConfigMixin`), `mcp.py` (`McpConfigMixin`: MCP access + multiplexer) and
+`runtime.py` (`RuntimeConfigMixin`). `defaults.py` holds the discovery paths and
+`ENV_MAP`; `views.py` provides the narrow per-subsystem views. Responsibilities:
 
 - **Load chain:** Merges user configs on top of package defaults, deepest section wins.
 - **Env override:** `TOOLRECALL_*` environment variables override any TOML value (see table below).
 - **Path expansion:** `~`, `$HOME`, `$VAR` in paths are expanded to absolute paths.
-- **MCP Auto-Resolution:** `mcp_multiplex_servers_config` property resolves server names via the registry (`toolrecall/mcp_registry.py`), falling back to explicit `servers_config` overrides.
+- **MCP Auto-Resolution:** the `mcp_multiplex_servers_config` property (`config/mcp.py`) resolves server names via the registry (`toolrecall/mcp_registry.py`), falling back to explicit `servers_config` overrides.
 - **Agent home resolution:** `agent_home` property checks `AGENT_HOME` → `TOOLRECALL_AGENT_HOME` → config → `~/.hermes`.
 - **Skill dirs:** `skill_dirs` resolves from env var → config → `agent_home/skills`.
 

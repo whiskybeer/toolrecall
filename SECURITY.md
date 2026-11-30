@@ -186,11 +186,11 @@ ToolRecall stores cached data in a local SQLite database. This section describes
 |--------|---------|
 | View cache status | `toolrecall status` |
 | Invalidate all caches | `toolrecall invalidate` |
-| Invalidate a single file | `toolrecall refresh-file <path>` |
+| Invalidate a single file | MCP tool `cache_refresh_file` (or `toolrecall.client.refresh_file(path)`; `Enter` on a stale file in `toolrecall top`) |
 | Reset statistics | `toolrecall reset-stats` |
 | Disable caching entirely | Remove `mcp` entry from agent's MCP config, or set `TOOLRECALL_SHIM_DISABLE=1` |
 | Delete cached data permanently | `rm ~/.toolrecall/cache.db` (daemon must be stopped first) |
-| Exclude a directory | Keep it out of `allowed_paths` in `~/.toolrecall/config.toml` |
+| Exclude a directory | Keep it out of `allowed_paths` in `~/.config/toolrecall/toolrecall.toml` |
 
 ### 6.5 Uninstall Cleanup
 

@@ -75,14 +75,14 @@ Each test file covers a distinct module or feature:
 | File | Module Under Test | What It Tests |
 |------|------------------|---------------|
 | `tests/test_client.py` | `toolrecall/client.py` | Daemon IPC (ping, send, receive), fallback to direct SQLite, error handling, `_abs_path` resolves caller-relative paths before they reach the daemon |
-| `tests/test_proxy_*.py`, `tests/test_forward_extra_hosts.py` | `toolrecall/proxy.py` | Forward proxy: body-hash caching and usage logging, canonicalization profiles, dedup, SSRF/host allowlist, resilience (retry, per-host circuit breaker), stream usage parsing, bind retries |
+| `tests/test_proxy_*.py`, `tests/test_forward_extra_hosts.py` | `toolrecall/proxy/` | Forward proxy: body-hash caching and usage logging, canonicalization profiles, dedup, SSRF/host allowlist, resilience (retry, per-host circuit breaker), stream usage parsing, bind retries |
 
 ### MCP Layer
 
 | File | Module Under Test | What It Tests |
 |------|------------------|---------------|
 | `tests/test_mcp_registry.py` | `toolrecall/mcp_registry.py` | Server resolution (`resolve_server`, case-insensitive, unknown server), builtin vs external detection, `list_registered_servers()`, `has_uvx()`, `is_known()`, `is_builtin()` |
-| `tests/test_mcp_config_resolve.py` | `toolrecall/config.py` (auto-resolution) | `mcp_multiplex_servers_config` property with registry resolution, explicit `servers_config` override, unknown server skip, partial override, env var overrides |
+| `tests/test_mcp_config_resolve.py` | `toolrecall/config/mcp.py` (auto-resolution) | `mcp_multiplex_servers_config` property with registry resolution, explicit `servers_config` override, unknown server skip, partial override, env var overrides |
 | `tests/test_mcp_fetch.py` | `toolrecall/mcp_fetch.py` | Module imports, TOOLS list, URL validation (valid/invalid schemes, localhost), handler dispatch, `MAX_CONTENT_BYTES` defaults, env var override, negative value handling, registry integration (fetch is builtin) |
 | `tests/test_mcp_bridge.py` | `toolrecall/mcp_bridge.py` | MCP JSON-RPC ↔ UDS protocol adapter: initialize, tools/list, tools/call, error handling, response formatting |
 | `tests/test_mcp_session_io.py`, `tests/test_mcp_session_leak_guard.py` | `toolrecall/daemon.py` (`MCPClientSession`) | Real child processes: stderr drain, response matched by id, buffered lines, `notifications/initialized`, process-group reaping and GC leak guard |
@@ -121,11 +121,11 @@ Each test file covers a distinct module or feature:
 |-----------|-------------|-------|
 | `test_mcp_fetch.py` | `toolrecall/mcp_fetch.py` | 120 |
 | `test_mcp_registry.py` | `toolrecall/mcp_registry.py` | 162 |
-| `test_mcp_config_resolve.py` | `toolrecall/config.py` | 200 |
+| `test_mcp_config_resolve.py` | `toolrecall/config/mcp.py` | 200 |
 | `test_daemon_pid_guard.py` | `toolrecall/daemon.py` | 80 |
 
 ## See Also
 
 - [CLI Reference](CLI.md) — how to run tests via CLI commands
-- [Configuration Reference](CONFIG_REFERENCE.md) — test configs use the same `config.py` loader
+- [Configuration Reference](CONFIG_REFERENCE.md) — test configs use the same `toolrecall/config/` loader
 - [MCP Multiplexer](MCP_MULTIPLEXER.md) — `mcp_registry.py` tests reference the registry module

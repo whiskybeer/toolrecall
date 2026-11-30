@@ -6,12 +6,17 @@ ToolRecall doesn't re-execute tool calls on repeat reads — it serves cached re
 
 ## The Four Cache Layers
 
-| Layer | What it caches | Cache key | Invalidation | Repeat-read speedup |
+| Layer | What it caches | Cache key | Invalidation | What a hit saves |
 |-------|---------------|-----------|-------------|---------------------|
-| **File cache** | File reads (open/read/close) | File path + mtime | mtime changes → evict + fresh read | ~0.6ms (daemon LRU) vs ~1.5s (subprocess fork) |
-| **Terminal cache** | Shell command output | Command string | TTL-based (configurable, sec–hr) | ~0.8ms vs ~1.5s (subprocess fork) |
-| **MCP cache** | MCP tool results (search, fetch, docs) | Tool name + arguments | TTL per tool config | depends on tool latency |
-| **Forward proxy** | HTTP API responses (provider requests) | Request body SHA256 hash | Body hash — identical request = identical response | Provider prefix caching discount up to 90% |
+| **File cache** | File reads (open/read/close) | Path (mtime and size stored and checked) | mtime or size changes → evict + fresh read | Disk read; ~0.6 ms per hit via the daemon |
+| **Terminal cache** | Output of allowlisted shell commands | Command string + cwd | TTL-based (configurable, sec–hr) | The subprocess: 5.33 ms → 0.014 ms for `git rev-parse HEAD` (`bench/run_3_local_tests.py`) |
+| **MCP cache** | MCP tool results (search, fetch, docs) | Tool name + RFC 8785 (JCS) canonical arguments | TTL per tool config | The MCP server call; depends on tool latency |
+| **Forward proxy** | HTTP API responses (provider requests) | SHA-256 of method + host + path + body; the body is canonicalized first when a canonicalization profile is active ([Canonicalization](CANONICALIZATION.md)) | Key-based — a different request is a different key | The whole provider call: a hit is never sent, so it bills 0 tokens |
+
+Smaller special-purpose stores sit alongside these: the browser-check cache
+(`caching/browser.py`), the work ledger for memoized evaluation results
+(`caching/work_ledger.py`, used by the OpenEvolve adapter), the opt-in
+[Recall Tier](RECALL_TIER.md) and [spilled tool output](SPILL_OUTPUT.md).
 
 All four layers share one daemon process (~25 MB RSS) with a single LRU + SQLite backing store.
 
@@ -22,13 +27,13 @@ Every `cached_read()` goes through the daemon:
 - **Miss:** Execute real read → store in LRU + SQLite → return.
 - **mtime check:** On every lookup, a lightweight `stat()` (~0.01ms) compares the file's current mtime with the cached mtime. If they differ, the entry is evicted and a fresh read occurs.
 
-Result: **99.3% hit rate** across 239 benchmark turns (3 seeds). Repeat reads are ~1000× faster than a subprocess fork.
+Result: **99.3% hit rate** across 239 benchmark turns (3 seeds).
 
 ### Terminal Cache
 
 Not every command that hits the terminal should be cached. The cache is gated by a configurable allowlist (`[cache] terminal_ttls` in config.toml). Commands outside the allowlist execute fresh every time.
 
-The gate is `DEFAULT_CACHEABLE` in `cache.py` (8 built-in patterns), merged
+The gate is `DEFAULT_CACHEABLE` in `toolrecall/caching/terminal.py` (8 built-in patterns), merged
 with your `[cache] terminal_ttls` overrides — a command must appear in the
 merged map to be cached at all; everything else executes fresh and records
 no cache stats.
@@ -46,13 +51,13 @@ The daemon includes an MCP multiplexer that lazy-loads MCP server processes. Too
 
 ### Forward Proxy
 
-Point any OpenAI-compatible SDK at `http://localhost:8569`. The proxy:
-1. Hashes the request body (SHA256)
+Point any OpenAI-compatible SDK at `http://localhost:8569/v1` (Anthropic-compatible: `http://localhost:8569`). The proxy:
+1. Computes the request key (method + host + path + body, the body canonicalized first if a profile is active)
 2. Checks the cache
-3. On hit: returns cached response — provider never contacted (zero tokens consumed, zero latency)
-4. On miss: forwards to provider, caches the response
+3. On hit: returns the cached response — the provider is never contacted, so no tokens are billed
+4. On miss: forwards to the provider and caches the response
 
-Because the proxy returns byte-identical responses for identical requests, every API call that hits the cache also qualifies for the provider's prefix caching discount (up to 90%).
+Hits come almost entirely from repeat runs of the same task on unchanged code (CI, evals). Interactive turns rarely repeat byte-for-byte. A cache hit and provider prefix caching are separate: prefix caching discounts requests that *do* reach the provider, while a proxy hit never reaches it. The proxy also hosts Working Set eviction and input dedup, which shrink requests that are forwarded ([Forward Proxy](FORWARD_PROXY.md)).
 
 ## Context Tracker (Overlay)
 
@@ -95,13 +100,13 @@ Per-layer detail:
 - **File:** cache check = LRU → SQLite → miss → real read. mtime validated on every hit.
 - **Terminal:** cache check = command in allowlist + TTL valid. If yes: return cached. If no: execute.
 - **MCP:** cache check = tool name + args hash in SQLite. If yes: return. If no: execute via MCP server.
-- **Proxy:** cache check = body SHA256 in SQLite. If yes: return. If no: forward to provider.
+- **Proxy:** cache check = request key (method + host + path + canonicalized body) in SQLite. If yes: return. If no: forward to provider.
 
 ## Deterministic Outputs
 
 Every cache layer produces **byte-identical** results for identical inputs. This is not a mechanism — it's a *property* that emerges from the combination of:
 
-1. Content-addressable cache keys (sha256, file path + mtime, command string)
+1. Content-addressable cache keys, all derived in `toolrecall/keys.py` (SHA-256 request keys, JCS-canonical MCP arguments, path-keyed file entries validated by mtime)
 2. No LLM in the caching loop (no AI makes cache-or-execute decisions)
 3. mtime-based invalidation (not heuristic expiry)
 
