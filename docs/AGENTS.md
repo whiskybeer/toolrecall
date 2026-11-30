@@ -11,7 +11,7 @@ manage their own context (Claude Code, OpenCode, Cursor) gain nothing from it.
 
 **How much.** The best case (a few files re-read in a loop, no writes) is ~7×. In real
 mixed sessions clean file content is ~10–15 % of per-turn input — it delays compaction,
-it is not an endurance multiplier (README, "Context Tracker").
+it is not an endurance multiplier ([Results](RESULTS.md#context-tracker)).
 
 ## The Pattern
 

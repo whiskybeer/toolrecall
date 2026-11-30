@@ -320,7 +320,7 @@ Run on 2026-11-23 across **Claude Code (`sonnet`)**, **Antigravity (`gemini-4-hy
 
 #### 5. 40-Issue Continuous SWE-bench Lite Crossover Results
 
-Run on 2026-11-26 (`bench/commit0-crossover`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/` (`continuous_baseline` vs `continuous_compact` with native agent auto-compaction ON). For Hermes (`deepseek/deepseek-v4.1-flash-1017`), the spill threshold was raised from `4 KB` to `16 KB` (`--hermes-spill-max-bytes 16384`) alongside `--hermes-dedup`.
+Run on 2026-11-26 across all `40` verified Django instances in `~/bench-data/swe-dj/inst/` (`continuous_baseline` vs `continuous_compact` with native agent auto-compaction ON). For Hermes (`deepseek/deepseek-v4.1-flash-1017`), the spill threshold was raised from `4 KB` to `16 KB` (`--hermes-spill-max-bytes 16384`) alongside `--hermes-dedup`.
 
 ##### Summary Table
 
@@ -364,7 +364,7 @@ Run on 2026-11-26 (`bench/commit0-crossover`) across all `40` verified Django in
 
 #### 6. `n=3` Paired 20-Issue Continuous SWE-bench Benchmark — Hermes Tier 1 Working Set + `16 KB` Spill
 
-Run on 2026-11-27 (`bench/commit0-crossover`) on Hermes (`deepseek/deepseek-v4.1-flash-1017` via OpenRouter, `r ≈ 0.10` cached rate) comparing unmodified `continuous_baseline` against `continuous_compact` with **`16 KB` file-backed spill + Tier 1 `hermes-working-set`** (`trigger=60k`, `target=20k`, `min_batch=25k`, `cache_ratio=0.10`, `protect_last=6`, `expected_turns=20`, `evict_ephemeral=true`, `evict_superseded_files=true`, `min_ephemeral_chars=384`, sticky state enabled).
+Run on 2026-11-27 on Hermes (`deepseek/deepseek-v4.1-flash-1017` via OpenRouter, `r ≈ 0.10` cached rate) comparing unmodified `continuous_baseline` against `continuous_compact` with **`16 KB` file-backed spill + Tier 1 `hermes-working-set`** (`trigger=60k`, `target=20k`, `min_batch=25k`, `cache_ratio=0.10`, `protect_last=6`, `expected_turns=20`, `evict_ephemeral=true`, `evict_superseded_files=true`, `min_ephemeral_chars=384`, sticky state enabled).
 
 - **Design (`n=3` paired continuous sprints, 60 graded tasks per arm):**
   - `run1_ab_0_20`: AB order (`continuous_baseline,continuous_compact`), issues `1..20` (`--issue-offset 0`)
@@ -417,7 +417,7 @@ Run on 2026-11-27 (`bench/commit0-crossover`) on Hermes (`deepseek/deepseek-v4.1
 
 #### 7. 40-Issue Continuous SWE-bench Benchmark — Claude Code (`sonnet`) + Proxy Tier 1 Working Set
 
-Run on 2026-11-28 (`bench/commit0-crossover`, `1a9a866`) using Claude Code (`sonnet` via subscription credentials routed through ToolRecall's opt-in HTTP forward proxy `ANTHROPIC_BASE_URL` for `continuous_compact`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/`. The `continuous_compact` arm paired Claude's `PreToolUse` compaction hook (`compacted_count=8`) with proxy Tier 1 Working Set eviction (`--claude-working-set`: `trigger=25,000`, `target=10,000`, `min_batch=10,000`, `cache_ratio=0.10`, `protect_last=6`, `expected_turns=20`, `evict_ephemeral=true`, `evict_superseded_files=true`, `min_ephemeral_chars=384`, sticky state enabled).
+Run on 2026-11-28 using Claude Code (`sonnet` via subscription credentials routed through ToolRecall's opt-in HTTP forward proxy `ANTHROPIC_BASE_URL` for `continuous_compact`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/`. The `continuous_compact` arm paired Claude's `PreToolUse` compaction hook (`compacted_count=8`) with proxy Tier 1 Working Set eviction (`--claude-working-set`: `trigger=25,000`, `target=10,000`, `min_batch=10,000`, `cache_ratio=0.10`, `protect_last=6`, `expected_turns=20`, `evict_ephemeral=true`, `evict_superseded_files=true`, `min_ephemeral_chars=384`, sticky state enabled).
 
 ```bash
 .venv/bin/python bench/ab_swebench_sprint.py \
@@ -464,7 +464,7 @@ Run on 2026-11-28 (`bench/commit0-crossover`, `1a9a866`) using Claude Code (`son
 
 #### 8. 40-Issue Continuous SWE-bench Benchmark — Claude Code (`sonnet`) v2: Pinned Breakpoints + `tool_use` Eviction
 
-Run on 2026-11-28 (`bench/commit0-crossover`, `7c8e305`) on Claude Code (`claude-sonnet-5-5` via subscription credentials routed through ToolRecall's forward proxy `ANTHROPIC_BASE_URL`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/`.
+Run on 2026-11-28 on Claude Code (`claude-sonnet-5-5` via subscription credentials routed through ToolRecall's forward proxy `ANTHROPIC_BASE_URL`) across all `40` verified Django instances in `~/bench-data/swe-dj/inst/`.
 
 - **What changed from Section 7 (v1 → v2):**
   1. **Assistant `tool_use` input eviction (`evict_tool_inputs=true`, `min_tool_input_chars=384`):** Losslessly evicts bulky string fields (mainly long `Bash` heredoc commands) while keeping keys, paths, and `thinking` blocks + signatures untouched.
@@ -531,7 +531,7 @@ Run on 2026-11-28 (`bench/commit0-crossover`, `7c8e305`) on Claude Code (`claude
 
 #### 9. 8-Issue Unified Forward-Proxy Verification — Hermes (`deepseek-v4.1-flash`)
 
-Run on 2026-11-28 (`bench/commit0-crossover`, `463a03b`) after deleting the separate `plugins/hermes-working-set/` plugin and unifying both Hermes (`/chat/completions`) and Claude Code (`/messages`) onto ToolRecall's forward-proxy Working Set policy (`[forward_proxy] working_set = true` / `--working-set`). OpenAI/OpenRouter defaults (`trigger=60,000`, `target=20,000`, `min_batch=25,000`, `cache_write_ratio=1.0`, `evict_tool_inputs` now opt-in after §10) and Anthropic defaults (`30,000 / 10,000 / 15,000` `5m`, `60,000 / 20,000 / 25,000` `1h`, `pin_anthropic_breakpoint=true`, now opt-in via `working_set_anthropic = true`) are selected per request wire format.
+Run on 2026-11-28 after replacing the separate Hermes Working Set plugin and unifying both Hermes (`/chat/completions`) and Claude Code (`/messages`) onto ToolRecall's forward-proxy Working Set policy (`[forward_proxy] working_set = true` / `--working-set`). OpenAI/OpenRouter defaults (`trigger=60,000`, `target=20,000`, `min_batch=25,000`, `cache_write_ratio=1.0`, `evict_tool_inputs` now opt-in after §10) and Anthropic defaults (`30,000 / 10,000 / 15,000` `5m`, `60,000 / 20,000 / 25,000` `1h`, `pin_anthropic_breakpoint=true`, now opt-in via `working_set_anthropic = true`) are selected per request wire format.
 
 ```bash
 # Paired smoke test (463a03b, /tmp/tr-swe8-hermes-proxy-ws)
@@ -566,7 +566,7 @@ set -a; [ -f ~/.hermes/.env ] && . ~/.hermes/.env; set +a
 
 #### 10. DeepSWE v1.1 Paired Continuous Benchmark — Hermes & Claude Code
 
-Run on 2026-11-29 (`bench/commit0-crossover`, `c390e00`) using our Docker-free DeepSWE v1.1 harness (`bench/ab_deepswe.py`) executing the unmodified upstream `tests/grader.py` against 4 oracle-verified pure-Python tasks (`vulture-persistent-analysis-cache`, `cattrs-partial-structuring-recovery`, `tomlkit-toml-table-converters`, `bandit-incremental-cache-control`) with leak hardening active (`-t terminal,file,todo`, disabled web/browser toolsets, `curl`/`wget` shims, proxy egress guard + `NO_PROXY`, neutralized `repo_{idx}` paths, zero `exact_oracle_matches`). Working Set used built-in thresholds with zero custom `working_set.json` overrides (`60k/20k/25k` OpenAI; `60k/20k/25k` Anthropic `ttl: "1h"`).
+Run on 2026-11-29 using our Docker-free DeepSWE v1.1 harness (`bench/ab_deepswe.py`) executing the unmodified upstream `tests/grader.py` against 4 oracle-verified pure-Python tasks (`vulture-persistent-analysis-cache`, `cattrs-partial-structuring-recovery`, `tomlkit-toml-table-converters`, `bandit-incremental-cache-control`) with leak hardening active (`-t terminal,file,todo`, disabled web/browser toolsets, `curl`/`wget` shims, proxy egress guard + `NO_PROXY`, neutralized `repo_{idx}` paths, zero `exact_oracle_matches`). Working Set used built-in thresholds with zero custom `working_set.json` overrides (`60k/20k/25k` OpenAI; `60k/20k/25k` Anthropic `ttl: "1h"`).
 
 ```bash
 # Hermes continuous (hardened, /tmp/tr-pybench4-hermes)
@@ -612,7 +612,7 @@ Run on 2026-11-29 (`bench/commit0-crossover`, `c390e00`) using our Docker-free D
 
 ##### 11a. 10-Issue Hermes Smoke (`none` vs. `inject` vs. `agents`)
 
-Run on 2026-11-28 (`working_set_token_savings`, built on `bench/commit0-crossover` @ `463a03b`) on Hermes (`deepseek/deepseek-v4.1-flash-1017` via OpenRouter) across the first `10` verified Django instances in `~/bench-data/swe-dj/inst/` (`django__django-15738, 15851, 15902, 15996, 16041, 16046, 16139, 16229, 16255, 16379`) with `--hermes-spill-max-bytes 16384 --working-set --cleanup-arm-repos`.
+Run on 2026-11-28 on Hermes (`deepseek/deepseek-v4.1-flash-1017` via OpenRouter) across the first `10` verified Django instances in `~/bench-data/swe-dj/inst/` (`django__django-15738, 15851, 15902, 15996, 16041, 16046, 16139, 16229, 16255, 16379`) with `--hermes-spill-max-bytes 16384 --working-set --cleanup-arm-repos`.
 
 | Arm / Prompt Mode | Pass | Cost (`$`) | USD Δ vs Base | USD Δ vs `none` | Prompt Tok | PT Δ vs Base | Peak PT | Cache Read % | Turns | Out Tok | Mean Asst Chars | WS Waves (`Items`, `Est Tok`) | `file_released` | Markers (`td` / `rel`) | `ws_evicted` Page-ins | Solve Wall |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|
@@ -657,7 +657,6 @@ Run on 2026-11-29 on Hermes (`deepseek/deepseek-v4.1-flash-1017`, `/tmp/tr-swe15
 ## Part 4 — Commit0 Long-Horizon Crossover (`tinydb` + `simpy`)
 
 **Runner:** `bench/ab_commit0_crossover.py`  
-**Branch:** `bench/commit0-crossover`  
 **Run Date (UTC):** 2026-11-26  
 **Benchmark:** Official Commit0 (`commit-0/tinydb` @ `ed761a72`, `200` official tests + `commit-0/simpy` @ `25496719`, `139` official tests excluding `test_benchmark.py` / `test_version.py`; total `339` tests), run continuously across 12 sequential module milestones (`--max-turns 50` per milestone, `480s` milestone timeout). Native agent auto-compaction was left **ON** in both arms.
 
@@ -730,7 +729,6 @@ If you want to directly test the **prefix-cache reset crossover** hypothesis, ru
 
 ## Part 5 — Factorial Protocol: All Context Levers Together
 
-**Branch:** `bench/factorial-all-levers`
 **Runner:** `bench/ab_factorial_all.py`
 **Live spend status:** **Not run** (`--replay-db` and `--dry-run` verified at `$0`; `--live` requires `--confirm-spend` and explicit user authorization).
 
