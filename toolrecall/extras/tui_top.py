@@ -666,12 +666,50 @@ def health_header() -> dict:
     return info
 
 
+def anthropic_lane_snapshot() -> dict:
+    """Live Anthropic-lane counters (24h) for the Claude Code ``/v1/messages`` path.
+
+    Reuses the proxy's own accounting (``toolrecall.proxy.usage.anthropic_lane``)
+    so ``top`` and ``status`` can never disagree: ``sent`` = prompt tokens billed
+    to Anthropic, ``evicted`` = tokens a working-set wave kept off the wire,
+    ``share_pct`` = evicted/(sent+evicted). Zeros — never an exception — when the
+    lane is empty or the logs are unreadable; a dashboard must not die on data.
+    """
+    try:
+        from toolrecall.proxy.usage import anthropic_lane
+
+        lane = anthropic_lane(1.0)
+    except Exception:
+        lane = {}
+    return {
+        "requests": int(lane.get("requests") or 0),
+        "sent": int(lane.get("sent") or 0),
+        "cache_read": int(lane.get("cache_read") or 0),
+        "cache_write": int(lane.get("cache_write") or 0),
+        "completion": int(lane.get("completion") or 0),
+        "evicted": int(lane.get("evicted") or 0),
+        "waves": int(lane.get("waves") or 0),
+        "sessions": int(lane.get("sessions") or 0),
+        "unattributed": int(lane.get("unattributed") or 0),
+        "share_pct": float(lane.get("share_pct") or 0.0),
+        "agents": dict(lane.get("agents") or {}),
+        "models": dict(lane.get("models") or {}),
+        "replays": int(lane.get("replays") or 0),
+        "replay_tokens": int(lane.get("replay_tokens") or 0),
+    }
+
+
 def snapshot_factory(db: str) -> dict:
     """One stats snapshot: daemon stats w/ sqlite fallback."""
     stats = stats_via_daemon()
     if stats is None:
         stats = stats_via_sqlite(db)
-    return {"stats": stats, "db": db, "db_path": db}
+    return {
+        "stats": stats,
+        "db": db,
+        "db_path": db,
+        "anthropic_lane": anthropic_lane_snapshot(),
+    }
 
 
 # ─── Actions (all safe; require daemon) ──────────────────────
@@ -815,6 +853,36 @@ def render_plain(snapshot: dict) -> str:
             lines.append(_line)
     else:
         lines.append("  no proxy traffic captured today")
+    # ── Anthropic lane: billed prompt vs what TR kept off the wire. Separate
+    # from the not-sent headline above (that one counts file reads and dedup
+    # stubs; this one counts working-set evictions on /v1/messages).
+    lane = snapshot.get("anthropic_lane") or anthropic_lane_snapshot()
+    lines.append("")
+    if lane.get("requests") or lane.get("waves"):
+        lines.append(
+            "ANTHROPIC LANE (24h):  sent %s tok  ·  kept off wire %s tok (%.1f%%)"
+            % (human_tokens(lane["sent"]), human_tokens(lane["evicted"]), lane["share_pct"])
+        )
+        _tail = "    cache_read %s · cache_write %s · requests %d · waves %d · sessions %d" % (
+            human_tokens(lane["cache_read"]),
+            human_tokens(lane["cache_write"]),
+            lane["requests"],
+            lane["waves"],
+            lane["sessions"],
+        )
+        if lane.get("replays"):
+            _tail += " · replayed %d reqs (%s tok)" % (
+                lane["replays"],
+                human_tokens(lane.get("replay_tokens", 0)),
+            )
+        if lane.get("unattributed"):
+            _tail += " · unattributed rows %d" % lane["unattributed"]
+        lines.append(_tail)
+        _agents = ", ".join("%s=%d" % (a, n) for a, n in sorted(lane["agents"].items())[:3]) or "-"
+        _models = ", ".join("%s=%d" % (m, n) for m, n in sorted(lane["models"].items())[:3]) or "-"
+        lines.append("    agents: %s | models: %s" % (_agents, _models))
+    else:
+        lines.append("ANTHROPIC LANE (24h):  no traffic through the proxy yet")
     ctx = context_via_daemon()
     if ctx:
         lines.append("")
@@ -909,6 +977,8 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             state["replay"] = session_replay_today(db=(state["snap"] or {}).get("db_path", ""))
         except Exception:  # noqa: BLE001 — replay block must never break the TUI
             state["replay"] = None
+        # Anthropic lane (billed prompt vs kept off wire) — carried in the snapshot
+        state["anthropic_lane"] = (state["snap"] or {}).get("anthropic_lane") or {}
         # trend reads the db directly (like log_fn); cheap + daemon-independent
         try:
             from toolrecall.trend import coverage, daily_trend, miss_classes, savings_trend
@@ -1015,6 +1085,41 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                     y,
                     "   Without ToolRecall:  %s tok   —  %.2fx more for the model to read"
                     % (human_tokens(_naive), (_naive / _sent) if _sent else 0.0),
+                )
+            lane = state.get("anthropic_lane") or {}
+            y = put(y, "", 0)
+            if lane.get("requests") or lane.get("waves"):
+                y = put(
+                    y,
+                    " ANTHROPIC LANE (24h):  sent %s tok  ·  kept off wire %s tok (%.1f%%)"
+                    % (
+                        human_tokens(lane.get("sent", 0)),
+                        human_tokens(lane.get("evicted", 0)),
+                        lane.get("share_pct", 0.0),
+                    ),
+                    A_HIT,
+                )
+                y = put(
+                    y,
+                    "     requests %d · waves %d · sessions %d%s"
+                    % (
+                        lane.get("requests", 0),
+                        lane.get("waves", 0),
+                        lane.get("sessions", 0),
+                        (("  · replayed %d" % lane["replays"]) if lane.get("replays") else "")
+                        + (
+                            ("  · unattributed %d" % lane["unattributed"])
+                            if lane.get("unattributed")
+                            else ""
+                        ),
+                    ),
+                    A_DIM,
+                )
+            else:
+                y = put(
+                    y,
+                    " ANTHROPIC LANE (24h):  no traffic through the proxy yet",
+                    A_DIM,
                 )
             if _rp.get("peak_naive", 0) > _rp.get("peak_actual", 0):
                 _pa, _pn = _rp["peak_actual"], _rp["peak_naive"]

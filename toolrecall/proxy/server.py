@@ -13,6 +13,7 @@ from socketserver import ThreadingMixIn
 
 from toolrecall import tee_settle
 from toolrecall.keys import api_request_hash, content_digest
+from toolrecall.proxy.attribution import extract_model_session as _extract_model_session
 from toolrecall.proxy.canon import (
     _canonicalize_body,
     _canonicalize_default,
@@ -221,6 +222,20 @@ def _resolve_request_agent(headers) -> str:
     )
 
 
+def _resolve_run_id(headers) -> str | None:
+    """Caller-declared run/session id, or ``None``.
+
+    One definition, two consumers (the per-request policy's ``run_id`` and the
+    working-set decision record) — a drift between them would silently split
+    per-session accounting.
+    """
+    return (
+        (headers.get("X-ToolRecall-Run-Id") or headers.get("X-ToolRecall-Run") or "").strip()
+        or (os.environ.get("TOOLRECALL_RUN_ID") or "").strip()
+        or None
+    )
+
+
 class _RequestPolicy(typing.NamedTuple):
     """How ForwardProxyHandler treats one request, and its cache key."""
 
@@ -385,7 +400,12 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             and (self.headers.get("X-ToolRecall-No-Working-Set") or "").strip()
             not in ("1", "true", "yes")
         ):
-            body_bytes, _ws_stats = _maybe_working_set_body(body_bytes, target_path)
+            body_bytes, _ws_stats = _maybe_working_set_body(
+                body_bytes,
+                target_path,
+                agent_id=_resolve_request_agent(self.headers),
+                run_id=_resolve_run_id(self.headers),
+            )
 
         # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
         # Rewrites duplicate large text blocks in chat-completions and
@@ -505,15 +525,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
 
         agent_id = _resolve_request_agent(self.headers)
 
-        run_id = (
-            (
-                self.headers.get("X-ToolRecall-Run-Id")
-                or self.headers.get("X-ToolRecall-Run")
-                or ""
-            ).strip()
-            or (os.environ.get("TOOLRECALL_RUN_ID") or "").strip()
-            or None
-        )
+        run_id = _resolve_run_id(self.headers)
         self._run_id = run_id  # read by the stream tee in _forward_streaming
 
         sampled = (
@@ -591,6 +603,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         p_hash, bust_tokens = _evaluate_prefix_bust(
             body_bytes, profile=p.canonical_profile, cache_read_tokens=crt
         )
+        body_model, body_session = _extract_model_session(body_bytes)
         _log_proxy_usage(
             kind,
             target_host,
@@ -601,6 +614,9 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             dedup_tokens=self._request_dedup_tokens,
             prefix_hash=p_hash,
             cache_bust_tokens=bust_tokens,
+            agent_id=p.agent_id,
+            model=body_model,
+            session=p.run_id or body_session,
         )
         self._maybe_notify_attribution(
             method, target_path, body_bytes, usage=usage, prompt_tokens=prompt_tokens or 0
@@ -1325,6 +1341,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         p_hash, bust_tokens = _evaluate_prefix_bust(
             body or b"", profile=canonical_profile or "", cache_read_tokens=crt
         )
+        body_model, body_session = _extract_model_session(body or b"")
         _log_proxy_usage(
             "STREAM",
             host,
@@ -1338,6 +1355,9 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             dedup_tokens=dedup_tokens,
             prefix_hash=p_hash,
             cache_bust_tokens=bust_tokens,
+            agent_id=_resolve_request_agent(self.headers),
+            model=body_model,
+            session=_resolve_run_id(self.headers) or body_session,
         )
         self._maybe_notify_attribution(
             method, path, body or b"", usage=usage, prompt_tokens=pt_est if not usage else 0

@@ -220,7 +220,7 @@ class TestStreamBilledTruth(unittest.TestCase):
         self.assertIn(b"[DONE]", data)
         rows = _read_csv_rows(self.csv_path)
         self.assertEqual(len(rows), 1)
-        _ts, status, host, path, _h, pt, ct, crt, _cwt, cost, _dd, _cd, _ph, _cb = rows[0]
+        _ts, status, host, path, _h, pt, ct, crt, _cwt, cost, _dd, _cd, _ph, _cb, *_extra = rows[0]
         self.assertEqual(status, "STREAM")
         self.assertEqual(host, "api.testretry.invalid:80")
         self.assertEqual(pt, "66992")  # real, not len(body)//4 (~30)
@@ -257,7 +257,7 @@ class TestStreamBilledTruth(unittest.TestCase):
         self._forward()
         rows = _read_csv_rows(self.csv_path)
         self.assertEqual(len(rows), 1)
-        _ts, status, _h, _p, _h2, pt, ct, _crt, _cwt, cost, _dd, _cd, _ph, _cb = rows[0]
+        _ts, status, _h, _p, _h2, pt, ct, _crt, _cwt, cost, _dd, _cd, _ph, _cb, *_extra = rows[0]
         self.assertEqual(status, "STREAM")
         self.assertEqual(ct, "0")
         self.assertGreater(int(pt), 0)  # len(body)//4 estimate still logged
@@ -346,7 +346,10 @@ class TestStreamBilledTruth(unittest.TestCase):
         self._proxy_port()
         self._forward()
         rows = _read_csv_rows(self.csv_path)
-        self.assertEqual(rows[0][5], "120")
+        # Anthropic bills input_tokens EXCLUDING the cached prefix, so the prompt
+        # actually sent is input (120) + cache_read (80) = 200. The old
+        # expectation "120" understated every Claude turn (fixed 2026-11-30).
+        self.assertEqual(rows[0][5], "200")
         self.assertEqual(rows[0][6], "35")
         self.assertEqual(rows[0][7], "80")
 

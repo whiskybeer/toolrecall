@@ -104,6 +104,38 @@ def cmd_status():
     except Exception:
         pass
 
+    # ─── Anthropic lane (live proxy accounting) ──────────────
+    try:
+        from toolrecall.proxy.usage import anthropic_lane
+
+        lane = anthropic_lane(1.0)
+        print()
+        if int(lane["requests"]) or int(lane["waves"]):
+            lane_agents = (
+                ", ".join(f"{a}={n}" for a, n in sorted(lane["agents"].items())[:3]) or "-"
+            )
+            lane_models = (
+                ", ".join(f"{m}={n}" for m, n in sorted(lane["models"].items())[:3]) or "-"
+            )
+            print("  ── Anthropic lane (24h) ──")
+            print(
+                f"  sent={int(lane['sent']):,} tok"
+                f" (cache_read={int(lane['cache_read']):,}, cache_write={int(lane['cache_write']):,},"
+                f" completion={int(lane['completion']):,})"
+            )
+            print(
+                f"  kept_off_wire={int(lane['evicted']):,} tok ({float(lane['share_pct']):.1f}% of context)"
+                f", requests={int(lane['requests'])}, waves={int(lane['waves'])},"
+                f" sessions={int(lane['sessions'])}, unattributed_rows={int(lane['unattributed'])}"
+                f", replays={int(lane.get('replays', 0))}"
+                f" ({int(lane.get('replay_tokens', 0)):,} tok never reached the provider)"
+            )
+            print(f"  agents: {lane_agents} | models: {lane_models}")
+        else:
+            print("  ── Anthropic lane (24h): no traffic through the proxy ──")
+    except Exception:
+        pass
+
     # Recent activity
     recent = stats.get("recent", [])
     if recent:

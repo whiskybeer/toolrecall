@@ -43,6 +43,26 @@ def seeded_db(tmp_path, monkeypatch):
     con.commit()
     con.close()
     monkeypatch.setattr(tui_top, "DEFAULT_PATH", str(tmp_path / "no-sock.sock"))
+    # Dashboard tests must not read the prod Anthropic-lane logs; tests that need
+    # numbers re-patch this with a fixture dict.
+    monkeypatch.setattr(
+        tui_top,
+        "anthropic_lane_snapshot",
+        lambda: {
+            "requests": 0,
+            "sent": 0,
+            "cache_read": 0,
+            "cache_write": 0,
+            "completion": 0,
+            "evicted": 0,
+            "waves": 0,
+            "sessions": 0,
+            "unattributed": 0,
+            "share_pct": 0.0,
+            "agents": {},
+            "models": {},
+        },
+    )
     return db
 
 
@@ -250,3 +270,54 @@ def test_action_error_paths_are_soft(seeded_db, monkeypatch):
     assert ok is False and ("unavailable" in msg or "fail" in msg.lower())
     ok2, msg2 = tui_top.action_set_checkpoint()
     assert ok2 is False and msg2
+
+
+# ─── Anthropic lane (24h): billed prompt vs kept off wire ────
+
+
+def _lane(monkeypatch, **over):
+    lane = {
+        "requests": 12,
+        "sent": 1_204_332,
+        "cache_read": 1_100_000,
+        "cache_write": 90_000,
+        "completion": 8_000,
+        "evicted": 64_003,
+        "waves": 1,
+        "sessions": 1,
+        "unattributed": 0,
+        "share_pct": 5.0,
+        "agents": {"claude-code": 12},
+        "models": {"claude-sonnet-4-5": 12},
+    }
+    lane.update(over)
+    monkeypatch.setattr(tui_top, "anthropic_lane_snapshot", lambda: dict(lane))
+    return lane
+
+
+def test_render_plain_shows_anthropic_lane(seeded_db, monkeypatch):
+    _stub_money(monkeypatch)
+    _lane(monkeypatch)
+    out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
+    assert "ANTHROPIC LANE (24h)" in out
+    assert "sent 1.2M tok" in out
+    assert "kept off wire 64.0K tok (5.0%)" in out
+    assert "claude-code=12" in out and "claude-sonnet-4-5=12" in out
+
+
+def test_render_plain_anthropic_lane_empty_is_honest(seeded_db, monkeypatch):
+    _stub_money(monkeypatch)
+    out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
+    assert "no traffic through the proxy yet" in out
+    assert "kept off wire" not in out
+
+
+def test_anthropic_lane_snapshot_never_raises(seeded_db, monkeypatch):
+    import toolrecall.proxy.usage as _usage
+
+    def boom(days=1.0):
+        raise RuntimeError("log unreadable")
+
+    monkeypatch.setattr(_usage, "anthropic_lane", boom)
+    lane = tui_top.anthropic_lane_snapshot()
+    assert lane["requests"] == 0 and lane["share_pct"] == 0.0

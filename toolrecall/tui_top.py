@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         action_refresh_file as action_refresh_file,
         action_set_checkpoint as action_set_checkpoint,
         age_str as age_str,
+        anthropic_lane_snapshot as anthropic_lane_snapshot,
         blocked_reads_today as blocked_reads_today,
         context_via_daemon as context_via_daemon,
         health_header as health_header,

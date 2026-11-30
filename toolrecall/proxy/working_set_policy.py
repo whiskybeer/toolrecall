@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from toolrecall import working_set as ws
+from toolrecall.proxy.attribution import normalize_session_id
 
 log = logging.getLogger("toolrecall.proxy")
 
@@ -640,7 +641,7 @@ def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _maybe_working_set_body(
-    body_bytes: bytes, path: str = ""
+    body_bytes: bytes, path: str = "", *, agent_id: str = "", run_id: str | None = None
 ) -> tuple[bytes, dict[str, Any] | None]:
     """Apply reversible Tier 1 working-set eviction & sticky replay to a request body.
 
@@ -648,6 +649,8 @@ def _maybe_working_set_body(
     format. On ``.../chat/completions`` the body decides: Claude models sent
     through OpenRouter with ``cache_control`` blocks pay Anthropic's
     cache-write premium, so they follow the Anthropic (opt-in) policy.
+    ``agent_id``/``run_id`` are attribution only (logged in the decision record,
+    never part of the eviction key or the cache key).
 
     Returns ``(body_bytes_out, stats)``. Returns ``(body_bytes, None)`` when disabled,
     not a message-carrying JSON object, failed open, or nothing changed.
@@ -771,6 +774,23 @@ def _maybe_working_set_body(
             if replayed > 0:
                 stats["replayed"] = replayed
             stats["cache_write_ratio"] = detected_write_ratio
+            # Lane attribution for live accounting (usage.py:anthropic_lane):
+            # provider decides the lane, model/session make per-session joins
+            # exact without reading the request body twice.
+            stats["provider"] = "anthropic" if is_anthropic else "openai"
+            if agent_id:
+                stats["agent"] = agent_id
+            if run_id:
+                stats["run_id"] = run_id
+            ws_model = str(envelope.get("model") or "").strip()
+            if ws_model:
+                stats["model"] = ws_model
+            ws_meta = envelope.get("metadata")
+            ws_session = normalize_session_id(
+                ws_meta.get("user_id") if isinstance(ws_meta, dict) else ""
+            )
+            if ws_session:
+                stats["session"] = ws_session
             if is_anthropic:
                 stats["cache_ttl"] = "1h" if is_1h_ttl else "5m"
             if old_pin_idx is not None and old_pin_idx >= 0:
