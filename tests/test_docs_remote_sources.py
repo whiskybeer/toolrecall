@@ -156,6 +156,22 @@ class TestConfiguredSources(_Env):
         assert got[0].get("reason") is None
         assert [s.get("reason") for s in got[1:]] == ["invalid"] * 4
 
+    def test_only_http_urls_are_accepted(self):
+        """urlopen also reads file:// and ftp:// — a source must be a web page."""
+        self._configure(
+            [
+                {"name": "web", "kind": "llms_full", "url": "http://x.test/llms-full.txt"},
+                {"name": "local", "kind": "llms_full", "url": "file:///etc/passwd"},
+                {"name": "mixed", "kind": "urls", "urls": ["https://x.test/a", "ftp://x.test/b"]},
+                {"name": "no-host", "kind": "urls", "urls": ["https:///a"]},
+            ]
+        )
+        got = {s["name"]: s for s in ds.configured_sources()}
+        assert got["web"].get("reason") is None
+        for name in ("local", "mixed", "no-host"):
+            assert got[name]["reason"] == "invalid", name
+        assert "ftp://x.test/b" in got["mixed"]["detail"]
+
     def test_no_config_is_an_empty_list(self):
         self._configure([])
         assert ds.configured_sources() == []

@@ -1115,9 +1115,11 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             if is_loopback:
                 conn = http.client.HTTPConnection(host, timeout=_FORWARD_TIMEOUT)
             else:
-                conn = http.client.HTTPSConnection(
+                # Forwarding upstream is this module's job. No context argument = the
+                # stdlib default context: certificate and hostname verification ON.
+                conn = http.client.HTTPSConnection(  # nosemgrep: httpsconnection-detected
                     host, timeout=_FORWARD_TIMEOUT
-                )  # nosemgrep: httpsconnection-detected — this IS the forward proxy's function; TLS posture reviewed (Warp trust-model doc)
+                )
         except Exception as e:
             log.error("Cannot establish HTTPS connection to %s: %s", host, e)
             return (
@@ -1211,9 +1213,11 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             if is_loopback:
                 conn = http.client.HTTPConnection(host, timeout=_FORWARD_STREAM_TIMEOUT)
             else:
-                conn = http.client.HTTPSConnection(
+                # Forwarding upstream is this module's job. No context argument = the
+                # stdlib default context: certificate and hostname verification ON.
+                conn = http.client.HTTPSConnection(  # nosemgrep: httpsconnection-detected
                     host, timeout=_FORWARD_STREAM_TIMEOUT
-                )  # nosemgrep: httpsconnection-detected — this IS the forward proxy's function; TLS posture reviewed (Warp trust-model doc)
+                )
         except Exception as e:
             log.error(
                 "Cannot establish %s connection to %s: %s",

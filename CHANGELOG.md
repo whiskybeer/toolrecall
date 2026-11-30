@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Fixed
+- **`toolrecall top` no longer imports the forward proxy** (`tests/test_architecture_boundaries.py` failed on `main`). The Anthropic-lane accounting moved to `toolrecall/telemetry/usage_lane.py`, a read-only module that `extras/tui_top.py`, `toolrecall status` and the proxy share. `proxy.usage.anthropic_lane` stays as a wrapper. Side effect fixed: opening the dashboard no longer creates `~/.toolrecall/proxy_usage.csv`, which importing `proxy.usage` did.
+- **`test_working_set_replay_determinism` read the developer's real config.** With `working_set_anthropic = true` in `~/.config/toolrecall/toolrecall.toml`, the "Anthropic is opt-in" test failed on that machine only. It now pins the setting.
+- **Remote doc sources accept only `http(s)` URLs.** `urlopen` also reads `file://` and `ftp://`; such an entry in `[[sources.remote]]` is now marked invalid instead of fetched.
+- **`make sec` is clean.** Two `nosemgrep` comments had been moved off the line Semgrep checks by the formatter, and the `0o700` (owner-only) chmod needed an annotation. No behaviour change.
 - **`[log]`, `[nginx]` and `[cache].skill_ttl` are applied.** They were accepted (or, for `[log]`, warned about as unknown) but never read.
   - `[log] file`/`level`/`max_days` now configure the rotating log in the daemon and the standalone proxy. Env vars still win. `toolrecall logs` reads the same file; it used to ignore `TOOLRECALL_LOG_FILE`.
   - `toolrecall nginx` renders its template from `site_name`, `domain`, `ssl`, `ssl_cert` and `ssl_key`. `ssl = true` adds an HTTPS server and a redirect. Values that could inject nginx directives are refused with exit 1. The output file is now `~/.toolrecall/nginx-<site_name>.conf`. `[nginx].github` stays accepted and ignored.

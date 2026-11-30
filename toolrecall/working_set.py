@@ -1094,7 +1094,8 @@ def make_private_dir(root: Path) -> None:
         return
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        os.chmod(root, 0o700)  # mkdir's mode is masked by the umask
+        # mkdir's mode is masked by the umask; 0o700 = owner-only (stricter than 0o644).
+        os.chmod(root, 0o700)  # nosemgrep: insecure-file-permissions
     except OSError as exc:
         log.debug("working_set: could not restrict %s: %s", root, exc)
 

@@ -669,14 +669,14 @@ def health_header() -> dict:
 def anthropic_lane_snapshot() -> dict:
     """Live Anthropic-lane counters (24h) for the Claude Code ``/v1/messages`` path.
 
-    Reuses the proxy's own accounting (``toolrecall.proxy.usage.anthropic_lane``)
+    Reuses the proxy's own accounting (``toolrecall.telemetry.usage_lane.anthropic_lane``)
     so ``top`` and ``status`` can never disagree: ``sent`` = prompt tokens billed
     to Anthropic, ``evicted`` = tokens a working-set wave kept off the wire,
     ``share_pct`` = evicted/(sent+evicted). Zeros — never an exception — when the
     lane is empty or the logs are unreadable; a dashboard must not die on data.
     """
     try:
-        from toolrecall.proxy.usage import anthropic_lane
+        from toolrecall.telemetry.usage_lane import anthropic_lane
 
         lane = anthropic_lane(1.0)
     except Exception:

@@ -111,13 +111,10 @@ def _resolve_config_path() -> Path:
 
 
 def _resolve_decisions_path() -> Path:
-    explicit = os.environ.get("TOOLRECALL_WORKING_SET_DECISIONS")
-    if explicit:
-        return Path(os.path.expanduser(explicit))
-    data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
-    if data_dir:
-        return Path(os.path.expanduser(data_dir)) / "working_set_decisions.jsonl"
-    return Path(os.path.expanduser("~/.toolrecall/working_set_decisions.jsonl"))
+    # One resolver for writer (here) and readers (telemetry.usage_lane).
+    from toolrecall.telemetry.usage_lane import default_decisions_path
+
+    return default_decisions_path()
 
 
 def _resolve_state_path() -> Path:

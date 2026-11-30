@@ -26,6 +26,14 @@ def _ws_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TOOLRECALL_WORKING_SET_STATE", str(tmp_path / "state.json"))
     monkeypatch.setenv("TOOLRECALL_WORKING_SET_DECISIONS", str(tmp_path / "decisions.jsonl"))
     monkeypatch.setenv("TOOLRECALL_FORWARD_WORKING_SET", "true")
+    # Pin the Anthropic opt-in to its shipped default. Without this the test
+    # read the developer's own toolrecall.toml: with working_set_anthropic =
+    # true there, the /v1/messages body was evicted and the test failed on
+    # that machine only. TOOLRECALL_CONFIG is merged last, so it wins.
+    monkeypatch.delenv("TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC", raising=False)
+    cfg = tmp_path / "toolrecall.toml"
+    cfg.write_text("[forward_proxy]\nworking_set_anthropic = false\n")
+    monkeypatch.setenv("TOOLRECALL_CONFIG", str(cfg))
     ws_policy._STATE_CACHE.clear()
     ws_policy._LAST_REFUSAL.clear()
     ws_policy._LAST_PRUNE.clear()

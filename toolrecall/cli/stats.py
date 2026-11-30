@@ -106,7 +106,7 @@ def cmd_status():
 
     # ─── Anthropic lane (live proxy accounting) ──────────────
     try:
-        from toolrecall.proxy.usage import anthropic_lane
+        from toolrecall.telemetry.usage_lane import anthropic_lane
 
         lane = anthropic_lane(1.0)
         print()

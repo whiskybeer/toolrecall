@@ -163,13 +163,14 @@ def configured_sources() -> list[dict]:
         name = str(entry.get("name") or "").strip()
         kind = str(entry.get("kind") or "").strip()
         url = str(entry.get("url") or "").strip()
+        urls = [str(u) for u in (entry.get("urls") or [])]
         src = {
             "name": name,
             "kind": kind,
             "url": url,
             "base_url": str(entry.get("base_url") or "").strip(),
             "path_strip": str(entry.get("path_strip") or ""),
-            "urls": [str(u) for u in (entry.get("urls") or [])],
+            "urls": urls,
             "max_pages": int(entry.get("max_pages") or DEFAULT_MAX_PAGES),
             "max_bytes": int(entry.get("max_bytes") or DEFAULT_MAX_BYTES),
             "timeout": int(entry.get("timeout") or DEFAULT_TIMEOUT),
@@ -184,8 +185,22 @@ def configured_sources() -> list[dict]:
         elif kind == "urls" and not src["urls"]:
             src["reason"] = "invalid"
             src["detail"] = "urls needs a non-empty urls list"
+        else:
+            # urlopen also reads file:// and ftp:// — a source is a web page or nothing.
+            bad = [u for u in ([url] if kind == "llms_full" else urls) if not _is_web_url(u)]
+            if bad:
+                src["reason"] = "invalid"
+                src["detail"] = f"only http(s) URLs are fetched: {bad[0]!r}"
         out.append(src)
     return out
+
+
+def _is_web_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 # ── Storage ──────────────────────────────────────────────────────────────────
@@ -274,7 +289,8 @@ def _fetch(
     if last_modified:
         headers["If-Modified-Since"] = last_modified
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed config URL
+    # Only http(s) URLs from [[sources.remote]] reach here (_is_web_url at load).
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310  # nosemgrep: dynamic-urllib-use-detected
         raw = resp.read(max_bytes + 1)
         return {
             "status": resp.status,
@@ -307,7 +323,8 @@ def _robots_allows(url: str, timeout: int) -> tuple[bool, str]:
     robots_url = origin + "/robots.txt"
     try:
         req = urllib.request.Request(robots_url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - origin of a configured URL
+        # Origin of a validated http(s) source URL.
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310  # nosemgrep: dynamic-urllib-use-detected
             text = resp.read(256 * 1024).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         # 404 means "no rules published" — the one case where absence is a yes.

@@ -1,0 +1,202 @@
+"""Read-only accounting over the forward proxy's usage logs.
+
+The proxy appends one row per request to ``~/.toolrecall/proxy_usage.csv``
+(``toolrecall.proxy.usage``) and one JSON line per Working Set decision to
+``working_set_decisions.jsonl`` (``toolrecall.proxy.working_set_policy``).
+This module only *reads* them, so dashboards and CLI reports (``toolrecall
+top``, ``toolrecall status``) can use the same numbers without importing the
+proxy package — importing ``toolrecall.proxy.usage`` creates the CSV as a side
+effect, and ``extras/`` must not depend on ``toolrecall.proxy`` at all
+(``tests/test_architecture_boundaries.py``).
+
+Stdlib only. Never touches the network. Every reader returns empty results,
+never an exception, when a log is missing or malformed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+#: CSV schema of ``proxy_usage.csv``. ``toolrecall.proxy.usage`` writes this
+#: header; rows written before a column existed read back as ``None``.
+USAGE_LOG_HEADER = (
+    "timestamp,cache_status,target_host,target_path,request_hash,"
+    "prompt_tokens,completion_tokens,cache_read_tokens,cache_write_tokens,cost_usd,"
+    "dedup_tokens,cache_discount_usd,prefix_hash,cache_bust_tokens,"
+    "agent_id,model,session\n"
+)
+USAGE_LOG_COLUMNS = USAGE_LOG_HEADER.rstrip("\n").split(",")
+
+
+def default_usage_csv() -> str:
+    """Path the proxy writes its usage CSV to (``~/.toolrecall/proxy_usage.csv``)."""
+    return os.path.expanduser("~/.toolrecall/proxy_usage.csv")
+
+
+def default_decisions_path() -> Path:
+    """Working Set decision log: ``TOOLRECALL_WORKING_SET_DECISIONS`` >
+    ``$TOOLRECALL_DATA_DIR/working_set_decisions.jsonl`` > ``~/.toolrecall/``."""
+    explicit = os.environ.get("TOOLRECALL_WORKING_SET_DECISIONS")
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
+    if data_dir:
+        return Path(os.path.expanduser(data_dir)) / "working_set_decisions.jsonl"
+    return Path(os.path.expanduser("~/.toolrecall/working_set_decisions.jsonl"))
+
+
+def iter_usage_rows_tail(usage_csv: str, days: float, chunk: int = 1 << 20) -> list[dict]:
+    """Parse only the tail of the usage CSV needed for ``days``.
+
+    The file is append-only history (tens of thousands of rows); a dashboard that
+    re-parses all of it every 2 s gets slower every month. Read backwards in
+    ``chunk`` blocks until the oldest parsed row predates the cutoff (cap 16 MiB,
+    then fall back to a full read) and drop the partial first line.
+
+    The column names are supplied explicitly: a tail read has no header line, and
+    ``csv.DictReader`` would otherwise treat the first *data* row as the header
+    and return rows keyed by numbers — i.e. an empty window (found live on a
+    7.4 MB log, 2026-11-30).
+    """
+    import csv as _csv
+
+    cut = time.time() - days * 86400
+    try:
+        size = os.path.getsize(usage_csv)
+    except OSError:
+        return []
+    want = min(size, chunk)
+    while True:
+        try:
+            with open(usage_csv, "rb") as f:
+                f.seek(size - want)
+                blob = f.read()
+        except OSError:
+            return []
+        text = blob.decode("utf-8", "replace")
+        if want < size:
+            text = text.split("\n", 1)[-1]  # drop the partial leading line
+        reader = _csv.DictReader(text.splitlines(), fieldnames=USAGE_LOG_COLUMNS)
+        rows = [r for r in reader if (r.get("timestamp") or "").strip() not in ("", "timestamp")]
+        try:
+            oldest = min(float(r["timestamp"]) for r in rows) if rows else cut
+        except (TypeError, ValueError):
+            oldest = cut
+        if oldest <= cut or want >= size:
+            return rows
+        if want >= min(size, 16 << 20):
+            return rows  # window bigger than 16 MiB of tail: accept what we have
+        want = min(size, want * 2)
+
+
+def anthropic_lane(
+    days: float = 1.0,
+    *,
+    usage_csv: str | None = None,
+    decisions_path: str | os.PathLike | None = None,
+) -> dict:
+    """Tokens actually sent to Anthropic vs tokens ToolRecall kept off the wire.
+
+    Live accounting for the Claude Code / ``/v1/messages`` lane: ``sent`` is the
+    provider-billed prompt size of rows whose ``target_host`` is
+    ``api.anthropic.com``; ``evicted`` is the sum of ``saved_tokens`` over allowed
+    working-set waves tagged ``provider=anthropic``; ``share_pct`` is
+    ``evicted / (sent + evicted)`` — the share of would-be context that never
+    reached the provider. Reads the two log files only, never the network, and
+    returns zeros when the lane is empty. Attribution is best-effort: agent comes
+    from the header/env, model from the request body, session from the run id or
+    ``metadata.user_id`` (empty on clients that declare none).
+    """
+    usage_csv = usage_csv or default_usage_csv()
+    decisions_path = decisions_path or default_decisions_path()
+    cut = time.time() - days * 86400
+    out: dict = {
+        "requests": 0,
+        "sent": 0,
+        "completion": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "cost_usd": 0.0,
+        "dedup": 0,
+        "evicted": 0,
+        "waves": 0,
+        "share_pct": 0.0,
+        "agents": {},
+        "models": {},
+        "sessions": set(),
+        "unattributed": 0,
+        "replays": 0,
+        "replay_tokens": 0,
+    }
+    try:
+        for r in iter_usage_rows_tail(usage_csv, days):
+            try:
+                if float(r.get("timestamp") or 0) < cut:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if (r.get("target_host") or "") != "api.anthropic.com":
+                continue
+            out["requests"] = int(out["requests"]) + 1
+            # A HIT never reaches the provider: its prompt was replayed from the
+            # api_cache. Counting it in ``sent`` would report tokens as "sent to
+            # Anthropic" that were never sent (and would deflate share_pct).
+            _hit = (r.get("cache_status") or "").upper() == "HIT"
+            if _hit:
+                out["replays"] = int(out["replays"]) + 1
+            for col, key in (
+                ("prompt_tokens", "sent"),
+                ("completion_tokens", "completion"),
+                ("cache_read_tokens", "cache_read"),
+                ("cache_write_tokens", "cache_write"),
+                ("dedup_tokens", "dedup"),
+            ):
+                if _hit and key == "sent":
+                    try:
+                        out["replay_tokens"] = int(out["replay_tokens"]) + int(
+                            float(r.get(col) or 0)
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                    continue
+                try:
+                    out[key] = int(out[key]) + int(float(r.get(col) or 0))
+                except (TypeError, ValueError):
+                    pass
+            try:
+                out["cost_usd"] = float(out["cost_usd"]) + float(r.get("cost_usd") or 0)
+            except (TypeError, ValueError):
+                pass
+            agent = (r.get("agent_id") or "").strip() or "(none)"
+            model = (r.get("model") or "").strip() or "(unknown)"
+            out["agents"][agent] = out["agents"].get(agent, 0) + 1
+            out["models"][model] = out["models"].get(model, 0) + 1
+            sess = (r.get("session") or "").strip()
+            if sess:
+                out["sessions"].add(sess)
+            else:
+                out["unattributed"] = int(out["unattributed"]) + 1
+    except OSError:
+        pass
+    try:
+        with open(decisions_path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if float(o.get("ts") or 0) < cut or not o.get("allowed"):
+                    continue
+                if (o.get("provider") or "") != "anthropic":
+                    continue
+                out["waves"] = int(out["waves"]) + 1
+                out["evicted"] = int(out["evicted"]) + int(o.get("saved_tokens") or 0)
+    except OSError:
+        pass
+    denom = int(out["sent"]) + int(out["evicted"])
+    out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
+    out["sessions"] = len(out["sessions"])
+    return out

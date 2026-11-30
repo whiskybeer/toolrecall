@@ -6,6 +6,7 @@ import os
 import threading
 import time
 
+from toolrecall.telemetry import usage_lane as _lane
 
 log = logging.getLogger("toolrecall.proxy")
 
@@ -60,12 +61,7 @@ _USAGE_LOG_PATH = os.path.expanduser("~/.toolrecall/proxy_usage.csv")
 # (docs/AGENT_TRACKING.md); model is the request's "model" field; session is
 # X-ToolRecall-Run-Id / TOOLRECALL_RUN_ID, else the body's metadata.user_id.
 # Old rows read as None via DictReader + `.get(col) or 0` — no migration of data.
-_USAGE_LOG_HEADER = (
-    "timestamp,cache_status,target_host,target_path,request_hash,"
-    "prompt_tokens,completion_tokens,cache_read_tokens,cache_write_tokens,cost_usd,"
-    "dedup_tokens,cache_discount_usd,prefix_hash,cache_bust_tokens,"
-    "agent_id,model,session\n"
-)
+_USAGE_LOG_HEADER = _lane.USAGE_LOG_HEADER
 _USAGE_LOG_COLUMNS = _USAGE_LOG_HEADER.rstrip("\n").split(",")
 _USAGE_LOG_LOCK = threading.Lock()
 
@@ -289,152 +285,23 @@ def summarize_prefix_busts(usage_csv: str | None = None, days: int = 7) -> dict:
 
 
 def _iter_usage_rows_tail(days: float, chunk: int = 1 << 20) -> list[dict]:
-    """Parse only the tail of the usage CSV needed for ``days``.
-
-    The file is append-only history (tens of thousands of rows); a dashboard that
-    re-parses all of it every 2 s gets slower every month. Read backwards in
-    ``chunk`` blocks until the oldest parsed row predates the cutoff (cap 16 MiB,
-    then fall back to a full read) and drop the partial first line.
-
-    The column names are supplied explicitly: a tail read has no header line, and
-    ``csv.DictReader`` would otherwise treat the first *data* row as the header
-    and return rows keyed by numbers — i.e. an empty window (found live on a
-    7.4 MB log, 2026-11-30).
-    """
-    import csv as _csv
-
-    cut = time.time() - days * 86400
-    try:
-        size = os.path.getsize(_USAGE_LOG_PATH)
-    except OSError:
-        return []
-    want = min(size, chunk)
-    while True:
-        try:
-            with open(_USAGE_LOG_PATH, "rb") as f:
-                f.seek(size - want)
-                blob = f.read()
-        except OSError:
-            return []
-        text = blob.decode("utf-8", "replace")
-        if want < size:
-            text = text.split("\n", 1)[-1]  # drop the partial leading line
-        reader = _csv.DictReader(text.splitlines(), fieldnames=_USAGE_LOG_COLUMNS)
-        rows = [r for r in reader if (r.get("timestamp") or "").strip() not in ("", "timestamp")]
-        try:
-            oldest = min(float(r["timestamp"]) for r in rows) if rows else cut
-        except (TypeError, ValueError):
-            oldest = cut
-        if oldest <= cut or want >= size:
-            return rows
-        if want >= min(size, 16 << 20):
-            return rows  # window bigger than 16 MiB of tail: accept what we have
-        want = min(size, want * 2)
+    """Tail of ``_USAGE_LOG_PATH`` covering ``days`` (see ``telemetry.usage_lane``)."""
+    return _lane.iter_usage_rows_tail(_USAGE_LOG_PATH, days, chunk)
 
 
 def anthropic_lane(days: float = 1.0) -> dict:
-    """Tokens actually sent to Anthropic vs tokens ToolRecall kept off the wire.
+    """Anthropic-lane accounting over this proxy's logs.
 
-    Live accounting for the Claude Code / ``/v1/messages`` lane: ``sent`` is the
-    provider-billed prompt size of rows whose ``target_host`` is
-    ``api.anthropic.com``; ``evicted`` is the sum of ``saved_tokens`` over allowed
-    working-set waves tagged ``provider=anthropic``; ``share_pct`` is
-    ``evicted / (sent + evicted)`` — the share of would-be context that never
-    reached the provider. Reads the two log files only, never the network, and
-    returns zeros when the lane is empty. Attribution is best-effort: agent comes
-    from the header/env, model from the request body, session from the run id or
-    ``metadata.user_id`` (empty on clients that declare none).
+    Thin wrapper over :func:`toolrecall.telemetry.usage_lane.anthropic_lane`
+    that resolves both paths at call time (``_USAGE_LOG_PATH`` and
+    ``working_set_policy._resolve_decisions_path``), so tests that pin either
+    keep working.
     """
-    from toolrecall.proxy.working_set_policy import _resolve_decisions_path
+    from toolrecall.proxy import working_set_policy as _wsp
 
-    cut = time.time() - days * 86400
-    out: dict = {
-        "requests": 0,
-        "sent": 0,
-        "completion": 0,
-        "cache_read": 0,
-        "cache_write": 0,
-        "cost_usd": 0.0,
-        "dedup": 0,
-        "evicted": 0,
-        "waves": 0,
-        "share_pct": 0.0,
-        "agents": {},
-        "models": {},
-        "sessions": set(),
-        "unattributed": 0,
-        "replays": 0,
-        "replay_tokens": 0,
-    }
-    try:
-        for r in _iter_usage_rows_tail(days):
-            try:
-                if float(r.get("timestamp") or 0) < cut:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            if (r.get("target_host") or "") != "api.anthropic.com":
-                continue
-            out["requests"] = int(out["requests"]) + 1
-            # A HIT never reaches the provider: its prompt was replayed from the
-            # api_cache. Counting it in ``sent`` would report tokens as "sent to
-            # Anthropic" that were never sent (and would deflate share_pct).
-            _hit = (r.get("cache_status") or "").upper() == "HIT"
-            if _hit:
-                out["replays"] = int(out["replays"]) + 1
-            for col, key in (
-                ("prompt_tokens", "sent"),
-                ("completion_tokens", "completion"),
-                ("cache_read_tokens", "cache_read"),
-                ("cache_write_tokens", "cache_write"),
-                ("dedup_tokens", "dedup"),
-            ):
-                if _hit and key == "sent":
-                    try:
-                        out["replay_tokens"] = int(out["replay_tokens"]) + int(
-                            float(r.get(col) or 0)
-                        )
-                    except (TypeError, ValueError):
-                        pass
-                    continue
-                try:
-                    out[key] = int(out[key]) + int(float(r.get(col) or 0))
-                except (TypeError, ValueError):
-                    pass
-            try:
-                out["cost_usd"] = float(out["cost_usd"]) + float(r.get("cost_usd") or 0)
-            except (TypeError, ValueError):
-                pass
-            agent = (r.get("agent_id") or "").strip() or "(none)"
-            model = (r.get("model") or "").strip() or "(unknown)"
-            out["agents"][agent] = out["agents"].get(agent, 0) + 1
-            out["models"][model] = out["models"].get(model, 0) + 1
-            sess = (r.get("session") or "").strip()
-            if sess:
-                out["sessions"].add(sess)
-            else:
-                out["unattributed"] = int(out["unattributed"]) + 1
-    except OSError:
-        pass
-    try:
-        with open(_resolve_decisions_path(), encoding="utf-8") as f:
-            for line in f:
-                try:
-                    o = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if float(o.get("ts") or 0) < cut or not o.get("allowed"):
-                    continue
-                if (o.get("provider") or "") != "anthropic":
-                    continue
-                out["waves"] = int(out["waves"]) + 1
-                out["evicted"] = int(out["evicted"]) + int(o.get("saved_tokens") or 0)
-    except OSError:
-        pass
-    denom = int(out["sent"]) + int(out["evicted"])
-    out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
-    out["sessions"] = len(out["sessions"])
-    return out
+    return _lane.anthropic_lane(
+        days, usage_csv=_USAGE_LOG_PATH, decisions_path=_wsp._resolve_decisions_path()
+    )
 
 
 # Ensure log file exists at import time
