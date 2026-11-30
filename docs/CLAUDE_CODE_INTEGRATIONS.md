@@ -129,7 +129,7 @@ claude
   and `thinking` blocks + signatures intact. Archived blobs under `~/.toolrecall/ws_evicted/`
   auto-prune past `7` days / `50 MB` / `2,000` files.
 - **Measured benchmarks (opt-in active):**
-  - **40-issue continuous Sonnet sprint** (at `30k` trigger, one run per arm, [BENCHMARK_SWEBENCH_SPRINT.md §8](BENCHMARK_SWEBENCH_SPRINT.md#8-40-issue-continuous-swe-bench-benchmark--claude-code-sonnet-v2-pinned-breakpoints--tool_use-eviction)):
+  - **40-issue continuous Sonnet sprint** (at `30k` trigger, one run per arm, [BENCHMARK_SWEBENCH_SPRINT.md §8](BENCHMARK.md#8-40-issue-continuous-swe-bench-benchmark--claude-code-sonnet-v2-pinned-breakpoints--tool_use-eviction)):
     **−30.1% peak context** (`131,367` vs `187,973`), **−21.3% total prompt tokens**
     (`15.31M` vs `19.45M`), **−7.6%** cost at standard `5m` API rates (`$6.89` vs `$7.45`),
     **−4.1%** cost at standard `1h` API rates (`$7.54` vs `$7.86`), **`36/40`** pass vs `35/40`,

@@ -39,6 +39,25 @@ The Recall Tier closes exactly this gap.
   the existing byte-identical cache; only the non-reproducible tail reaches
   the recall tier.
 
+## When to use it
+
+| Use it when… | Don't bother when… |
+|---|---|
+| The block is a non-reproducible one-shot (web/API response, ephemeral output) | The content is reproducible — the normal cache already handles it, losslessly |
+| You need to bound context size but cannot depend on a re-fetch | You will need the block again soon (eviction only pays if it usually stands) |
+| The pointer is much smaller than the content | The content is small to begin with |
+
+A `recall_get` is not a cache hit: a hit avoids an LLM round trip, a
+`recall_get` re-inserts the bytes. The saving is in the turns where you don't
+call it — a 10k-token block stored on turn 5 and never restored costs nothing
+for the remaining 195 turns of a 200-turn task.
+
+**Status: experimental.** It is tested (round trip, dedup, TTL expiry, lazy
+purge, GC sweep), but no first-party shim or adapter calls `recall_store`
+automatically; agents use it explicitly through MCP or the CLI. Large tool
+outputs can be spilled into the same store automatically with
+[Spill Output](SPILL_OUTPUT.md).
+
 ## Positioning vs. the Context Tracker
 
 | | Context Tracker | Recall Tier |

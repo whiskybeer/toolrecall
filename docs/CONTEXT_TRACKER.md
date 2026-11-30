@@ -281,7 +281,32 @@ elif cmd == "context_reset":
     return self._handle_context_reset(request)
 ```
 
+## Measured Results
+
+- **Billed:** −31 % (\$6.30 → \$4.36, input + output tokens), −46 % prompt
+  tokens, on a scripted 450-turn bugfix workload driven through Hermes
+  (DeepSeek V4 Flash, separate billed keys).
+- **Read-only best case:** 9.5× fewer request tokens per turn (8,077 vs 76,430
+  at turn 10) and 7.4× longer before the context limit (140 vs 19 turns) — four
+  files re-read in a loop, no writes, no harness-side compaction. Because the
+  tracker shrinks the context itself, this holds with and without provider
+  prefix caching.
+- **Ordinary sessions:** across 240 real mixed Hermes sessions (48,125 turns),
+  unchanged clean file content is ~11 % of per-turn input (median; 11.7 % by
+  bytes), shrinking as sessions get longer (< 50 turns ≈ 22 %, ≥ 400 turns
+  ≈ 9 %). In ordinary use the tracker is a 10–15 % per-turn reduction that
+  delays compaction, not a 7× endurance multiplier.
+
+The daemon cannot force an agent to drop anything: it supplies the list, the
+agent acts on it. Append-only harnesses (Claude Code, Cursor) cannot use it.
+All published numbers: [Results](RESULTS.md#context-tracker).
+
 ## The O(n²) Breakdown
+
+> **Modeled, not measured.** The tables in this section assume an idealised
+> re-read-heavy agent that drops every clean file every turn (~7 files per
+> turn). They give an upper bound; the measured numbers are in
+> [Measured Results](#measured-results).
 
 How the Context Tracker + ToolRecall cache together solve the scaling problem —  
 **the agent drops clean files every turn**, keeping only dirty (uncommitted) files across turns.

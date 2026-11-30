@@ -1,10 +1,13 @@
 """toolrecall top — zero-dependency interactive TUI dashboard (stdlib curses).
 
-Views:
-  1  Cache stats — per-cache hits/misses/hit-rate/token accounting
+Views (``1``–``5`` or ``Tab``; ``VIEW_NAMES`` holds the internal names):
+  1  Saved ("context") — tokens never sent to the model today (stubbed
+     re-reads + deduped blocks) vs billed prompt tokens, replays, the
+     Anthropic lane; Enter refreshes a stale file, ``c`` sets a checkpoint
   2  Access log — scrollable recent request log (HIT/MISS colored)
-  3  Context tracker — dirty/clean/stale files; Enter refreshes a stale file
-  4  Help / keybindings
+  3  Trend — daily hit rate and worst path classes (``toolrecall.trend``)
+  4  Cache stats — per-cache hits/misses/hit-rate/token accounting (I/O)
+  5  Help / keybindings and the I/O vs context vs money metric tiers
 
 Data sources: daemon UDS when reachable ("cache_status", "context_*",
 "cache_refresh_file"); read-only SQLite fallback for stats/log when the

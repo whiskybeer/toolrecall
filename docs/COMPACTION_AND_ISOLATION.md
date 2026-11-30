@@ -64,4 +64,4 @@ export TOOLRECALL_SPILL_COMPACT=true
 export TOOLRECALL_SPILL_MAX_BYTES=32768
 ```
 
-See also: [SPILL_OUTPUT.md](SPILL_OUTPUT.md) · [BENCHMARK_SWEBENCH_SPRINT.md](BENCHMARK_SWEBENCH_SPRINT.md)
+See also: [SPILL_OUTPUT.md](SPILL_OUTPUT.md) · [BENCHMARK_SWEBENCH_SPRINT.md](BENCHMARK.md#part-3--swe-bench-lite-sprints-hermes-antigravity-claude-code)

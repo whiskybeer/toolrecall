@@ -65,6 +65,7 @@ flowchart LR
     MUX --> T
     MUX --> F
     MUX --> E
+```
 
 - **Single daemon** — all agents share one persistent process
 - **Lazy loading** — servers boot *only* on first call, not at daemon start
