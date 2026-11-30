@@ -259,8 +259,8 @@ Most commands accept `--help` / `-h` for per-command usage and options
   (`~/.toolrecall/logs/toolrecall.log`; payload-free, redacted).
 - **Options:** `--tail N` / `-n N` (default 50), `--level DEBUG|INFO|WARNING|ERROR`
   (minimum level), `--file PATH` (log file override).
-- **Retention:** `TOOLRECALL_LOG_MAX_DAYS` (default 7). A `[log]` table in
-  `toolrecall.toml` is not applied yet.
+- **Path and retention:** `[log] file` / `max_days` (default 7), overridden by
+  `TOOLRECALL_LOG_FILE` / `TOOLRECALL_LOG_MAX_DAYS`. `--file` wins over both.
 
 ### `toolrecall shim`
 
@@ -352,8 +352,14 @@ Safer options:
 ### `toolrecall nginx`
 
 - **File:** `cli/daemon.py : cmd_nginx()`
-- **Purpose:** Generate an nginx reverse-proxy config for the forward proxy.
-- **Uses:** `[nginx]` section in `config.toml` (domain, SSL, etc.).
+- **Purpose:** Generate an nginx reverse-proxy config for the forward proxy,
+  written to `~/.toolrecall/nginx-<site_name>.conf`.
+- **Uses:** `[nginx]` `site_name`, `domain`, `ssl`, `ssl_cert`, `ssl_key`
+  ([Configuration Reference](CONFIG_REFERENCE.md)); upstream port from
+  `TOOLRECALL_FORWARD_PORT` (default 8569). Values that could inject nginx
+  directives are refused (exit 1).
+- **Exposure:** the forward proxy spends your provider keys. Restrict access
+  (the template carries a commented `auth_basic` block) before exposing it.
 
 ### `toolrecall setup`
 

@@ -459,12 +459,13 @@ class DaemonServer(  # noqa: E302 — placed immediately before its section
     def __init__(self, socket_path: str | None = None, *, runtime: RuntimeContext | None = None):
         # Central logging rail (payload-free, redacting, daily rotation).
         # setup_logging() is idempotent and fails soft — safe at every entry.
-        from toolrecall.logging_setup import setup_logging
+        from toolrecall.logging_setup import setup_from_config
 
-        setup_logging()
+        cfg = runtime.cfg if runtime is not None else load_config()
+        setup_from_config(cfg)
         self.logger = logging.getLogger("toolrecall.daemon")
         self.socket_path = socket_path or _default_socket_path()
-        self.runtime = runtime if runtime is not None else RuntimeContext.build(cfg=load_config())
+        self.runtime = runtime if runtime is not None else RuntimeContext.build(cfg=cfg)
         self.cfg = self.runtime.cfg
         self.security = self.runtime.security
         self.multiplexer = self.runtime.multiplexer
@@ -1519,9 +1520,9 @@ def run_daemon(socket_path: str | None = None, foreground: bool = False):
 
     # Structured startup banner — replaces unstructured print()s; same info
     # (version, socket, PID, policy) now lands in the rotating log as well.
-    from toolrecall.logging_setup import setup_logging as _setup_logging
+    from toolrecall.logging_setup import setup_from_config as _setup_logging
 
-    _setup_logging()
+    _setup_logging(load_config())
     _banner_log = logging.getLogger("toolrecall.daemon")
     _banner_log.info(
         "daemon starting v%s socket=%s pid=%d foreground=%s",

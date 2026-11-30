@@ -273,6 +273,8 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
             }
         ),
         "update": frozenset({"enabled", "check_interval_hours", "index_url", "auto_apply"}),
+        # Rotating payload-free log (logging_setup.setup_from_config); env wins.
+        "log": frozenset({"file", "level", "max_days"}),
     }
     # Sub-tables whose keys are user-defined names (per-client policies,
     # per-server configs, per-command TTL patterns) — never validated.

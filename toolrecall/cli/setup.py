@@ -155,7 +155,7 @@ backend = "sqlite"
 
 [cache]
 file_ttl = -1          # read_file: until file modification
-skill_ttl = -1         # skill_view: until skill update
+skill_ttl = -1         # skill_view: until a skill file changes (0 = never, N = max age s)
 terminal_default_ttl = 300
 
 [security]

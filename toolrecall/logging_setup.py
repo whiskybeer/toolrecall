@@ -8,9 +8,12 @@ Design contract (v0.8.20):
   no ``logging.lastResort`` involvement. A missing file, unwritable dir, or
   any handler failure degrades to no logging — never an error surfaced to
   the user.
-* **7-day retention by default**, overridable via ``TOOLRECALL_LOG_MAX_DAYS``.
-  ``setup_from_config`` would also honour ``[log] max_days``, but no entry
-  point calls it yet and ``[log]`` is not in the config schema.
+* **7-day retention by default**, overridable via ``[log] max_days`` in
+  ``toolrecall.toml`` or ``TOOLRECALL_LOG_MAX_DAYS`` (env wins).
+* **Config wiring**: every long-running entry point (daemon, standalone
+  forward proxy) calls :func:`setup_from_config`, so ``[log] file``/``level``/
+  ``max_days`` apply. :func:`resolve_log_file` gives readers such as
+  ``toolrecall logs`` the same path the writer uses.
 * **Stdlib only** (``logging``, ``logging.handlers``, ``pathlib``) — keeps
   the zero-runtime-dependencies identity (dependencies=[]).
 * **Sensitive data is a no-go** (user directive, 2026-09-04): call
@@ -142,6 +145,15 @@ _handler: TimedRotatingFileHandler | None = None
 _log_path: Path | None = None
 
 
+def resolve_log_file(log_file: str | None = None) -> str:
+    """Log path by the config contract: env > ``[log] file`` argument > default."""
+    return (
+        os.environ.get("TOOLRECALL_LOG_FILE")
+        or log_file
+        or str(Path.home() / ".toolrecall" / "logs" / "toolrecall.log")
+    )
+
+
 def setup_logging(
     log_file: str | None = None,
     level: str | None = None,
@@ -161,11 +173,7 @@ def setup_logging(
     if _handler is not None:
         return _handler
 
-    log_file = (
-        os.environ.get("TOOLRECALL_LOG_FILE")
-        or log_file
-        or str(Path.home() / ".toolrecall" / "logs" / "toolrecall.log")
-    )
+    log_file = resolve_log_file(log_file)
     level = (os.environ.get("TOOLRECALL_LOG_LEVEL") or level or "INFO").upper()
     max_days = int(os.environ.get("TOOLRECALL_LOG_MAX_DAYS") or max_days or 7)
 

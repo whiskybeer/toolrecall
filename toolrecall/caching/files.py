@@ -377,9 +377,22 @@ def cached_skill(
     skill_dirs: list | None = None,
     agent_id: str | None = None,
 ) -> dict:
-    """Load skill + linked files with cache."""
+    """Load a skill directory (SKILL.md + linked files) as one cached blob.
+
+    Validity: the cached copy is served only while it is newer than every
+    file in the skill and the skill still has the same number of files (a
+    deleted or added file — even one with an old mtime — invalidates it).
+    ``[cache].skill_ttl`` adds an age limit on top: ``-1`` (default) = valid
+    until the skill changes, ``0`` = never cache, ``N`` > 0 = also expire
+    after N seconds.
+    """
+    cfg = load_config()
     if skill_dirs is None:
-        skill_dirs = load_config().skill_dirs
+        skill_dirs = cfg.skill_dirs
+    try:
+        skill_ttl = int(cfg.get("cache", "skill_ttl", default=-1))
+    except (TypeError, ValueError):
+        skill_ttl = -1
 
     skill_path = None
     for base in skill_dirs:
@@ -415,9 +428,18 @@ def cached_skill(
         return {"error": f"No files found in skill: {skill_name}"}
 
     max_mtime = max(f["mtime"] for f in skill_files) if skill_files else 0
+    n_files = len(skill_files)
+    now = time.time()
+
+    def _fresh(cached_at, file_count) -> bool:
+        cached_at = cached_at or 0
+        if skill_ttl == 0 or cached_at < max_mtime or file_count != n_files:
+            return False
+        return skill_ttl < 0 or now - cached_at < skill_ttl
+
     with _skill_cache_lock:
         mem = _skill_cache.get(skill_name)
-        if mem and mem.get("cached_at", 0) >= max_mtime:
+        if mem and _fresh(mem.get("cached_at"), mem.get("file_count")):
             _record("skill_cache", hit=True, agent_id=agent_id)
             return {
                 "cached": True,
@@ -429,15 +451,20 @@ def cached_skill(
     try:
         with _engine_db._db() as conn:
             row = conn.execute(
-                "SELECT content, cached_at FROM skill_cache WHERE skill_name = ?", (skill_name,)
+                "SELECT content, cached_at, file_count FROM skill_cache WHERE skill_name = ?",
+                (skill_name,),
             ).fetchone()
     except Exception as e:
         warnings.warn(f"ToolRecall: SQLite skill read failed: {e}")
         row = None
 
-    if row and (row["cached_at"] or 0) >= max_mtime:
+    if row and _fresh(row["cached_at"], row["file_count"]):
         with _skill_cache_lock:
-            _skill_cache[skill_name] = {"content": row["content"], "cached_at": row["cached_at"]}
+            _skill_cache[skill_name] = {
+                "content": row["content"],
+                "cached_at": row["cached_at"],
+                "file_count": row["file_count"],
+            }
         _record("skill_cache", hit=True, agent_id=agent_id)
         return {
             "cached": True,
@@ -456,10 +483,12 @@ def cached_skill(
             continue
 
     content = "\n\n".join(parts)
+    if skill_ttl == 0:  # never cache: serve fresh, store nothing
+        return {"cached": False, "content": content, "skill": skill_name, "files": n_files}
     now = time.time()
 
     with _skill_cache_lock:
-        _skill_cache[skill_name] = {"content": content, "cached_at": now}
+        _skill_cache[skill_name] = {"content": content, "cached_at": now, "file_count": n_files}
     _record_tokens_read_from_disk("skill_cache", _estimate_tokens(content))
 
     try:

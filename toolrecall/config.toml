@@ -28,7 +28,7 @@ backend = "sqlite"  # "sqlite" or "libsql" (pip install toolrecall[libsql])
 # ─── Cache TTLs (seconds, -1 = infinite) ──
 [cache]
 file_ttl = -1          # read_file: until file modification (mtime)
-skill_ttl = -1         # skill_view: until skill update
+skill_ttl = -1         # skill_view: until a skill file changes (0 = never, N = max age s)
 terminal_default_ttl = 300  # 5 minutes for unknown commands
 
 # ─── Stale-While-Revalidate + Adaptive TTL (opt-in) ──
@@ -126,8 +126,9 @@ ttl = 86400
 "uname -a" = 3600
 "crontab -l" = 3600
 
-# ─── File Indexing ────────────────────────
-
+# ─── Nginx template (`toolrecall nginx`) ───
+# site_name = location prefix and output file name; ssl = true adds an HTTPS
+# server + redirect (empty ssl_cert/ssl_key = Let's Encrypt paths for domain).
 [nginx]
 site_name = "toolrecall"
 domain = "localhost"
@@ -479,6 +480,14 @@ enabled = true
 # working_set = true
 # working_set_anthropic = false
 # dedup = false
+
+# ─── Logging ─────────────────────────────────────────
+# Payload-free, redacted, rotated daily. TOOLRECALL_LOG_FILE / _LEVEL /
+# _MAX_DAYS win over these. `toolrecall logs` reads the same file.
+# [log]
+# file = "~/.toolrecall/logs/toolrecall.log"
+# level = "INFO"
+# max_days = 7
 
 # ─── Auto-Update ─────────────────────────────────────
 # Checked at CLI entry (never in the daemon request path), at most once per

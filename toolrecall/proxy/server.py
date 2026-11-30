@@ -1644,9 +1644,10 @@ def run_forward_proxy(
     On cache hit, returns the cached response directly — no API call, no token cost.
     """
     import time
-    from toolrecall.logging_setup import setup_logging
+    from toolrecall.config import load_config
+    from toolrecall.logging_setup import setup_from_config
 
-    setup_logging()  # payload-free rotating file log for the log.* calls below
+    setup_from_config(load_config())  # payload-free rotating log; honours [log]
     if port is None:
         port = int(os.environ.get("TOOLRECALL_FORWARD_PORT", "8569"))
     server = _bind_proxy_server(bind, port, ForwardProxyHandler)
