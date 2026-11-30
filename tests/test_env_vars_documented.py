@@ -50,8 +50,14 @@ def test_every_variable_the_code_reads_is_documented():
     )
 
 
+# Documented TOOLRECALL_* names that are not settings at all.
+_NOT_SETTINGS = {
+    "TOOLRECALL_REDACTED",  # egress-guard replacement marker (docs/EGRESS_GUARD.md)
+}
+
+
 def test_documented_variables_actually_exist():
-    known = _code_vars() | _non_python_vars()
+    known = _code_vars() | _non_python_vars() | _NOT_SETTINGS
     phantom = sorted(
         v
         for v in _doc_vars()

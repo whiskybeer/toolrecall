@@ -6,6 +6,9 @@ reads were documented nowhere. `docs/CLI.md` lacked six real commands. These
 checks make the code the source of truth — a new config key, env var or CLI
 command fails here until it is documented.
 
+`test_env_vars_documented.py` checks that every variable appears in *some*
+doc; the env check here is stricter: the reference itself must list it.
+
 They check presence, not prose: a name must appear in the reference, so a
 reader who meets it in `--help`, an error message or the loader's
 "unknown key" warning can look it up.
