@@ -215,17 +215,15 @@ allowed_paths = [
     "~",
 ]
 
-# Whether to cache terminal command output via the shim.
-# When enabled, every subprocess.run()/Popen() call is cached through the
-# ToolRecall daemon. This includes commands like lsb_release, uname, systemctl,
-# etc. that tools commonly use to detect the OS environment.
+# Whether the daemon may run and cache terminal commands on behalf of agents
+# (the `terminal` / cached_terminal tool of the MCP bridge and the client
+# API). Only commands matching allowed_terminal_commands below are eligible.
+# The OS-level shim does NOT intercept subprocess calls (removed in 0.8.19) —
+# processes keep running their commands natively either way.
 #
-# SECURITY NOTE: Terminal caching means command output is stored in the cache DB.
-# This does NOT execute commands — it only caches their output. The shim intercepts
-# the subprocess call, asks the daemon if output is cached, and returns cached output
-# if available (or passes through the real command and caches the result).
-# Default: false (opt-in — safe default for shared/multi-tenant and
-# paranoia. Set true only if you need the terminal caching shim).
+# SECURITY NOTE: with this on, an agent can make the daemon execute allowlisted
+# commands, and their output is stored in the cache DB.
+# Default: false (opt-in — safe default for shared/multi-tenant setups).
 allow_terminal = false
 allow_invalidate = false
 

@@ -12,23 +12,31 @@ The package-default config shipped with ToolRecall. Located at `toolrecall/confi
 | Section | Purpose | Key Options |
 |---------|---------|-------------|
 | `[paths]` | Data file locations | `cache_db`, `knowledge_db`, `skill_dirs` |
-| `[storage]` | Backend engine + Turso sync | `backend`, `libsql_db`, `sync_enabled`, `sync_url`, `sync_token`, `sync_interval`, `turso_api_base` | `sqlite`, `libsql`, or `libsql-sync` |
-| `[cache]` | Cache TTLs and hashing | `file_ttl`, `terminal_default_ttl`, `hash_algorithm`, `log_shell_fallback`, `stale_while_revalidate`, `adaptive_ttl`, `adaptive_factor`, `adaptive_max_ttl`, `fuzzy_ttl_match`, `fuzzy_threshold`, `access_log_keep`, `access_log_prune_interval`, `access_log_money_keep_days` |
+| `[storage]` | Backend engine (`sqlite`, `libsql` or `libsql-sync`) + Turso sync | `backend`, `libsql_db`, `sync_enabled`, `sync_url`, `sync_token`, `sync_interval`, `turso_api_base`; `db_path` (path the periodic integrity check runs against; defaults to `[paths].cache_db`) |
+| `[cache]` | Cache TTLs, sizes and hashing | TTLs: `file_ttl` (`-1` = until mtime changes), `terminal_default_ttl` (default `300`), `stale_while_revalidate`, `adaptive_ttl`, `adaptive_factor`, `adaptive_max_ttl`, `fuzzy_ttl_match`, `fuzzy_threshold`. Sizes: `max_file_mb` (largest cached file, default `5`), `max_memory_mb` (daemon in-memory LRU, default `20`), `api_cache_max_body_mb` (largest forward-proxy response stored, default `2`; a larger body is skipped whole, never truncated), `vacuum_min_free_mb` (GC only runs `VACUUM` when at least this much — default `32` — and ≥ 20 % of the file is free). Reads: `incremental_reads`, `incremental_paths`, `incremental_min_bytes`, `delta_reads`, `delta_min_saving_ratio`. Other: `hash_algorithm`, `log_shell_fallback`, `failure_ledger`, `access_log_keep`, `access_log_prune_interval`, `access_log_money_keep_days`. `skill_ttl` is accepted but **currently unused** |
 | `[cache.terminal_ttls]` | Per-command TTL overrides | Any command as key, TTL in seconds as value |
 | `[cache.file_ttls]` | Per-path TTL overrides (files, folders, file types) | Glob or exact path as key, TTL in seconds as value |
 | `[norm]` | Semantic key normalization | `enabled`, `sort_lists`, `strip_strings`, `canonical_commands` |
 | `[resilience]` | Coalescing / retry / circuit breaker (all opt-in) | `coalescing`, `coalescing_window`, `retry`, `retry_max_attempts`, `retry_backoff_base`, `circuit_breaker`, `cb_failure_threshold`, `cb_window`, `cb_open_seconds` |
-| `[nginx]` | Optional nginx config generation | `site_name`, `domain`, `ssl` |
-| `[security]` | MCP security gates | `tool_access_control`, `dangerous_tool_keywords`, `cognitive_check_enabled`, `ast_check_enabled` |
-| `[mcp]` | MCP file/terminal access | `allowed_paths`, `allow_terminal`, `allow_invalidate`, `emit_context_hints`, `allowed_terminal_commands` |
-| `[mcp_multiplex]` | MCP Multiplexer settings — optional layer; only enable when multiple agent sessions share the daemon or the agent lacks native MCP config (see [MCP_MULTIPLEXER.md](MCP_MULTIPLEXER.md)) | `enabled`, `gateway`, `gateway_exclude`, `gateway_exclude_tools`, `servers`, `servers_config`, `idle_minutes`, `default_ttl`, `transparent_cache`, `fetch_revalidate` |
+| `[nginx]` | Reserved for nginx config generation | `site_name`, `domain`, `ssl`, `ssl_cert`, `ssl_key`, `github` are accepted but **not read**: `toolrecall nginx` currently writes a fixed template (`~/.toolrecall/nginx-toolrecall.conf`) — edit the generated file |
+| `[security]` | MCP security gates, symlink policy, egress guard | `tool_access_control`, `dangerous_tool_keywords`, `cognitive_check_enabled`, `ast_check_enabled`; `allow_symlink_escapes` (default `false` = strict realpath containment; `true` lets a symlink inside an allowed directory point outside it — only for distro/venv layouts that need it); `egress_mode` (`off`\|`warn`\|`redact`\|`block`, default `off`) and `egress_allow_rules` — scan outbound proxy payloads and multiplexed MCP arguments for credentials ([Forward Proxy](FORWARD_PROXY.md)) |
+| `[mcp]` | MCP file/terminal access | `allowed_paths`, `allow_terminal`, `allow_invalidate`, `emit_context_hints`, `allowed_terminal_commands`; `require_validator` (default `false`; `true` = an MCP cache row without an ETag is reported as a miss instead of served on a TTL guess — see [MCP Cache Policy](MCP_CACHE_POLICY.md)) |
+| `[mcp.clients."<name>"]` | Per-client policy and context hints | See [Per-client context hints](#per-client-context-hints-mcpclients) |
+| `[mcp_multiplex]` | MCP Multiplexer settings — optional layer; only enable when multiple agent sessions share the daemon or the agent lacks native MCP config (see [MCP_MULTIPLEXER.md](MCP_MULTIPLEXER.md)) | `enabled`, `gateway`, `gateway_exclude`, `gateway_exclude_tools`, `servers`, `servers_config`, `idle_minutes`, `default_ttl`, `transparent_cache`, `fetch_revalidate`, `scoped_env` (each server gets a minimal environment plus only its `env_passthrough` secrets; default off) |
 | `[mcp_multiplex.servers_config]` | Custom server overrides | Any server name with `command`, `args`, `env`, `ttl` |
 | `[sources]` | Knowledge DB scanning | `scan_dirs` (default: `<agent_home>/memories` + `<agent_home>/skills` via `AGENT_HOME`/`[paths].agent_home`), `scan_extensions`, `scan_ignore`, `max_file_kb` |
 | `[[sources.remote]]` | Opt-in remote doc sources for the knowledge base — array of tables; local-first, nothing is fetched unless configured (see [REMOTE_SOURCES.md](REMOTE_SOURCES.md)) | `name`, `kind` (`llms_full`\|`urls`), `url`, `urls`, `base_url`, `path_strip`, `max_pages`, `max_bytes`, `timeout`, `robots` |
 | `[sources.memory]` | Agent memory indexing | `enabled` |
+| `[[sources.knowledge]]` | Extra local directories for the knowledge DB — array of tables | `path`, `source` (name; default: directory basename), `extensions` (default `[".md"]`) |
 | `[docs]` | Knowledge DB (FTS) index freshness + compaction | `index_ttl` (seconds, default `86400`, `0` = never auto-refresh; env `TOOLRECALL_DOCS_INDEX_TTL`); auto-compact: `compact` (default `true`), `compact_ratio` (default `5.0` — FTS must exceed content × 5), `compact_min_fts_mb` (default `50` — and exceed 50 MB absolute), `compact_vacuum` (default `true`; `false` = rebuild FTS only, file shrinks at the next VACUUM). Env: `TOOLRECALL_DOCS_COMPACT`, `TOOLRECALL_DOCS_COMPACT_RATIO`, `TOOLRECALL_DOCS_COMPACT_MIN_FTS_MB`, `TOOLRECALL_DOCS_COMPACT_VACUUM` |
-| `[recall]` | Recall Tier (lossless-recoverable eviction) | `enabled` (opt-in, default `false`), `summarizer` (Phase 2) |
-| `[forward_proxy]` | Forward proxy port, working-set eviction, request-body dedup + sampling policy | `port` via `TOOLRECALL_FORWARD_PORT` env; `working_set` (default `true`) = reversible batched eviction of stale reads and tool outputs for OpenAI/OpenRouter (`60k/20k/25k`; `TOOLRECALL_FORWARD_WORKING_SET`, opt out via `false` or `X-ToolRecall-No-Working-Set: 1`; assistant `evict_tool_inputs` is opt-in via `working_set.json`); `working_set_anthropic` (default `false`) = opt-in Working Set for Anthropic `/messages` (`TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC`, uses `30k/10k/15k` 5m / `60k/20k/25k` `1h` + 4-slot pinned breakpoints); `dedup` (default `false`) = stub duplicate large text blocks in POST bodies before billing (`TOOLRECALL_FORWARD_DEDUP`); `bypass_sampled` (default `false`) = bypass cache for explicit `temperature > 0` (`TOOLRECALL_FORWARD_BYPASS_SAMPLED`, headers `X-ToolRecall-Bypass-Sampled` / `X-ToolRecall-Cache-Sampled`). Only `working_set` (OpenAI/OpenRouter) and `stabilize_prefix` run by default. |
+| `[recall]` | Recall Tier (lossless-recoverable eviction) — [RECALL_TIER.md](RECALL_TIER.md) | `enabled` (opt-in, default `false`), `ttl` (seconds until a recalled block expires, default `0` = never), `summarizer` (Phase 2) |
+| `[spill]` | Spill-at-write-time: oversized tool outputs are stored in `recall_cache` and replaced by a head+tail preview with a `recall_get` pointer — [SPILL_OUTPUT.md](SPILL_OUTPUT.md) | `enabled` (default `false`), `max_bytes` (threshold, default `4096`, minimum `512`), `ttl` (default `86400`, `0` = never), `compact` (semantic previews via `toolrecall.compact`, default `false`), `tools` (allowlist replacing the built-in spill tools), `exclude_tools`, `file_dir` (also write each full output as a readable file) |
+| `[shim]` | OS-level `.pth` shim | `exclude_prefixes` (paths the shim never caches; default `/proc`, `/sys`, `/dev` + the agent home; `[]` = cache everything), `tag_source` (`auto`\|`always`\|`never` — whether shim hits count toward the context tier), `stub_ttl`, `stub_max_consecutive` (default `5`), `required_venvs` — see [stub TTL](#unchanged-file-stub-ttl-shimstub_ttl) and [shim verification](#shim-verification-shimrequired_venvs) |
+| `[tracker]` | Context Tracker — [CONTEXT_TRACKER.md](CONTEXT_TRACKER.md) | `ignore_read_prefixes` (never counted as agent reads; default: agent session-transcript and cache dirs + `~/.toolrecall`), `persist_ttl` (seconds a persisted read-set snapshot stays restorable after a daemon restart, default `21600`; `0` = never restore), `post_compaction_window` (reads after a compaction that count toward the handoff manifest, default `10`) |
+| `[network]` | Shared network daemon — one warm cache for a team over TCP (opt-in) | `enabled` (default `false`), `bind` (default `127.0.0.1`; private ranges allowed, public addresses refused unless `allow_public`), `port` (default `8570` — same default as `toolrecall debug`), `token` (HMAC pre-shared secret; empty = listener stays off; prefer `TOOLRECALL_NETWORK_TOKEN`), `tls`, `tls_cert`, `tls_key`, `allow_public`. Design: [ARCHITECTURE.md §3.3](ARCHITECTURE.md); threat model: [SECURITY.md](../SECURITY.md) |
+| `[network.clients."<token-id>"]` | Per-token policy for remote clients (default-deny: an unlisted token-id gets no paths, no terminal) | `token`, `allowed_paths`, `allow_terminal`, `allowed_terminal_commands` |
+| `[update]` | Auto-update — see [Auto-Update](#auto-update-update) | `enabled`, `check_interval_hours`, `index_url`, `auto_apply` |
+| `[forward_proxy]` | Forward proxy port, working-set eviction, request-body dedup + sampling policy | `port` via `TOOLRECALL_FORWARD_PORT` env; `working_set` (default `true`) = reversible batched eviction of stale reads and tool outputs for OpenAI/OpenRouter (`60k/20k/25k`; `TOOLRECALL_FORWARD_WORKING_SET`, opt out via `false` or `X-ToolRecall-No-Working-Set: 1`; assistant `evict_tool_inputs` is opt-in via `working_set.json`); `working_set_anthropic` (default `false`) = opt-in Working Set for Anthropic `/messages` (`TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC`, uses `30k/10k/15k` 5m / `60k/20k/25k` `1h` + 4-slot pinned breakpoints); `dedup` (default `false`) = stub duplicate large text blocks in POST bodies before billing (`TOOLRECALL_FORWARD_DEDUP`); `bypass_sampled` (default `false`) = bypass cache for explicit `temperature > 0` (`TOOLRECALL_FORWARD_BYPASS_SAMPLED`, headers `X-ToolRecall-Bypass-Sampled` / `X-ToolRecall-Cache-Sampled`). `stabilize_prefix` (default `true`, `TOOLRECALL_STABILIZE_PREFIX`); `canonicalize_default` (profile applied to requests without an `X-ToolRecall-Canonicalize` header, default `""` = header opt-in only — see [Canonicalization](CANONICALIZATION.md)); `extra_hosts` (additional trusted upstream hosts — the SSRF allowlist is default-deny, so a custom OpenAI-compatible gateway such as Azure, LiteLLM, vLLM or Ollama is only forwarded to once listed; also `TOOLRECALL_FORWARD_EXTRA_HOSTS`). Only `working_set` (OpenAI/OpenRouter) and `stabilize_prefix` run by default. |
 
 ### Config Loading Priority
 
@@ -64,13 +72,13 @@ The Python configuration loader. `Config`, `load_config()` and `save_config()` l
 | `knowledge_db` | Path to FTS5 knowledge DB | `~/.toolrecall/knowledge.db` |
 | `agent_home` | Agent's home directory | `~/.hermes` |
 | `skill_dirs` | Where to search for skills | `agent_home/skills` |
-| `storage_backend` | Cache backend engine | `sqlite` | `libsql` for multi-writer/vector search; `libsql-sync` for Turso Cloud sync via pyturso |
-| `libsql_db` | libSQL DB path (defaults to `~/.toolrecall/cache-libsql.db` — separate from sqlite3) | `None` | `~/.toolrecall/cache-libsql.db` |
-| `sync_enabled` | Master switch for Turso sync (opt-in, default false) | `False` | Must be explicitly `true` for sync to run |
-| `sync_url` | Turso Cloud sync URL | `None` | `libsql://my-db.turso.io` |
-| `sync_token` | Turso Cloud auth token | `None` | Turso API token |
-| `sync_interval` | Sync interval in seconds (`0` = disabled) | `60` | `300` |
-| `turso_api_base` | Turso Platform API base URL | `https://api.turso.tech` | Customizable for self-hosted/proxy |
+| `storage_backend` | Cache backend engine | `sqlite` — `libsql` for multi-writer/vector search; `libsql-sync` for Turso Cloud sync via pyturso |
+| `libsql_db` | libSQL DB path (defaults to `~/.toolrecall/cache-libsql.db` — separate from sqlite3) | `None`; e.g. `~/.toolrecall/cache-libsql.db` |
+| `sync_enabled` | Master switch for Turso sync (opt-in, default false) | `False` — Must be explicitly `true` for sync to run |
+| `sync_url` | Turso Cloud sync URL | `None`; e.g. `libsql://my-db.turso.io` |
+| `sync_token` | Turso Cloud auth token | `None` — Turso API token |
+| `sync_interval` | Sync interval in seconds (`0` = disabled) | `60`; e.g. `300` |
+| `turso_api_base` | Turso Platform API base URL | `https://api.turso.tech` — Customizable for self-hosted/proxy |
 | `file_ttl` | File cache TTL (seconds) | `-1` (infinite) |
 | `file_ttls` | Per-path TTL overrides (globs/exact); see [Per-Path File TTLs](#per-path-file-ttls) below | `{}` |
 | `terminal_default_ttl` | Default terminal TTL | `300` (5 min) |
@@ -156,6 +164,14 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_FORWARD_WORKING_SET` | `forward_proxy.working_set` | `TOOLRECALL_FORWARD_WORKING_SET=0` (batched reversible proxy eviction for OpenAI/OpenRouter, **default `true`**; opt out via `0`/`false`) |
 | `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC` | `forward_proxy.working_set_anthropic` | `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=1` (opt-in Working Set for Anthropic `/messages` / Claude Code, **default `false`**) |
 | `TOOLRECALL_STABILIZE_PREFIX` | `forward_proxy.stabilize_prefix` | `TOOLRECALL_STABILIZE_PREFIX=1` (wire prefix stabilization, default `true`) |
+| `TOOLRECALL_SPILL_ENABLED` | `spill.enabled` | `TOOLRECALL_SPILL_ENABLED=true` |
+| `TOOLRECALL_SPILL_MAX_BYTES` / `TOOLRECALL_SPILL_TTL` / `TOOLRECALL_SPILL_COMPACT` | `spill.max_bytes` / `spill.ttl` / `spill.compact` | |
+| `TOOLRECALL_RECALL_TTL` | `recall.ttl` | `TOOLRECALL_RECALL_TTL=86400` |
+| `TOOLRECALL_NORM_ENABLED` | `norm.enabled` | |
+| `TOOLRECALL_MCP_REQUIRE_VALIDATOR` | `mcp.require_validator` | `TOOLRECALL_MCP_REQUIRE_VALIDATOR=true` |
+| `TOOLRECALL_ALLOW_SYMLINK_ESCAPES` | `security.allow_symlink_escapes` | `TOOLRECALL_ALLOW_SYMLINK_ESCAPES=1` |
+| `TOOLRECALL_CANONICALIZE_DEFAULT` | `forward_proxy.canonicalize_default` | `TOOLRECALL_CANONICALIZE_DEFAULT=hermes` |
+| `TOOLRECALL_SHIM_EXCLUDE_PREFIXES` | `shim.exclude_prefixes` | `TOOLRECALL_SHIM_EXCLUDE_PREFIXES=/proc,/sys,/dev,/tmp/hermes-cwd-` |
 | `TOOLRECALL_SPILL_FILE_DIR` | `spill.file_dir` | `TOOLRECALL_SPILL_FILE_DIR=~/.toolrecall/spilled` (directory for file-backed large tool-output spills) |
 | `TOOLRECALL_EGRESS_MODE` | `security.egress_mode` | `TOOLRECALL_EGRESS_MODE=block` (`off|warn|redact|block`, default `off`) |
 | `TOOLRECALL_EGRESS_ALLOW_RULES` | `security.egress_allow_rules` | `TOOLRECALL_EGRESS_ALLOW_RULES=slack_token` |
@@ -166,6 +182,7 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_TRACKER_IGNORE_PREFIXES` / `TOOLRECALL_TRACKER_PERSIST_TTL` | `tracker.ignore_read_prefixes` / `tracker.persist_ttl` | Context-tracker read exclusions / snapshot lifetime |
 | `TOOLRECALL_SHIM_TAG_SOURCE` | `shim.tag_source` | |
 | `TOOLRECALL_MCP_MULTIPLEX_SCOPED_ENV` | `mcp_multiplex.scoped_env` | `1` gives each MCP server a minimal environment plus only its `env_passthrough` secrets (default off) |
+| `TOOLRECALL_MCP_MULTIPLEX_GATEWAY` | `mcp_multiplex.gateway` | |
 | `TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE` | `mcp_multiplex.gateway_exclude` | Servers hidden from the gateway tool catalog |
 | `TOOLRECALL_MCP_MULTIPLEX_GATEWAY_EXCLUDE_TOOLS` | `mcp_multiplex.gateway_exclude_tools` | Individual tools hidden from the gateway tool catalog |
 
@@ -177,13 +194,23 @@ These are read directly by the code and have no `config.toml` key.
 |--------------|--------|
 | `TOOLRECALL_CONFIG` | Extra config file, consulted after the default locations (cwd, `~/.config/toolrecall`, `/etc`) — lowest priority |
 | `TOOLRECALL_LOG_FILE` / `TOOLRECALL_LOG_LEVEL` | Log file path / level. Resolved when logging is set up (daemon, proxy, CLI start) |
-| `TOOLRECALL_LOG_MAX_DAYS` | Log retention in days (default `7`; also `[log] max_days`) |
+| `TOOLRECALL_LOG_MAX_DAYS` | Log retention in days (default `7`). A `[log]` table in `toolrecall.toml` is **not applied** yet (the loader warns "unknown config section [log]"); use the env vars |
 | `TOOLRECALL_LOG_TAIL_KB` | How much of the log `healthcheck` reads (default `64` KB) |
 | `TOOLRECALL_UPDATE_STATE` | Path of the updater state file (default `~/.toolrecall/last_update_check.json`) |
 | `TOOLRECALL_AGENT` | Alias for `TOOLRECALL_AGENT_ID`, used when that is unset (per-agent stats attribution) |
 | `TOOLRECALL_NONINTERACTIVE` | Skip confirmation prompts, like `--yes` (any value, even empty, counts as set) |
 | `TOOLRECALL_PORT` | IPC port on Windows, where the daemon listens on `127.0.0.1` (default `8568`) |
 | `TOOLRECALL_NETWORK_TLS_INSECURE` | Client side of the shared network daemon: **disable server certificate verification** (loopback testing only; prints a warning) |
+| `TOOLRECALL_NO_AUTOSTART` | `1` stops CLI commands from auto-starting the daemon (the test suite sets it) |
+| `TOOLRECALL_BIN` | `toolrecall` executable that `healthcheck` invokes (for cron, which lacks `~/.local/bin` on `PATH`) |
+| `TOOLRECALL_SHIM_PROBE_TIMEOUT_S` / `TOOLRECALL_SHIM_PROBE_TOTAL_S` | `healthcheck` shim probe: per-venv timeout (default `60` s) / total budget including retry (default `75` s) |
+| `TOOLRECALL_AGENT_SESSION` | Truthy = this process runs inside an agent session, without per-agent attribution (the boolean form of `TOOLRECALL_AGENT_ID`; see [Agent Tracking](AGENT_TRACKING.md)) |
+| `TOOLRECALL_RUN_ID` | Run/session id for forward-proxy accounting when the request carries no `X-ToolRecall-Run-Id` header |
+| `TOOLRECALL_NETWORK_TLS_CA` | Client side of the shared network daemon: CA bundle used to verify the server certificate |
+| `TOOLRECALL_FORWARD_TIMEOUT` / `TOOLRECALL_FORWARD_STREAM_TIMEOUT` | Upstream timeout in seconds for buffered (default `30`) / streaming (default `300`) proxy requests |
+| `TOOLRECALL_FORWARD_EXTRA_HOSTS` | Comma-separated extra trusted upstream hosts; merged with `[forward_proxy].extra_hosts` |
+| `TOOLRECALL_IGNORE_GIT_CONTEXT` | `1` normalizes agent-injected git status and user e-mail during canonicalization, so identical runs replay across commits (header: `X-ToolRecall-Ignore-Git-Context: 1`) |
+| `TOOLRECALL_DEDUP_MIN_CHARS` / `TOOLRECALL_DEDUP_PROTECT_LAST` / `TOOLRECALL_DEDUP_MEDIA` | Forward-proxy dedup: minimum block size (default `800` chars), trailing messages never stubbed (default `2`; `0` for the `claude-code`/`antigravity` profiles or with `TOOLRECALL_DEDUP_NORMALIZE`), `1` also dedups media blocks |
 | `TOOLRECALL_API_TTL` | TTL in seconds stored with forward-proxy API cache rows (default `300`) |
 | `TOOLRECALL_FORWARD_BIND_ATTEMPTS` / `TOOLRECALL_FORWARD_BIND_DELAY` | Forward-proxy bind retries (default `10` attempts, `1.5` s apart) |
 | `TOOLRECALL_WORKING_SET_CONFIG` | Optional JSON overrides file for forward-proxy Working Set thresholds (default `~/.toolrecall/working_set.json`, or under `TOOLRECALL_DATA_DIR`) |
@@ -202,10 +229,14 @@ These are read directly by the code and have no `config.toml` key.
 | `TOOLRECALL_DEDUP_CHUNKS` | `1` enables chunk-level deduplication in the forward-proxy dedup policy (`0`/unset = off) |
 | `TOOLRECALL_COMPACT_THRESHOLD` / `TOOLRECALL_COMPACT_TARGET` / `TOOLRECALL_COMPACT_FILE_THRESHOLD` | Shared fallback byte/char thresholds for tool-output compaction, compaction target size, and large-file outline compaction |
 | `TOOLRECALL_AGY_COMPACT_RUNNER` / `TOOLRECALL_AGY_COMPACT_THRESHOLD` / `TOOLRECALL_AGY_COMPACT_TARGET` / `TOOLRECALL_AGY_FILE_THRESHOLD` | Antigravity hook compaction runner override and Antigravity-specific compaction/file-outline thresholds |
+| `TOOLRECALL_CC_COMPACT` / `TOOLRECALL_CC_COMPACT_FILES` | `1` enables Claude Code hook compaction of Bash output / large-file `Read` outlines (`..._FILES` defaults to the value of `TOOLRECALL_CC_COMPACT`) |
+| `TOOLRECALL_AGY_COMPACT` / `TOOLRECALL_AGY_COMPACT_FILES` | Same for the Antigravity hooks (`run_command` output / large-file outlines) |
 | `TOOLRECALL_CC_COMPACT_RUNNER` / `TOOLRECALL_CC_COMPACT_THRESHOLD` / `TOOLRECALL_CC_COMPACT_TARGET` / `TOOLRECALL_CC_FILE_THRESHOLD` | Claude Code hook compaction runner override and Claude Code-specific compaction/file-outline thresholds |
 | `TOOLRECALL_OPENCODE_DIR` / `TOOLRECALL_OPENCODE_COMPACT_THRESHOLD` / `TOOLRECALL_OPENCODE_COMPACT_TARGET` / `TOOLRECALL_OPENCODE_FILE_THRESHOLD` | OpenCode hook state directory and OpenCode-specific compaction/file-outline thresholds |
 | `TOOLRECALL_OPENEVOLVE_MEMO` | Opt-in switch for the OpenEvolve memoization wrapper (otherwise a pass-through) |
 | `TOOLRECALL_PROXY_HOST` / `TOOLRECALL_PROXY_PORT` / `TOOLRECALL_SSE_KEEPALIVE` | Warp edge adapter: upstream proxy address (default `127.0.0.1:8569`) and SSE keep-alive interval in seconds (default `15`) |
+| `TOOLRECALL_EDGE_TOKEN` | Warp edge adapter: shared secret for ingress auth when no token is passed explicitly — set it whenever the edge is reachable beyond loopback |
+| `TOOLRECALL_EDGE_CANONICALIZE` | Warp edge adapter: canonicalization profile for forwarded requests (`auto` = `warp`) |
 | `TOOLRECALL_EDGE_CAPTURE_DIR` | Warp edge live-test capture: per-request method, path, sha256, length and body. Bodies contain prompts — never web-serve this directory |
 | `TOOLRECALL_HERMETIC` | `1` keeps `trend` off the production usage CSV; set by the test suite |
 

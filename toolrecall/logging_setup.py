@@ -8,8 +8,9 @@ Design contract (v0.8.20):
   no ``logging.lastResort`` involvement. A missing file, unwritable dir, or
   any handler failure degrades to no logging — never an error surfaced to
   the user.
-* **7-day retention by default**, overridable via ``TOOLRECALL_LOG_MAX_DAYS``
-  (or ``[log] max_days`` in config).
+* **7-day retention by default**, overridable via ``TOOLRECALL_LOG_MAX_DAYS``.
+  ``setup_from_config`` would also honour ``[log] max_days``, but no entry
+  point calls it yet and ``[log]`` is not in the config schema.
 * **Stdlib only** (``logging``, ``logging.handlers``, ``pathlib``) — keeps
   the zero-runtime-dependencies identity (dependencies=[]).
 * **Sensitive data is a no-go** (user directive, 2026-09-04): call

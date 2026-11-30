@@ -260,7 +260,8 @@ Most commands accept `--help` / `-h` for per-command usage and options
   (`~/.toolrecall/logs/toolrecall.log`; payload-free, redacted).
 - **Options:** `--tail N` / `-n N` (default 50), `--level DEBUG|INFO|WARNING|ERROR`
   (minimum level), `--file PATH` (log file override).
-- **Retention:** `[log] max_days` / `TOOLRECALL_LOG_MAX_DAYS` (default 7).
+- **Retention:** `TOOLRECALL_LOG_MAX_DAYS` (default 7). A `[log]` table in
+  `toolrecall.toml` is not applied yet.
 
 ### `toolrecall shim`
 
