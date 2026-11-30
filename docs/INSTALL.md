@@ -58,7 +58,7 @@ Pick the access path by what your agent is:
 | Python code you write | **Python client** | `from toolrecall.client import cached_read` |
 | Shell scripts, CI, other languages | **Go client `tr`** | `tr read file.py`, `tr term "hostname"` — [Go Client](../go-client/README.md) |
 | A framework | **Adapter** | [ADK](google-adk.md), [LangChain](langchain.md), [LangGraph](langgraph-adapter.md), [more](../toolrecall/adapters/README.md) |
-| A quick manual test | **HTTP demo server** | `toolrecall debug` on `:8572` (`/read?path=`, `/term?cmd=`, `/stats`, `/health`) — not for production |
+| A quick manual test | **HTTP demo server** | `toolrecall debug` on `:8574` (`/read?path=`, `/term?cmd=`, `/stats`, `/health`) — not for production |
 
 Manual MCP registration:
 
@@ -116,7 +116,7 @@ pass through.
 | Docker | — | [Docker](DOCKER.md) |
 
 Ports used by default: 8568 Windows IPC, 8569 forward proxy, 8570
-[network daemon](NETWORK_DAEMON.md), 8571 Warp edge, 8572 debug server.
+[network daemon](NETWORK_DAEMON.md), 8571 Warp edge, 8574 debug server (the `bench/` Warp rig uses 8572/8573).
 
 ## Update
 

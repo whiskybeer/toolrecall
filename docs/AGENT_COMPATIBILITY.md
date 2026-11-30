@@ -151,8 +151,6 @@ For detailed ADK-specific patterns, see [ToolRecall + Google ADK](google-adk.md)
 
 <a id="claude-code"></a>
 
-<a id="claude-code"></a>
-
 ## Claude Code — ⚠️ Default OFF for Working Set; headless repeats & opt-in headroom pay off
 
 > [!NOTE]

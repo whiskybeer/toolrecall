@@ -6,7 +6,7 @@ Commands defined here:
 - ``toolrecall serve`` — start the forward proxy (caches LLM API responses)
 - ``toolrecall mcp`` — run the MCP bridge (what agents launch); ``mcp list``
   shows registered servers
-- ``toolrecall debug`` — start minimal debug/demo server on :8572
+- ``toolrecall debug`` — start minimal debug/demo server on :8574
 - ``toolrecall daemon`` — start the daemon (cache, MCP bridge, forward proxy
   on ``:8569``), or ``stop`` / ``status`` it; what the autostart service runs
 - ``toolrecall proxy`` — attach/detach Hermes' LLM traffic to the ToolRecall
@@ -144,7 +144,7 @@ def cmd_serve():
         print("  --help, -h          Show this help message")
         print("  --port PORT         Override forward proxy port")
         print()
-        print(f"Default port: {int(os.environ.get('TOOLRECALL_FORWARD_PORT', '8569'))}")
+        print(f"Default port: {_forward_port()}")
         print()
         print("Examples:")
         print("  toolrecall serve                    # Forward proxy on :8569")
@@ -162,10 +162,7 @@ def cmd_serve():
     daemon_ping = daemon_check.send({"cmd": "ping"})
     daemon_running = daemon_ping.get("pong", False)
 
-    if daemon_running and (
-        port_override is None
-        or port_override == int(os.environ.get("TOOLRECALL_FORWARD_PORT", "8569"))
-    ):
+    if daemon_running and (port_override is None or port_override == _forward_port()):
         print("The daemon already manages the forward proxy on port 8569.")
         print("To run a standalone proxy on a different port, use:")
         print("  toolrecall serve --port <PORT>")
@@ -174,11 +171,7 @@ def cmd_serve():
 
     from toolrecall.proxy import run_forward_proxy
 
-    port = (
-        port_override
-        if port_override is not None
-        else int(os.environ.get("TOOLRECALL_FORWARD_PORT", "8569"))
-    )
+    port = port_override if port_override is not None else _forward_port()
     run_forward_proxy(port=port)
 
 
@@ -247,7 +240,7 @@ def cmd_mcp_list():
 
 
 def cmd_debug():
-    """Start minimal debug/demo server on :8572."""
+    """Start minimal debug/demo server on :8574."""
     from toolrecall.proxy import run_debug_server
 
     port_override = None
@@ -268,10 +261,10 @@ def cmd_debug():
         print("  GET /health        daemon status")
         print()
         print("Example:")
-        print("  time curl http://localhost:8572/read?path=README.md")
+        print("  time curl http://localhost:8574/read?path=README.md")
         return
 
-    run_debug_server(port=port_override or 8572)
+    run_debug_server(port=port_override or 8574)
 
 
 def _clean_daemon_env() -> dict:
@@ -487,6 +480,20 @@ def cmd_proxy():
     sys.exit(1)
 
 
+def _forward_port() -> int:
+    """Forward-proxy port from ``TOOLRECALL_FORWARD_PORT`` (default 8569).
+
+    A non-numeric value is a user error, so it exits with a message instead of
+    a traceback (the CLI fails soft everywhere else).
+    """
+    raw = os.environ.get("TOOLRECALL_FORWARD_PORT", "8569")
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"❌ TOOLRECALL_FORWARD_PORT={raw!r} is not a port number")
+        sys.exit(1)
+
+
 def _render_nginx_config(
     *, site_name: str, domain: str, port: int, ssl: bool, ssl_cert: str, ssl_key: str
 ) -> str:
@@ -585,7 +592,7 @@ def cmd_nginx():
         if any(c in path for c in ";{}\n\r"):
             print(f"❌ [nginx] {label} contains characters nginx would interpret")
             sys.exit(1)
-    port = int(os.environ.get("TOOLRECALL_FORWARD_PORT", "8569"))
+    port = _forward_port()
 
     cfg_dir = os.path.expanduser("~/.toolrecall")
     os.makedirs(cfg_dir, exist_ok=True)

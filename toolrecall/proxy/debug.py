@@ -1,6 +1,6 @@
 """``toolrecall debug`` — minimal HTTP demo server for trying the cache by hand.
 
-Four GET endpoints on ``127.0.0.1:8572`` that call the daemon over its normal
+Four GET endpoints on ``127.0.0.1:8574`` that call the daemon over its normal
 transport: ``/read?path=`` (``cached_read``; relative paths resolve against the
 server's cwd), ``/term?cmd=`` (``cached_terminal``, subject to the terminal
 policy), ``/stats`` and ``/health``. For demos and manual testing only; agents
@@ -98,8 +98,8 @@ class DebugHandler(http.server.BaseHTTPRequestHandler):
         log.debug("DebugServer: " + format, *args)
 
 
-def run_debug_server(bind: str = "127.0.0.1", port: int = 8572):
-    """Start minimal debug/demo server on localhost (:8572).
+def run_debug_server(bind: str = "127.0.0.1", port: int = 8574):
+    """Start minimal debug/demo server on localhost (:8574).
 
     Endpoints:
       GET /read?path=X   -> cached_read

@@ -198,3 +198,45 @@ def test_positive_skill_ttl_expires(skill, monkeypatch):
     real_time = time.time
     monkeypatch.setattr(files_mod.time, "time", lambda: real_time() + 120)
     assert files_mod.cached_skill("demo", [base])["cached"] is False
+
+
+# ── ports ───────────────────────────────────────────────────────────────────
+
+
+def test_nginx_exits_cleanly_on_non_numeric_forward_port(tmp_path):
+    env = dict(
+        os.environ,
+        TOOLRECALL_FORWARD_PORT="eighty",
+        HOME=str(tmp_path),
+        PYTHONPATH=str(_ROOT),
+    )
+    out = subprocess.run(
+        [sys.executable, "-m", "toolrecall", "nginx"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+    assert out.returncode == 1
+    assert "not a port number" in out.stdout
+    assert "Traceback" not in out.stderr
+
+
+def test_default_ports_do_not_collide():
+    """Debug server, network daemon and the Warp bench rig share one machine."""
+    import re
+
+    debug = int(
+        re.search(r"port: int = (\d+)", (_ROOT / "toolrecall/proxy/debug.py").read_text())[1]
+    )
+    network = int(
+        re.search(
+            r'"network", "port", default=(\d+)',
+            (_ROOT / "toolrecall/config/network.py").read_text(),
+        )[1]
+    )
+    bench = (_ROOT / "bench/setup_warp_bench.sh").read_text()
+    rig = {int(m) for m in re.findall(r"BENCH_(?:PROXY|EDGE)_PORT:-(\d+)", bench)}
+    taken = {8568, 8569, 8571} | rig  # IPC, forward proxy, Warp edge + bench rig
+    assert debug not in taken | {network}, (debug, network, rig)
+    assert network not in taken, (network, rig)

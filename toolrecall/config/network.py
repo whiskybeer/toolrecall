@@ -47,7 +47,8 @@ class NetworkConfigMixin:
         """TCP port for the network daemon. Default: 8570.
 
         8568 = Windows IPC TCP, 8569 = forward proxy, 8571 = Warp edge,
-        8572 = `toolrecall debug` — 8570 keeps them apart.
+        8574 = `toolrecall debug` (8572/8573 are the Warp bench rig) — 8570 keeps
+        them apart.
         Env override: TOOLRECALL_NETWORK_PORT
         """
         try:
