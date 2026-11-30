@@ -1,0 +1,836 @@
+{
+  "_meta": {
+    "note": "Provider-facing rewrite bodies for the working-set + dedup stages, in proxy order (WS then dedup). Captured from the pre-refactor implementations; see tests/test_rewrite_golden.py. Regenerate only for an intentional behaviour change.",
+    "pinned": "sha256 of the final body + int/str stats (float stats excluded)",
+    "stages": [
+      "working_set",
+      "dedup"
+    ],
+    "variants": [
+      "ws_only",
+      "dedup_only",
+      "both",
+      "dedup_norm",
+      "dedup_media",
+      "dedup_chunks"
+    ]
+  },
+  "cases": {
+    "anthropic_text_dup::both": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33544,
+      "len_after_ws": 66387,
+      "len_raw": 66387,
+      "sha256": "cc5e5ce7f5b996b3f18103fbf9000d4349ceee7d4e013140e189eb0d174d2443",
+      "ws_stats": null
+    },
+    "anthropic_text_dup::dedup_chunks": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33544,
+      "len_after_ws": 66387,
+      "len_raw": 66387,
+      "sha256": "cc5e5ce7f5b996b3f18103fbf9000d4349ceee7d4e013140e189eb0d174d2443",
+      "ws_stats": null
+    },
+    "anthropic_text_dup::dedup_media": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33544,
+      "len_after_ws": 66387,
+      "len_raw": 66387,
+      "sha256": "cc5e5ce7f5b996b3f18103fbf9000d4349ceee7d4e013140e189eb0d174d2443",
+      "ws_stats": null
+    },
+    "anthropic_text_dup::dedup_norm": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30818,
+        "est_tokens_saved": 7704
+      },
+      "len": 33569,
+      "len_after_ws": 66387,
+      "len_raw": 66387,
+      "sha256": "decebb6bf2e68c6fb9728ad0b8e27a262a2a7d75f5f3e05c0ea4856fe83721f7",
+      "ws_stats": null
+    },
+    "anthropic_text_dup::dedup_only": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33544,
+      "len_after_ws": 66387,
+      "len_raw": 66387,
+      "sha256": "cc5e5ce7f5b996b3f18103fbf9000d4349ceee7d4e013140e189eb0d174d2443",
+      "ws_stats": null
+    },
+    "anthropic_text_dup::ws_only": {
+      "dd_stats": null,
+      "len": 66387,
+      "len_after_ws": 66387,
+      "len_raw": 66387,
+      "sha256": "e8b9d4ceabfceef7729cb3f825e3bdbc6ae1bc1639558b416f11568dbf411351",
+      "ws_stats": null
+    },
+    "anthropic_tool_results::both": {
+      "dd_stats": null,
+      "len": 1181,
+      "len_after_ws": 1181,
+      "len_raw": 39103,
+      "sha256": "170ec0951ed982efd8d80c84d9aa831bb426ee1be9f6698ae1e4fd11f368a5a0",
+      "ws_stats": {
+        "cache_ttl": "5m",
+        "evicted_messages": 2,
+        "model": "claude-sonnet-4-6",
+        "provider": "anthropic",
+        "reason": "evict 2 clean body/bodies (9,025 tokens)",
+        "resident_after": 139,
+        "resident_before": 9046,
+        "saved_tokens": 9025,
+        "tail_tokens": 21
+      }
+    },
+    "anthropic_tool_results::dedup_chunks": {
+      "dd_stats": null,
+      "len": 39103,
+      "len_after_ws": 39103,
+      "len_raw": 39103,
+      "sha256": "a5dd3a9530d61b0eaefa6a4019e0f05a4de8598a22ed556a890e2b40fa8a6e30",
+      "ws_stats": null
+    },
+    "anthropic_tool_results::dedup_media": {
+      "dd_stats": null,
+      "len": 39103,
+      "len_after_ws": 39103,
+      "len_raw": 39103,
+      "sha256": "a5dd3a9530d61b0eaefa6a4019e0f05a4de8598a22ed556a890e2b40fa8a6e30",
+      "ws_stats": null
+    },
+    "anthropic_tool_results::dedup_norm": {
+      "dd_stats": null,
+      "len": 39103,
+      "len_after_ws": 39103,
+      "len_raw": 39103,
+      "sha256": "a5dd3a9530d61b0eaefa6a4019e0f05a4de8598a22ed556a890e2b40fa8a6e30",
+      "ws_stats": null
+    },
+    "anthropic_tool_results::dedup_only": {
+      "dd_stats": null,
+      "len": 39103,
+      "len_after_ws": 39103,
+      "len_raw": 39103,
+      "sha256": "a5dd3a9530d61b0eaefa6a4019e0f05a4de8598a22ed556a890e2b40fa8a6e30",
+      "ws_stats": null
+    },
+    "anthropic_tool_results::ws_only": {
+      "dd_stats": null,
+      "len": 1184,
+      "len_after_ws": 1184,
+      "len_raw": 39103,
+      "sha256": "93c67c5163acd2366c640c2f8cf4e972604f55e601ca88c441a5f5dff635a472",
+      "ws_stats": {
+        "cache_ttl": "5m",
+        "evicted_messages": 2,
+        "model": "claude-sonnet-4-6",
+        "provider": "anthropic",
+        "reason": "evict 2 clean body/bodies (9,025 tokens)",
+        "resident_after": 140,
+        "resident_before": 9046,
+        "saved_tokens": 9025,
+        "tail_tokens": 21
+      }
+    },
+    "chat_chunk::both": {
+      "dd_stats": null,
+      "len": 5902,
+      "len_after_ws": 5902,
+      "len_raw": 5902,
+      "sha256": "42bf9e3c056257902b6e930eab6587239a7449ef49f7e78f0a62fec9c7849f1e",
+      "ws_stats": null
+    },
+    "chat_chunk::dedup_chunks": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 1489,
+        "est_tokens_saved": 372
+      },
+      "len": 4389,
+      "len_after_ws": 5902,
+      "len_raw": 5902,
+      "sha256": "4dda3a0c5e722608a10a992e27acd38647917dc19f7b942efd6125253de452df",
+      "ws_stats": null
+    },
+    "chat_chunk::dedup_media": {
+      "dd_stats": null,
+      "len": 5902,
+      "len_after_ws": 5902,
+      "len_raw": 5902,
+      "sha256": "42bf9e3c056257902b6e930eab6587239a7449ef49f7e78f0a62fec9c7849f1e",
+      "ws_stats": null
+    },
+    "chat_chunk::dedup_norm": {
+      "dd_stats": null,
+      "len": 5902,
+      "len_after_ws": 5902,
+      "len_raw": 5902,
+      "sha256": "42bf9e3c056257902b6e930eab6587239a7449ef49f7e78f0a62fec9c7849f1e",
+      "ws_stats": null
+    },
+    "chat_chunk::dedup_only": {
+      "dd_stats": null,
+      "len": 5902,
+      "len_after_ws": 5902,
+      "len_raw": 5902,
+      "sha256": "42bf9e3c056257902b6e930eab6587239a7449ef49f7e78f0a62fec9c7849f1e",
+      "ws_stats": null
+    },
+    "chat_chunk::ws_only": {
+      "dd_stats": null,
+      "len": 5902,
+      "len_after_ws": 5902,
+      "len_raw": 5902,
+      "sha256": "42bf9e3c056257902b6e930eab6587239a7449ef49f7e78f0a62fec9c7849f1e",
+      "ws_stats": null
+    },
+    "chat_dup_tool::both": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33499,
+      "len_after_ws": 66342,
+      "len_raw": 66342,
+      "sha256": "bc99125ef7bd8ff6478d639652623afd55237f5e69748e5e345018119f7b7cf6",
+      "ws_stats": null
+    },
+    "chat_dup_tool::dedup_chunks": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33499,
+      "len_after_ws": 66342,
+      "len_raw": 66342,
+      "sha256": "bc99125ef7bd8ff6478d639652623afd55237f5e69748e5e345018119f7b7cf6",
+      "ws_stats": null
+    },
+    "chat_dup_tool::dedup_media": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33499,
+      "len_after_ws": 66342,
+      "len_raw": 66342,
+      "sha256": "bc99125ef7bd8ff6478d639652623afd55237f5e69748e5e345018119f7b7cf6",
+      "ws_stats": null
+    },
+    "chat_dup_tool::dedup_norm": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30818,
+        "est_tokens_saved": 7704
+      },
+      "len": 33524,
+      "len_after_ws": 66342,
+      "len_raw": 66342,
+      "sha256": "e6031f8e01698db878ea6c35ee45a9c5056d47c7d569079fc6850d3c32ab5db6",
+      "ws_stats": null
+    },
+    "chat_dup_tool::dedup_only": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 30843,
+        "est_tokens_saved": 7710
+      },
+      "len": 33499,
+      "len_after_ws": 66342,
+      "len_raw": 66342,
+      "sha256": "bc99125ef7bd8ff6478d639652623afd55237f5e69748e5e345018119f7b7cf6",
+      "ws_stats": null
+    },
+    "chat_dup_tool::ws_only": {
+      "dd_stats": null,
+      "len": 66342,
+      "len_after_ws": 66342,
+      "len_raw": 66342,
+      "sha256": "8a63def00be82fb46493ead96adaec39681912f5d40818d9f475c3eb6335c4ec",
+      "ws_stats": null
+    },
+    "chat_image_dup::both": {
+      "dd_stats": null,
+      "len": 3795,
+      "len_after_ws": 3795,
+      "len_raw": 3795,
+      "sha256": "528cb7aea04d848aa90dd0dac0d34f0456557bed20a3fddba905188711498b80",
+      "ws_stats": null
+    },
+    "chat_image_dup::dedup_chunks": {
+      "dd_stats": null,
+      "len": 3795,
+      "len_after_ws": 3795,
+      "len_raw": 3795,
+      "sha256": "528cb7aea04d848aa90dd0dac0d34f0456557bed20a3fddba905188711498b80",
+      "ws_stats": null
+    },
+    "chat_image_dup::dedup_media": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 1482,
+        "est_tokens_saved": 370
+      },
+      "len": 2294,
+      "len_after_ws": 3795,
+      "len_raw": 3795,
+      "sha256": "9f8439de46fa14687ba1fbf55dfa24a7746cd142f2eb705b85489fb4ec136294",
+      "ws_stats": null
+    },
+    "chat_image_dup::dedup_norm": {
+      "dd_stats": null,
+      "len": 3795,
+      "len_after_ws": 3795,
+      "len_raw": 3795,
+      "sha256": "528cb7aea04d848aa90dd0dac0d34f0456557bed20a3fddba905188711498b80",
+      "ws_stats": null
+    },
+    "chat_image_dup::dedup_only": {
+      "dd_stats": null,
+      "len": 3795,
+      "len_after_ws": 3795,
+      "len_raw": 3795,
+      "sha256": "528cb7aea04d848aa90dd0dac0d34f0456557bed20a3fddba905188711498b80",
+      "ws_stats": null
+    },
+    "chat_image_dup::ws_only": {
+      "dd_stats": null,
+      "len": 3795,
+      "len_after_ws": 3795,
+      "len_raw": 3795,
+      "sha256": "528cb7aea04d848aa90dd0dac0d34f0456557bed20a3fddba905188711498b80",
+      "ws_stats": null
+    },
+    "chat_min_chars::both": {
+      "dd_stats": null,
+      "len": 269,
+      "len_after_ws": 269,
+      "len_raw": 269,
+      "sha256": "63f76e7d6812f0165d65ef29aa7d13c324af5de6d120bedf6467ce95722fc7cd",
+      "ws_stats": null
+    },
+    "chat_min_chars::dedup_chunks": {
+      "dd_stats": null,
+      "len": 269,
+      "len_after_ws": 269,
+      "len_raw": 269,
+      "sha256": "63f76e7d6812f0165d65ef29aa7d13c324af5de6d120bedf6467ce95722fc7cd",
+      "ws_stats": null
+    },
+    "chat_min_chars::dedup_media": {
+      "dd_stats": null,
+      "len": 269,
+      "len_after_ws": 269,
+      "len_raw": 269,
+      "sha256": "63f76e7d6812f0165d65ef29aa7d13c324af5de6d120bedf6467ce95722fc7cd",
+      "ws_stats": null
+    },
+    "chat_min_chars::dedup_norm": {
+      "dd_stats": null,
+      "len": 269,
+      "len_after_ws": 269,
+      "len_raw": 269,
+      "sha256": "63f76e7d6812f0165d65ef29aa7d13c324af5de6d120bedf6467ce95722fc7cd",
+      "ws_stats": null
+    },
+    "chat_min_chars::dedup_only": {
+      "dd_stats": null,
+      "len": 269,
+      "len_after_ws": 269,
+      "len_raw": 269,
+      "sha256": "63f76e7d6812f0165d65ef29aa7d13c324af5de6d120bedf6467ce95722fc7cd",
+      "ws_stats": null
+    },
+    "chat_min_chars::ws_only": {
+      "dd_stats": null,
+      "len": 269,
+      "len_after_ws": 269,
+      "len_raw": 269,
+      "sha256": "63f76e7d6812f0165d65ef29aa7d13c324af5de6d120bedf6467ce95722fc7cd",
+      "ws_stats": null
+    },
+    "chat_no_dup::both": {
+      "dd_stats": null,
+      "len": 33259,
+      "len_after_ws": 33259,
+      "len_raw": 33259,
+      "sha256": "77b4ee3ad6ee16f551bf096fd61e4d2a6eaa1b17d0503fd38e554e1e24378d32",
+      "ws_stats": null
+    },
+    "chat_no_dup::dedup_chunks": {
+      "dd_stats": null,
+      "len": 33259,
+      "len_after_ws": 33259,
+      "len_raw": 33259,
+      "sha256": "77b4ee3ad6ee16f551bf096fd61e4d2a6eaa1b17d0503fd38e554e1e24378d32",
+      "ws_stats": null
+    },
+    "chat_no_dup::dedup_media": {
+      "dd_stats": null,
+      "len": 33259,
+      "len_after_ws": 33259,
+      "len_raw": 33259,
+      "sha256": "77b4ee3ad6ee16f551bf096fd61e4d2a6eaa1b17d0503fd38e554e1e24378d32",
+      "ws_stats": null
+    },
+    "chat_no_dup::dedup_norm": {
+      "dd_stats": null,
+      "len": 33259,
+      "len_after_ws": 33259,
+      "len_raw": 33259,
+      "sha256": "77b4ee3ad6ee16f551bf096fd61e4d2a6eaa1b17d0503fd38e554e1e24378d32",
+      "ws_stats": null
+    },
+    "chat_no_dup::dedup_only": {
+      "dd_stats": null,
+      "len": 33259,
+      "len_after_ws": 33259,
+      "len_raw": 33259,
+      "sha256": "77b4ee3ad6ee16f551bf096fd61e4d2a6eaa1b17d0503fd38e554e1e24378d32",
+      "ws_stats": null
+    },
+    "chat_no_dup::ws_only": {
+      "dd_stats": null,
+      "len": 33259,
+      "len_after_ws": 33259,
+      "len_raw": 33259,
+      "sha256": "77b4ee3ad6ee16f551bf096fd61e4d2a6eaa1b17d0503fd38e554e1e24378d32",
+      "ws_stats": null
+    },
+    "chat_normalized::both": {
+      "dd_stats": null,
+      "len": 2820,
+      "len_after_ws": 2820,
+      "len_raw": 2820,
+      "sha256": "6858872368bcbcb527b6e1f09105bf65c9d5e1a67589ca839d70b5e9f4f8f900",
+      "ws_stats": null
+    },
+    "chat_normalized::dedup_chunks": {
+      "dd_stats": null,
+      "len": 2820,
+      "len_after_ws": 2820,
+      "len_raw": 2820,
+      "sha256": "6858872368bcbcb527b6e1f09105bf65c9d5e1a67589ca839d70b5e9f4f8f900",
+      "ws_stats": null
+    },
+    "chat_normalized::dedup_media": {
+      "dd_stats": null,
+      "len": 2820,
+      "len_after_ws": 2820,
+      "len_raw": 2820,
+      "sha256": "6858872368bcbcb527b6e1f09105bf65c9d5e1a67589ca839d70b5e9f4f8f900",
+      "ws_stats": null
+    },
+    "chat_normalized::dedup_norm": {
+      "dd_stats": {
+        "blocks": 1,
+        "chars_saved": 962,
+        "est_tokens_saved": 240
+      },
+      "len": 1797,
+      "len_after_ws": 2820,
+      "len_raw": 2820,
+      "sha256": "6602a356c1f6387d824e369c39f0797da0d68bf9751480d833563fc86f80652e",
+      "ws_stats": null
+    },
+    "chat_normalized::dedup_only": {
+      "dd_stats": null,
+      "len": 2820,
+      "len_after_ws": 2820,
+      "len_raw": 2820,
+      "sha256": "6858872368bcbcb527b6e1f09105bf65c9d5e1a67589ca839d70b5e9f4f8f900",
+      "ws_stats": null
+    },
+    "chat_normalized::ws_only": {
+      "dd_stats": null,
+      "len": 2820,
+      "len_after_ws": 2820,
+      "len_raw": 2820,
+      "sha256": "6858872368bcbcb527b6e1f09105bf65c9d5e1a67589ca839d70b5e9f4f8f900",
+      "ws_stats": null
+    },
+    "chat_stream_dup::both": {
+      "dd_stats": null,
+      "len": 66263,
+      "len_after_ws": 66263,
+      "len_raw": 66263,
+      "sha256": "aa8d11e9235df461e2669d18e1fc7d347c90b2a53d9655bbcc984e97187acb08",
+      "ws_stats": null
+    },
+    "chat_stream_dup::dedup_chunks": {
+      "dd_stats": null,
+      "len": 66263,
+      "len_after_ws": 66263,
+      "len_raw": 66263,
+      "sha256": "aa8d11e9235df461e2669d18e1fc7d347c90b2a53d9655bbcc984e97187acb08",
+      "ws_stats": null
+    },
+    "chat_stream_dup::dedup_media": {
+      "dd_stats": null,
+      "len": 66263,
+      "len_after_ws": 66263,
+      "len_raw": 66263,
+      "sha256": "aa8d11e9235df461e2669d18e1fc7d347c90b2a53d9655bbcc984e97187acb08",
+      "ws_stats": null
+    },
+    "chat_stream_dup::dedup_norm": {
+      "dd_stats": null,
+      "len": 66263,
+      "len_after_ws": 66263,
+      "len_raw": 66263,
+      "sha256": "aa8d11e9235df461e2669d18e1fc7d347c90b2a53d9655bbcc984e97187acb08",
+      "ws_stats": null
+    },
+    "chat_stream_dup::dedup_only": {
+      "dd_stats": null,
+      "len": 66263,
+      "len_after_ws": 66263,
+      "len_raw": 66263,
+      "sha256": "aa8d11e9235df461e2669d18e1fc7d347c90b2a53d9655bbcc984e97187acb08",
+      "ws_stats": null
+    },
+    "chat_stream_dup::ws_only": {
+      "dd_stats": null,
+      "len": 66263,
+      "len_after_ws": 66263,
+      "len_raw": 66263,
+      "sha256": "aa8d11e9235df461e2669d18e1fc7d347c90b2a53d9655bbcc984e97187acb08",
+      "ws_stats": null
+    },
+    "chat_tool_input::both": {
+      "dd_stats": null,
+      "len": 1369,
+      "len_after_ws": 1369,
+      "len_raw": 42159,
+      "sha256": "f0fbc9a87cb372ac5f34d56326347b5ceccb753b8930daef1af84d8ba3e819db",
+      "ws_stats": {
+        "evicted_messages": 3,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 3 clean body/bodies (9,195 tokens)",
+        "resident_after": 243,
+        "resident_before": 9865,
+        "saved_tokens": 9195,
+        "tail_tokens": 668
+      }
+    },
+    "chat_tool_input::dedup_chunks": {
+      "dd_stats": null,
+      "len": 42159,
+      "len_after_ws": 42159,
+      "len_raw": 42159,
+      "sha256": "80c663e0e9c0214a93b191811ee262a52b7377051a14141e52cc6cb314111721",
+      "ws_stats": null
+    },
+    "chat_tool_input::dedup_media": {
+      "dd_stats": null,
+      "len": 42159,
+      "len_after_ws": 42159,
+      "len_raw": 42159,
+      "sha256": "80c663e0e9c0214a93b191811ee262a52b7377051a14141e52cc6cb314111721",
+      "ws_stats": null
+    },
+    "chat_tool_input::dedup_norm": {
+      "dd_stats": null,
+      "len": 42159,
+      "len_after_ws": 42159,
+      "len_raw": 42159,
+      "sha256": "80c663e0e9c0214a93b191811ee262a52b7377051a14141e52cc6cb314111721",
+      "ws_stats": null
+    },
+    "chat_tool_input::dedup_only": {
+      "dd_stats": null,
+      "len": 42159,
+      "len_after_ws": 42159,
+      "len_raw": 42159,
+      "sha256": "80c663e0e9c0214a93b191811ee262a52b7377051a14141e52cc6cb314111721",
+      "ws_stats": null
+    },
+    "chat_tool_input::ws_only": {
+      "dd_stats": null,
+      "len": 1375,
+      "len_after_ws": 1375,
+      "len_raw": 42159,
+      "sha256": "4c26fffde0d24eeca6d4e41da15d07cd89a509081233dcf989aeb3af3d5ded4b",
+      "ws_stats": {
+        "evicted_messages": 3,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 3 clean body/bodies (9,195 tokens)",
+        "resident_after": 245,
+        "resident_before": 9865,
+        "saved_tokens": 9195,
+        "tail_tokens": 668
+      }
+    },
+    "hermes_mixed::both": {
+      "dd_stats": null,
+      "len": 1411,
+      "len_after_ws": 1411,
+      "len_raw": 10441,
+      "sha256": "0c62372e1e3f5b7e7dd53cd192288c08cd4c06d350b3c9c380efa096b2e12f01",
+      "ws_stats": {
+        "evicted_messages": 3,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 3 clean body/bodies (2,252 tokens)",
+        "resident_after": 249,
+        "resident_before": 2430,
+        "saved_tokens": 2252,
+        "tail_tokens": 173
+      }
+    },
+    "hermes_mixed::dedup_chunks": {
+      "dd_stats": null,
+      "len": 10441,
+      "len_after_ws": 10441,
+      "len_raw": 10441,
+      "sha256": "cdaebfb664756991af041b8237d20e6c1a7d6a52faf380d38439ec3f9827683d",
+      "ws_stats": null
+    },
+    "hermes_mixed::dedup_media": {
+      "dd_stats": null,
+      "len": 10441,
+      "len_after_ws": 10441,
+      "len_raw": 10441,
+      "sha256": "cdaebfb664756991af041b8237d20e6c1a7d6a52faf380d38439ec3f9827683d",
+      "ws_stats": null
+    },
+    "hermes_mixed::dedup_norm": {
+      "dd_stats": null,
+      "len": 10441,
+      "len_after_ws": 10441,
+      "len_raw": 10441,
+      "sha256": "cdaebfb664756991af041b8237d20e6c1a7d6a52faf380d38439ec3f9827683d",
+      "ws_stats": null
+    },
+    "hermes_mixed::dedup_only": {
+      "dd_stats": null,
+      "len": 10441,
+      "len_after_ws": 10441,
+      "len_raw": 10441,
+      "sha256": "cdaebfb664756991af041b8237d20e6c1a7d6a52faf380d38439ec3f9827683d",
+      "ws_stats": null
+    },
+    "hermes_mixed::ws_only": {
+      "dd_stats": null,
+      "len": 1417,
+      "len_after_ws": 1417,
+      "len_raw": 10441,
+      "sha256": "6724f09ad3ae1309318332dc599187ebf9fb70a0ebf8f1bc004342c01374de45",
+      "ws_stats": {
+        "evicted_messages": 3,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 3 clean body/bodies (2,252 tokens)",
+        "resident_after": 251,
+        "resident_before": 2430,
+        "saved_tokens": 2252,
+        "tail_tokens": 173
+      }
+    },
+    "ws_below_trigger::both": {
+      "dd_stats": null,
+      "len": 108,
+      "len_after_ws": 108,
+      "len_raw": 108,
+      "sha256": "8dca762837290071c555fd1b92b3d72d3e184bbf3da158cee57674ba6ba835f9",
+      "ws_stats": null
+    },
+    "ws_below_trigger::dedup_chunks": {
+      "dd_stats": null,
+      "len": 108,
+      "len_after_ws": 108,
+      "len_raw": 108,
+      "sha256": "8dca762837290071c555fd1b92b3d72d3e184bbf3da158cee57674ba6ba835f9",
+      "ws_stats": null
+    },
+    "ws_below_trigger::dedup_media": {
+      "dd_stats": null,
+      "len": 108,
+      "len_after_ws": 108,
+      "len_raw": 108,
+      "sha256": "8dca762837290071c555fd1b92b3d72d3e184bbf3da158cee57674ba6ba835f9",
+      "ws_stats": null
+    },
+    "ws_below_trigger::dedup_norm": {
+      "dd_stats": null,
+      "len": 108,
+      "len_after_ws": 108,
+      "len_raw": 108,
+      "sha256": "8dca762837290071c555fd1b92b3d72d3e184bbf3da158cee57674ba6ba835f9",
+      "ws_stats": null
+    },
+    "ws_below_trigger::dedup_only": {
+      "dd_stats": null,
+      "len": 108,
+      "len_after_ws": 108,
+      "len_raw": 108,
+      "sha256": "8dca762837290071c555fd1b92b3d72d3e184bbf3da158cee57674ba6ba835f9",
+      "ws_stats": null
+    },
+    "ws_below_trigger::ws_only": {
+      "dd_stats": null,
+      "len": 108,
+      "len_after_ws": 108,
+      "len_raw": 108,
+      "sha256": "8dca762837290071c555fd1b92b3d72d3e184bbf3da158cee57674ba6ba835f9",
+      "ws_stats": null
+    },
+    "ws_ephemeral::both": {
+      "dd_stats": null,
+      "len": 797,
+      "len_after_ws": 797,
+      "len_raw": 11739,
+      "sha256": "0b58bf8e35a4b328f991c223eea119363661fcb4545d84180ac6c4ad4019197a",
+      "ws_stats": {
+        "evicted_messages": 2,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 2 clean body/bodies (2,550 tokens)",
+        "resident_after": 128,
+        "resident_before": 2712,
+        "saved_tokens": 2550,
+        "tail_tokens": 160
+      }
+    },
+    "ws_ephemeral::dedup_chunks": {
+      "dd_stats": null,
+      "len": 11739,
+      "len_after_ws": 11739,
+      "len_raw": 11739,
+      "sha256": "db7c1a543b92e1c52f97687f320f5fbda38b581776d631d13371be727bbb24ba",
+      "ws_stats": null
+    },
+    "ws_ephemeral::dedup_media": {
+      "dd_stats": null,
+      "len": 11739,
+      "len_after_ws": 11739,
+      "len_raw": 11739,
+      "sha256": "db7c1a543b92e1c52f97687f320f5fbda38b581776d631d13371be727bbb24ba",
+      "ws_stats": null
+    },
+    "ws_ephemeral::dedup_norm": {
+      "dd_stats": null,
+      "len": 11739,
+      "len_after_ws": 11739,
+      "len_raw": 11739,
+      "sha256": "db7c1a543b92e1c52f97687f320f5fbda38b581776d631d13371be727bbb24ba",
+      "ws_stats": null
+    },
+    "ws_ephemeral::dedup_only": {
+      "dd_stats": null,
+      "len": 11739,
+      "len_after_ws": 11739,
+      "len_raw": 11739,
+      "sha256": "db7c1a543b92e1c52f97687f320f5fbda38b581776d631d13371be727bbb24ba",
+      "ws_stats": null
+    },
+    "ws_ephemeral::ws_only": {
+      "dd_stats": null,
+      "len": 803,
+      "len_after_ws": 803,
+      "len_raw": 11739,
+      "sha256": "3e223b6774374850135bd4daec4ccb40d5022783f11c43a529d20bab5d1b3907",
+      "ws_stats": {
+        "evicted_messages": 2,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 2 clean body/bodies (2,550 tokens)",
+        "resident_after": 130,
+        "resident_before": 2712,
+        "saved_tokens": 2550,
+        "tail_tokens": 160
+      }
+    },
+    "ws_superseded_file::both": {
+      "dd_stats": null,
+      "len": 1502,
+      "len_after_ws": 1502,
+      "len_raw": 105992,
+      "sha256": "e8055788d070506f2359aa57d0b9fc4c8335a0143ce6395ea9f37941fd7d41e3",
+      "ws_stats": {
+        "evicted_messages": 3,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 3 clean body/bodies (23,250 tokens)",
+        "resident_after": 228,
+        "resident_before": 24849,
+        "saved_tokens": 23250,
+        "tail_tokens": 1569
+      }
+    },
+    "ws_superseded_file::dedup_chunks": {
+      "dd_stats": null,
+      "len": 105992,
+      "len_after_ws": 105992,
+      "len_raw": 105992,
+      "sha256": "c1900ec6594cbdb8ac34dc1b3191890b48572e3312922e5729dd60e14bb4a91d",
+      "ws_stats": null
+    },
+    "ws_superseded_file::dedup_media": {
+      "dd_stats": null,
+      "len": 105992,
+      "len_after_ws": 105992,
+      "len_raw": 105992,
+      "sha256": "c1900ec6594cbdb8ac34dc1b3191890b48572e3312922e5729dd60e14bb4a91d",
+      "ws_stats": null
+    },
+    "ws_superseded_file::dedup_norm": {
+      "dd_stats": null,
+      "len": 105992,
+      "len_after_ws": 105992,
+      "len_raw": 105992,
+      "sha256": "c1900ec6594cbdb8ac34dc1b3191890b48572e3312922e5729dd60e14bb4a91d",
+      "ws_stats": null
+    },
+    "ws_superseded_file::dedup_only": {
+      "dd_stats": null,
+      "len": 105992,
+      "len_after_ws": 105992,
+      "len_raw": 105992,
+      "sha256": "c1900ec6594cbdb8ac34dc1b3191890b48572e3312922e5729dd60e14bb4a91d",
+      "ws_stats": null
+    },
+    "ws_superseded_file::ws_only": {
+      "dd_stats": null,
+      "len": 1502,
+      "len_after_ws": 1502,
+      "len_raw": 105992,
+      "sha256": "e8055788d070506f2359aa57d0b9fc4c8335a0143ce6395ea9f37941fd7d41e3",
+      "ws_stats": {
+        "evicted_messages": 3,
+        "model": "test-model",
+        "provider": "openai",
+        "reason": "evict 3 clean body/bodies (23,250 tokens)",
+        "resident_after": 228,
+        "resident_before": 24849,
+        "saved_tokens": 23250,
+        "tail_tokens": 1569
+      }
+    }
+  }
+}
