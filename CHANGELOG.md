@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- **Docker health checks never passed.** `Dockerfile` and `docker-compose.yml` wrote raw JSON (`{"action": "ping"}`) to the daemon socket, but the IPC protocol is length-prefixed JSON keyed by `cmd`, so the daemon reset the connection. They now ping through `toolrecall.transport.TransportClient`. Not verified in a container (no Docker daemon in the dev environment); the replacement command was checked against a live daemon socket. `DOCKER.md` also documented a `:8569/health` probe, which the proxy's SSRF allowlist refuses.
+- **The Go client `tr` shadowed coreutils `tr(1)`.** Installed as `/usr/local/bin/tr`, it broke every `tr a-z A-Z` in shell scripts. Arguments that are not one of its subcommands are now handed to the next `tr` on `PATH`.
+- **Odysseus `install_agent_cache()` / `install_mcp_cache()` logged "cache installed" but patched nothing.** Three docs presented them as the way to enable caching. They now emit a `RuntimeWarning`, and the docs point to the `@cached_tool` decorators and the MCP bridge, which do work.
 - **`toolrecall top` no longer imports the forward proxy** (`tests/test_architecture_boundaries.py` failed on `main`). The Anthropic-lane accounting moved to `toolrecall/telemetry/usage_lane.py`, a read-only module that `extras/tui_top.py`, `toolrecall status` and the proxy share. `proxy.usage.anthropic_lane` stays as a wrapper. Side effect fixed: opening the dashboard no longer creates `~/.toolrecall/proxy_usage.csv`, which importing `proxy.usage` did.
 - **`test_working_set_replay_determinism` read the developer's real config.** With `working_set_anthropic = true` in `~/.config/toolrecall/toolrecall.toml`, the "Anthropic is opt-in" test failed on that machine only. It now pins the setting.
 - **Remote doc sources accept only `http(s)` URLs.** `urlopen` also reads `file://` and `ftp://`; such an entry in `[[sources.remote]]` is now marked invalid instead of fetched.
@@ -16,6 +19,14 @@
 - **Shim drift detection ignored the whole `config/` package** (`toolrecall/extras/venvs.py`). The content fingerprint that decides whether a venv runs current shim code still listed `config.py`, which had become the `config/` package. The file hashed as `<missing>` on both sides, so a venv with outdated config code (`load_config` runs in every shimmed process) reported ✅ in sync. A manifest entry ending in `/` now covers every `.py` file in that subpackage, including modules added later. A new test fails if a manifest entry does not exist in the package.
 
 ### Documentation
+- **Older docs re-checked against the code.**
+  - `DOCKER.md`: health check; network-daemon example (inside a container the listener needs `0.0.0.0` + `allow_public`; publish on a private host address).
+  - `NORMALIZER.md`: introduced in 0.8.7, not "0.9.0"; list sorting and its switch documented; script cache is not normalised.
+  - `RESILIENCE.md`: coalescing is wired into the terminal path only.
+  - `KNOWLEDGE_DB.md`: there is no HTTP endpoint; adds the remote-sources, Claude/Antigravity indexing and compaction sections.
+  - `herdr.md`: `toolrecall daemon start` replaced by `toolrecall setup`; Context Tracker has 5 tools.
+  - `LIBSQL_COMPARISON.md`: real dependency pins and default file name.
+  - `HOW_IT_WORKS.md`: invalidation rules, and `shim --install --venv`.
 - **Module docstrings for 40 modules that had one line.** Every module of 60+ lines now says what it does, its entry points and its invariants: the proxy package (request pipeline order, Working Set policy, canonicalization profiles, prefix telemetry), the caching domains, telemetry, engine, daemon handlers, config mixins (which sections each owns), the CLI modules (which commands each defines) and the package `__init__`s (the layering the boundary tests enforce).
 - **`CONFIG_REFERENCE.md` had the config-file priority backwards.** Files are merged in the order `./toolrecall.toml` → `~/.config/…` → `/etc/…` → `$TOOLRECALL_CONFIG`, and a later file wins. So `/etc` overrides your user file, and both override a project-local file. The reference claimed the opposite. Only the docs changed.
 - **README rewritten: 665 → 212 lines.** It now has a pitch, an "Is it for you?" table with one honest number per agent type, a three-path quickstart, one feature table with defaults and links, six headline results with their scope, everyday commands, a minimal config, and links. Numbers repeat nowhere; manuals, caveats, the full CLI list and the full config sample moved to the pages above. `README-pypi.md` was regenerated.

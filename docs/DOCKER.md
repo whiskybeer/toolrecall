@@ -30,14 +30,19 @@ PROJECTS_DIR=/home/user/projects docker compose up -d daemon
 
 ### Shared Team Daemon (A6 — network mode)
 
-Expose the daemon's cache to the team over TCP with HMAC auth (see
-SECURITY.md §9). Add to `docker-compose.yml`:
+Expose the daemon's cache to the team over TCP with HMAC auth. Read
+[Shared Network Daemon](NETWORK_DAEMON.md) first. Add to `docker-compose.yml`:
 
 ```yaml
   daemon:
     image: toolrecall:daemon
     environment:
       TOOLRECALL_NETWORK_ENABLED: "true"
+      # Inside a container the listener must bind all interfaces, which the
+      # bind guard treats as public — so it needs allow_public. Restrict who
+      # can reach it on the HOST side instead (the ports line below).
+      TOOLRECALL_NETWORK_BIND: "0.0.0.0"
+      TOOLRECALL_NETWORK_ALLOW_PUBLIC: "true"
       # Generate once: openssl rand -hex 32 — share with team members
       TOOLRECALL_NETWORK_TOKEN: "${TOOLRECALL_NETWORK_TOKEN:?set in .env}"
       # TLS strongly recommended outside a private network:
@@ -45,7 +50,7 @@ SECURITY.md §9). Add to `docker-compose.yml`:
       # TOOLRECALL_NETWORK_TLS_CERT: /certs/cert.pem
       # TOOLRECALL_NETWORK_TLS_KEY: /certs/key.pem
     ports:
-      - "8570:8570"
+      - "10.8.0.1:8570:8570"   # publish on a VPN / private host address, not 0.0.0.0
     volumes:
       - toolrecall_data:/data
 ```
@@ -59,8 +64,9 @@ export TOOLRECALL_NETWORK_TLS=true                      # if enabled server-side
 export TOOLRECALL_NETWORK_TLS_CA=/path/to/daemon-cert.pem   # pin the cert
 ```
 
-Remote callers are default-deny — scope each token-id via
-`[network.clients]` (see README §Configuration) or they can read nothing.
+Remote callers are default-deny — give each member a
+`[network.clients."<id>"]` entry with its own token and `allowed_paths`
+(mount a `toolrecall.toml` into the container), or they can read nothing.
 **Cache semantics across machines:** file-read hits are only correct on a
 shared filesystem or identical checkouts (docs/ARCHITECTURE.md §3.3);
 API-proxy/MCP entries share cleanly.
@@ -230,34 +236,23 @@ enabled = false  # Hermes memory doesn't exist inside the container
 
 ---
 
-## Deployment Examples
-
 ## Health Check
 
-```bash
-# Via UDS (inside container)
-python3 -c "
-import os, socket, json
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(3)
-s.connect(os.environ['TOOLRECALL_UDS_PATH'])
-s.sendall(json.dumps({'action': 'ping'}).encode())
-print(s.recv(4096).decode())
-s.close()
-"
-# → {"status": "pong"}
+The images' `HEALTHCHECK` (and the compose `healthcheck`) send a framed
+`ping` through ToolRecall's own client, which finds the socket via
+`TOOLRECALL_UDS_PATH` (`/data/tc.sock`):
 
-# Via UDS inside the container (the proxy port is SSRF-guarded — do NOT curl :8569/health)
-docker compose exec daemon python3 -c "
-import socket
-s = socket.socket(socket.AF_UNIX)
-s.connect('/root/.toolrecall/toolrecall.sock')
-s.sendall(b'{\"cmd\": \"ping\"}')
-print(s.recv(4096).decode())
-s.close()
-"
-# → {"status": "pong"}
+```bash
+docker compose exec daemon python3 -c \
+  "from toolrecall.transport import TransportClient as C; print(C().send({'cmd': 'ping'})['pong'])"
+# → True
 ```
+
+The IPC protocol is length-prefixed JSON, so writing raw JSON to the socket
+does not work. Do not probe `:8569/health` either: 8569 is the forward proxy,
+and unknown paths are refused by its SSRF allowlist. For a full report run
+`docker compose exec daemon toolrecall healthcheck` (slower: it also probes
+shims).
 
 ## Building Without Docker Compose
 

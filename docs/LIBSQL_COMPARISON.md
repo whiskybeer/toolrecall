@@ -12,7 +12,7 @@
 | **Cloud sync** | No | Embedded replica sync (via libsql-experimental) | **Turso Cloud sync** via pyturso (`push()`/`pull()`) |
 | **Local sqld** | N/A | N/A | Not yet supported (protocol version mismatch) |
 | **Requires sync config** | N/A | No (works locally) | **Yes** — raises error without sync_url + token |
-| **Maturity** | 30+ years, battle-tested | Pre-1.0 | 0.7.0 (matches Turso Cloud API)
+| **Pinned** | stdlib | `libsql-experimental>=0.0.55,<0.1` (pre-1.0) | `pyturso>=0.1` |
 
 ## When to use which
 
@@ -45,7 +45,7 @@ Since sync is asynchronous background, local reads are always fast:
 | Operation | Latency | Blocking? |
 |---|---|---|
 | Local cache read (hit) | ~0.6ms | No |
-| Local cache read (miss → disk) | ~1.5s | Yes (normal) |
+| Local cache read (miss → disk) | disk read + store (milliseconds) | Yes (normal) |
 | Sync push (background) | ~50-500ms | No — async thread |
 | Sync pull (background) | ~50-500ms | No — async thread |
 | Remote query (future) | ~10-50ms | Opt-in only |
@@ -116,7 +116,7 @@ Set the backend in `config.toml`:
 ```toml
 [storage]
 backend = "libsql"  # or "sqlite" (default), or "libsql-sync" (sync via pyturso)
-# libsql_db = "~/.toolrecall/cache.db"
+# libsql_db = "~/.toolrecall/cache-libsql.db"   # default: next to cache_db, separate file
 
 # Sync to Turso Cloud (optional, OFF by default — see security note above)
 # sync_enabled = false  # master switch: must be explicitly true for sync to run
@@ -130,7 +130,7 @@ Or via environment variables:
 
 ```bash
 export TOOLRECALL_STORAGE_BACKEND=libsql       # or libsql-sync
-export TOOLRECALL_LIBSQL_DB_PATH=~/.toolrecall/cache.db
+export TOOLRECALL_LIBSQL_DB_PATH=~/.toolrecall/cache-libsql.db   # keep it separate from the sqlite cache.db
 export TOOLRECALL_SYNC_ENABLED=true   # required — sync is opt-in
 export TOOLRECALL_SYNC_URL=libsql://my-db.turso.io
 export TOOLRECALL_SYNC_TOKEN=...
@@ -139,4 +139,4 @@ export TOOLRECALL_SYNC_INTERVAL=60
 
 ## Schema compatibility
 
-Both backends share the same SQL schema. The `embedding BLOB` column on `file_cache` and `terminal_cache` is automatically added by the migration in `_init()` regardless of backend choice — it is a *reserved* column for future vector search. **No ToolRecall code currently writes or queries embeddings** — semantic lookup is not implemented yet.
+Both backends share the same SQL schema. The `embedding BLOB` column on `file_cache` and `terminal_cache` is added by the schema migration in `toolrecall/_db.py` regardless of backend choice — it is a *reserved* column for future vector search. **No ToolRecall code currently writes or queries embeddings** — semantic lookup is not implemented yet.

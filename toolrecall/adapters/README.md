@@ -15,7 +15,7 @@ ToolRecall adapters bridge ToolRecall's SQLite-backed cache into popular agent d
 | **LangChain / LangGraph** | ✅ `cached_tool` (LangChain `BaseTool` / LangGraph node functions) | ✅ `ToolRecallCache` BaseCache / `get_saver()` BaseCheckpointSaver | `pip install langchain-core` / `toolrecall[langgraph]` |
 | **Langfuse** | ✅ `@cached_tool` decorator (verdicts in span metadata) | — (tool layer; LLM calls stay with your provider) | `pip install toolrecall` (langfuse = app's own dep) |
 | **herdr** | ✅ `tr` binary + MCP bridge | — (shell-level) | Build `tr`, `toolrecall mcp` |
-| **Odysseus** | ✅ `install_agent_cache()` + `install_mcp_cache()` | ✅ Forward proxy (auto) | `pip install toolrecall` |
+| **Odysseus** | ✅ `@cached_tool` / `@cached_async_tool` | ✅ Forward proxy (auto) | `pip install toolrecall` |
 | **LiteLLM Proxy** | ✅ `async_pre_call_hook` dedup | — (gateway-level) | `pip install toolrecall` (+ LiteLLM) |
 | **Warp** | ❌ N/A (Rust) | ✅ `tr-warp-edge` public endpoint | `pip install toolrecall` + tunnel |
 | **OpenEvolve** | ✅ evaluator memo (work ledger) | — (evaluator-side, not a gateway) | `pip install toolrecall` + `TOOLRECALL_OPENEVOLVE_MEMO=1` |
@@ -132,43 +132,33 @@ The module is importable **without** `langchain_core` installed. Base class inhe
 
 ---
 
-## Odysseus — `install_agent_cache()` + `install_mcp_cache()`
+## Odysseus — `@cached_tool` / `@cached_async_tool`
 
-Agent tool and MCP server caching for the [Odysseus AI workspace](https://github.com/pewdiepie-archdaemon/odysseus).
+Tool caching for the [Odysseus AI workspace](https://github.com/pewdiepie-archdaemon/odysseus).
 
-Two integration points:
-
-### Agent Tool Cache
-
-```python
-from toolrecall.adapters.odysseus import install_agent_cache
-
-# Wrap tool_execution.py with transparent caching
-install_agent_cache()
-```
-
-Every tool block execution (shell, script, search, web_fetch, etc.) is cached by
-tool name + arguments hash. Repeat calls serve from cache — zero re-execution.
-
-### MCP Server Cache
+**What works:** the decorators below, and registering `toolrecall mcp` as an
+MCP server in Odysseus (its agents then get ToolRecall's cached tools).
+`install_agent_cache()` and `install_mcp_cache()` are placeholders: they patch
+nothing and emit a `RuntimeWarning`.
 
 ```python
-from toolrecall.adapters.odysseus import install_mcp_cache
+from toolrecall.adapters.odysseus import cached_tool, cached_async_tool
 
-# Wrap McpManager for cached MCP server results
-from src.mcp_manager import McpManager
+@cached_tool(ttl=300)
+def search_web(query: str) -> str:
+    return external_api_call(query)  # runs only on a cache miss
 
-mgr = McpManager()
-install_mcp_cache(mgr)
+@cached_async_tool(ttl=600)
+async def fetch_data(url: str) -> dict:
+    return await http_get(url)
 ```
 
-Built-in MCP servers (email, memory, rag, image_gen) return cached results for
-repeat calls with identical arguments.
+Results are cached per function name + arguments. Decorate read-only tools
+only: within the TTL a cached call is not executed again.
 
-- **Graceful bypass:** ToolRecall daemon not running → all calls pass through
+- **Graceful bypass:** ToolRecall daemon not running → the function runs normally
 - **Namespace:** `odysseus` — isolated from other adapters
-- **Async-safe:** `@cached_async_tool` decorator for async tool functions
-- **No new dependencies:** uses `toolrecall.cache` — already installed
+- **No new dependencies:** uses `toolrecall.cache`
 
 [Full docs →](../../docs/odysseus.md)
 

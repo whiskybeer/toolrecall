@@ -1,17 +1,18 @@
 # Cache Key Normalization
 
-> **Introduced in v0.9.0** — Opt-in feature. Enable via `[norm].enabled = true` in config or `TOOLRECALL_NORM_ENABLED=true` env var.
+> **Since v0.8.7** — opt-in. Enable with `[norm].enabled = true` or `TOOLRECALL_NORM_ENABLED=true`. Code: `toolrecall/normalizer.py`.
 
 ## What It Does
 
 ToolRecall normalizes tool call arguments **before** computing the cache key. This means semantically identical calls produce the same cache key — even when the agent rephrases, reorders, or adds noise to the arguments.
 
-**Three normalization rules:**
+**Normalization rules:**
 
 | Rule | Before | After | Effect |
 |------|--------|-------|--------|
 | **JSON key sorting** | `{"b":2,"a":1}` | `{"a":1,"b":2}` | Key order doesn't matter |
-| **Whitespace stripping** | `"  /tmp/file  "` | `"/tmp/file"` | Leading/trailing spaces ignored |
+| **Whitespace stripping** (`[norm].strip_strings`, default on) | `"  /tmp/file  "` | `"/tmp/file"` | Leading/trailing spaces ignored |
+| **List sorting** (`[norm].sort_lists`, default on) | `["-l","-a"]` | `["-a","-l"]` | Order of primitive lists ignored — turn off when argument order matters (`["src","dst"]`) |
 | **Noise key removal** | `{"path":"/tmp","session_id":"abc","timestamp":"..."}` | `{"path":"/tmp"}` | Non-semantic fields stripped |
 | **Command normalization** | `"  LS   -la  "` | `"ls -la"` | Command name lowercased, whitespace collapsed |
 
@@ -37,9 +38,9 @@ This means: **the second call hits the cache**, saving a full tool execution rou
 
 | Cache Type | Normalization Applied |
 |------------|----------------------|
-| **MCP cache** | ✅ JSON key sorting + whitespace stripping + noise key removal |
+| **MCP cache** | ✅ key sorting, list sorting, whitespace stripping, noise key removal |
 | **Terminal cache** | ✅ Command name lowercased, whitespace collapsed |
-| **Script cache** | ✅ Same as terminal (path + args) |
+| **Script cache** (`cached_run`) | ❌ Keyed by script path, mtime and TTL |
 | **File cache** | ❌ Uses mtime — no key normalization needed |
 
 ## When to Enable
@@ -83,6 +84,9 @@ Or during `toolrecall init` — the interactive setup prompts you with a detaile
 - **No data modification** — normalization only affects the cache key. The actual cached response is stored and returned as-is.
 
 ## Canonical Commands (`[norm].canonical_commands`)
+
+Independent of `[norm].enabled`: it applies to terminal keys whenever it is on
+(default off), and replaces the basic command normalization.
 
 `canonical_command()` extends `normalize_command()` with deeper syntactic
 canonicalization for terminal cache keys:

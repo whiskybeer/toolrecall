@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // ─── Protocol ────────────────────────────────────────────
@@ -300,8 +301,52 @@ func main() {
 		cmdHelp()
 
 	default:
+		// Installed as `tr`, this binary shadows coreutils tr(1) on PATH, and
+		// shell scripts (`tr a-z A-Z`, `tr -d '\n'`) would break. Anything that
+		// is not one of our subcommands is handed to the next `tr` on PATH.
+		if other := otherTr(os.Getenv("PATH"), selfPath()); other != "" {
+			err := syscall.Exec(other, append([]string{"tr"}, os.Args[1:]...), os.Environ())
+			fmt.Fprintf(os.Stderr, "tr: exec %s: %v\n", other, err)
+			os.Exit(1)
+		}
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", os.Args[1])
 		fmt.Fprintln(os.Stderr, "Run 'tr help' for usage")
 		os.Exit(1)
 	}
+}
+
+// selfPath is this executable's resolved path ("" when unknown).
+func selfPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		return real
+	}
+	return exe
+}
+
+// otherTr returns the first executable named "tr" on pathEnv that is not
+// self (compared after resolving symlinks), or "" when there is none.
+func otherTr(pathEnv, self string) string {
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, "tr")
+		st, err := os.Stat(cand)
+		if err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+			continue
+		}
+		real := cand
+		if r, err := filepath.EvalSymlinks(cand); err == nil {
+			real = r
+		}
+		if self != "" && real == self {
+			continue
+		}
+		return cand
+	}
+	return ""
 }

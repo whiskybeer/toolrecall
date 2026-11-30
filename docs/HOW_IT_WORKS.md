@@ -108,7 +108,7 @@ Every cache layer produces **byte-identical** results for identical inputs. This
 
 1. Content-addressable cache keys, all derived in `toolrecall/keys.py` (SHA-256 request keys, JCS-canonical MCP arguments, path-keyed file entries validated by mtime)
 2. No LLM in the caching loop (no AI makes cache-or-execute decisions)
-3. mtime-based invalidation (not heuristic expiry)
+3. Explicit invalidation rules: file entries are checked against mtime and size on every hit; terminal, MCP and API entries expire by configured TTL — no heuristic or model decides
 
 This property matters because:
 - Provider prefix caching (DeepSeek, Anthropic, OpenAI) requires byte-identical prefixes to apply discounts. Because ToolRecall strips clean file content deterministically, the remaining prefix (system prompt + instructions) stays stable across turns.
@@ -137,10 +137,10 @@ pipx install toolrecall
 toolrecall setup          # starts daemon, caches begin immediately
 toolrecall status         # check hit rates, cache sizes
 
-# Optional: install OS-level shim for Python agents
-toolrecall shim --install
+# Optional: OS-level shim for a Python agent — name the agent's venv
+toolrecall shim --install --venv ~/path/to/agent/venv
 ```
 
-The daemon starts automatically and survives terminal restarts. Connect any MCP-capable agent (Claude Code, Cursor, Cline, Hermes, opencode) via the MCP bridge.
+The daemon starts automatically and survives terminal restarts. Connect any MCP-capable agent (Claude Code, Cursor, Cline, Hermes, OpenCode) via the MCP bridge. Full setup: [Installation](INSTALL.md).
 
 For the Context Tracker, see [CONTEXT_TRACKER.md](CONTEXT_TRACKER.md) for the 5 MCP tools and agent integration pattern.

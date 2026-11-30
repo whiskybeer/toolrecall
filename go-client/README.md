@@ -28,6 +28,13 @@ go build -o /usr/local/bin/tr .
 
 The binary is statically linked. No runtime dependencies.
 
+**Name clash with coreutils `tr(1)`.** Installed as `tr` ahead of `/usr/bin`
+on `PATH`, this binary receives every `tr` call. Arguments that are not one of
+its subcommands (`read`, `cat`, `term`, `exec`, `write`, `status`, `ping`,
+`help`) are handed to the next `tr` on `PATH`, so `tr a-z A-Z` and
+`tr -d '\n'` behave as before. To avoid the overlap entirely, build it under
+another name: `go build -o /usr/local/bin/trc .`
+
 ## Usage
 
 ```bash

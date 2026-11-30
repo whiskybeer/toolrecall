@@ -29,7 +29,7 @@ VOLUME ["/data", "/projects"]
 
 # --- Health check ---
 HEALTHCHECK --interval=30s --timeout=5s --start-period=3s --retries=3 \
-  CMD python3 -c "import os,socket,json; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(os.environ.get('TOOLRECALL_UDS_PATH','/data/tc.sock')); s.sendall(json.dumps({'action':'ping'}).encode()); r=json.loads(s.recv(4096).decode()); s.close(); exit(0 if r.get('status')=='pong' else 1)"
+  CMD python3 -c "from toolrecall.transport import TransportClient as C; r=C().send({'cmd':'ping'}, timeout=3); raise SystemExit(0 if r.get('pong') else 1)"
 
 # ============================================================
 # Service: Daemon (cache + MCP multiplexer)

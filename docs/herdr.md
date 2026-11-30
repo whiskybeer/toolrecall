@@ -1,6 +1,6 @@
 # ToolRecall + herdr (Terminal Multiplexer)
 
-> **Date:** July 2026 · herdr v0.8+
+> **Written:** July 2026 for herdr v0.8+; reviewed against ToolRecall 0.8.28.
 > **Principle:** ToolRecall is agent-agnostic. Every agent in every herdr pane benefits — no per-pane config needed.
 
 ## Table of Contents
@@ -46,6 +46,13 @@ tr cat /etc/os-release      # Alias for read
 tr write /tmp/test.txt ...  # Write (invalidates cache)
 ```
 
+**`tr` shares its name with coreutils `tr(1)`.** Installed earlier on `PATH`
+(e.g. `/usr/local/bin`), it receives every `tr` call. Anything that is not
+one of its subcommands (`read`, `cat`, `term`, `exec`, `write`, `status`,
+`ping`, `help`) is passed to the next `tr` on `PATH`, so `tr a-z A-Z` and
+`tr -d '\n'` keep working. A script calling coreutils `tr` with one of those
+words as its first argument would reach ToolRecall instead.
+
 **Setup:**
 
 ```bash
@@ -56,8 +63,8 @@ go build -o /usr/local/bin/tr .
 # 2. Ensure tr is on PATH in all herdr panes
 # herdr typically inherits your shell PATH, so this is automatic
 
-# 3. Start the ToolRecall daemon (once)
-toolrecall daemon start
+# 3. Install ToolRecall's autostart service and start the daemon (once)
+toolrecall setup
 
 # Done. Every agent in every pane can now use tr.
 ```
@@ -80,7 +87,7 @@ ToolRecall's MCP bridge exposes cached `read_file`, `write_file`, `patch`, and `
 ```
 
 The MCP bridge also provides:
-- **Context Tracker** (4 tools — checkpoint-based dirty-file tracking)
+- **Context Tracker** (5 tools — checkpoint-based dirty-file tracking)
 - **Multiplexed access** to built-in MCP servers (time, github, fetch, sequential-thinking)
 
 For agents that support MCP discovery (Hermes, OpenCode), `toolrecall setup` writes this config automatically:
@@ -128,7 +135,7 @@ Both paths work together. Use `tr` for quick shell commands and MCP for full age
 | Problem | Likely Cause | Fix |
 |---------|-------------|-----|
 | `tr: command not found` | `tr` not on PATH | `go build -o /usr/local/bin/tr .` from `go-client/` |
-| Daemon not responding | Daemon not started | `toolrecall daemon start` |
+| Daemon not responding | Daemon not started | `toolrecall restart` (or `toolrecall setup` once) |
 | MCP tools not showing up | Agent MCP config not updated | `toolrecall setup` or manually add to agent config |
 | Agents in different panes don't share cache | They're running on different machines | All panes must be on the same machine (same daemon socket) |
 | `tr read` returns stale data | Write was done outside cache | Use `tr read --bypass file.py` for fresh read, or `tr write` instead of raw shell writes |

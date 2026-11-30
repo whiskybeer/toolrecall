@@ -12,7 +12,7 @@ services:
     restart: unless-stopped
     # Daemon uses UDS only — no HTTP port needed
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c \"import os,socket,json; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('/data/tc.sock'); s.sendall(json.dumps({'action':'ping'}).encode()); r=json.loads(s.recv(4096).decode()); exit(0 if r.get('status')=='pong' else 1)\""]
+      test: ["CMD", "python3", "-c", "from toolrecall.transport import TransportClient as C; r=C().send({'cmd':'ping'}, timeout=3); raise SystemExit(0 if r.get('pong') else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3

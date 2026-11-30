@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -35,5 +37,23 @@ func TestResolveSocketPath(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestOtherTrSkipsSelf(t *testing.T) {
+	dir1, dir2 := t.TempDir(), t.TempDir()
+	self := filepath.Join(dir1, "tr")
+	other := filepath.Join(dir2, "tr")
+	for _, p := range []string{self, other} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := dir1 + string(os.PathListSeparator) + dir2
+	if got := otherTr(path, self); got != other {
+		t.Fatalf("otherTr = %q, want %q", got, other)
+	}
+	if got := otherTr(dir1, self); got != "" {
+		t.Fatalf("only self on PATH: otherTr = %q, want empty", got)
 	}
 }

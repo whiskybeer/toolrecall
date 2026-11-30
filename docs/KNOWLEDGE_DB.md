@@ -52,11 +52,8 @@ mcp_toolrecall_docs_search(query="WAF", source="hermes-memory")
 mcp_toolrecall_docs_get_page(path="MEMORY.md#fea181d198f6", source="hermes-memory")
 ```
 
-### Via HTTP Proxy
-```
-GET /docs_search?query=WAF&source=hermes-memory
-GET /docs_get_page?path=MEMORY.md%23fea181d198f6&source=hermes-memory
-```
+There is no HTTP endpoint for the knowledge DB; use the MCP tools or the
+Python functions.
 
 ---
 
@@ -119,8 +116,8 @@ Env override: `TOOLRECALL_DOCS_INDEX_TTL`.
 
 **Safety guard:** with no sources configured, the default scan set is a
 **curated, bounded** pair: `<agent_home>/memories` and `<agent_home>/skills`
-(resolved from the agent home: `AGENT_HOME` env → `[paths].agent_home` →
-`~/.hermes` fallback) — never the entire home directory. (Historically the
+(resolved from the agent home: `AGENT_HOME` → `TOOLRECALL_AGENT_HOME` →
+`[paths].agent_home` → `~/.hermes`) — never the entire home directory. (Historically the
 default *was* `$HOME`, which produced a multi-GB junk-filled DB; that default
 was removed.) An explicitly *empty* `scan_dirs = []` disables auto-refresh
 entirely.
@@ -142,11 +139,9 @@ flowchart TB
 
     PY["Python import\ndocs_search()"]
     MCP["MCP tools\ndocs_search / docs_get_page"]
-    HTTP["HTTP Proxy\n/docs_search / docs_get_page"]
 
     PY --> DB
     MCP --> DB
-    HTTP --> DB
 ```
 
 **FTS5 Triggers:** `AFTER INSERT`/`UPDATE`/`DELETE` on `pages` auto-sync `pages_fts`,
@@ -157,11 +152,29 @@ so the search index is always consistent with the base table.
 ## CLI Reference
 
 ```bash
-toolrecall index           # Index configured scan_dirs + knowledge sources + memory
-toolrecall index-memory    # Index Hermes MEMORY.md + USER.md (§-delimited)
-toolrecall index-dir       # Index a directory (e.g. Obsidian vault)
-  --source label            # Custom source label (default: dir basename)
+toolrecall index              # configured scan_dirs + knowledge sources (+ --memory, --claude, --antigravity, --all)
+toolrecall index-memory       # Hermes MEMORY.md + USER.md (§-delimited)
+toolrecall index-dir [--source label] <dir>   # one directory (default source: dir basename)
+toolrecall index-claude       # Claude Code commands, skills and instructions
+toolrecall index-antigravity  # Antigravity skills, plugins and conversation artifacts
+toolrecall index-remote       # opt-in web docs from [[sources.remote]] — see REMOTE_SOURCES.md
+toolrecall index-compact      # rebuild the FTS index and VACUUM
 ```
+
+## Size and Compaction
+
+FTS5 indexes grow with every re-index. The index compacts itself when the FTS
+data exceeds both `[docs].compact_ratio` × the content size and
+`[docs].compact_min_fts_mb`; `[docs].compact = false` turns that off and
+`compact_vacuum` controls the `VACUUM` afterwards. `toolrecall index-compact`
+does it on demand ([Configuration Reference](CONFIG_REFERENCE.md)).
+
+## Remote Documentation
+
+Web documentation (an `llms-full.txt` or a list of pages) can be indexed into
+the same database. It is opt-in, fetches only `http(s)` URLs you configure,
+honours `robots.txt`, and indexes pages that look like prompt injection with a flag instead of trusting them silently:
+[Remote Doc Sources](REMOTE_SOURCES.md).
 
 ---
 

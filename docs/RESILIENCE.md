@@ -23,18 +23,20 @@ stuck).
 8 concurrent `hostname` misses, coalescing OFF → 8 subprocesses
 ```
 
-**Applied to:** terminal cache miss path (`cache.cached_terminal`), one-shot
-MCP fetch (`cached_mcp`), proxy forward (wired where the producer is a
-callable).
+**Applied to:** the terminal cache miss path
+(`toolrecall/caching/terminal.py`, `cached_terminal`). MCP fetches and proxy
+forwards are not coalesced; the `Coalescer` class is generic and can wrap any
+callable.
 
 ## Retry (`retry_call` / proxy `_forward_with_retry`)
 
 **Problem:** transient upstream failures (connection resets, 429 rate
 limits, 502/503/504) fail requests that would succeed 100 ms later.
 
-**Mechanism:** exponential backoff with **full jitter**
-(`sleep = base * 2**attempt + uniform(0, base)`) — jitter prevents
-synchronized retry storms. `Retry-After` headers are honored (capped at 5 s
+**Mechanism:** up to `retry_max_attempts` tries (default 3) with exponential
+backoff and **full jitter** (`sleep = retry_backoff_base * 2**(N-2) +
+uniform(0, retry_backoff_base)` before attempt N, base 0.25 s) — jitter
+prevents synchronized retry storms. `Retry-After` headers are honored (capped at 5 s
 so a hostile header can't stall the proxy).
 
 **Hard guards:**

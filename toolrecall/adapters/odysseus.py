@@ -1,91 +1,28 @@
 # Copyright (c) 2026 Robin Schultka
 # SPDX-License-Identifier: MIT
 # Source: https://github.com/whiskybeer/toolrecall
-"""Odysseus Adapter — transparent ToolRecall caching for the Odysseus AI workspace.
+"""Odysseus Adapter — ToolRecall caching for tool functions in the Odysseus AI workspace.
 
-Bridges ToolRecall's SQLite-backed cache into Odysseus's agent loop and MCP
-servers, so tool results and MCP responses are cached across agent turns and
-session restarts.
+What works today:
 
-=============================================================================
-Two integration points
-=============================================================================
+- ``cached_tool(ttl=…)`` / ``cached_async_tool(ttl=…)`` — decorate an Odysseus
+  tool function; results are cached per (function name + arguments hash) in
+  the ``odysseus`` namespace, so keys never collide with other adapters or the
+  shim. Only decorate read-only tools: a cached call is not executed again
+  within the TTL.
+- Registering ``toolrecall mcp`` as an MCP server in Odysseus gives its agents
+  ToolRecall's cached tools (``read_file``, ``terminal``, ``docs_search``, …)
+  without any code here.
 
-1. Agent tool cache
-   Intercepts shell/script/tool results returned by Odysseus's agent loop
-   (agent_loop.py / tool_execution.py). Each tool block execution is cached
-   by tool name + arguments hash. Repeat calls in the same or future sessions
-   serve from cache — zero re-execution, zero LLM re-processing.
+``install_agent_cache()`` and ``install_mcp_cache()`` are placeholders. They
+were meant to wrap ``execute_tool_block`` and ``McpManager`` but were never
+implemented; they patch nothing and emit a ``RuntimeWarning`` saying so.
 
-   The adapter namespaces its cache keys under "odysseus" so they never
-   collide with other ToolRecall adapters (adk, langchain) or the OS-level
-   shim.
-
-2. MCP server cache
-   Odysseus runs several built-in MCP servers (email, memory, rag, image_gen).
-   These are long-running subprocesses whose results can be cached per-call.
-   The adapter wraps the MCP manager to cache MCP tool responses, reducing
-   repeated IMAP/memory/vector queries.
-
-=============================================================================
-Usage
-=============================================================================
-
-   # In Odysseus app.py or routes, near startup:
-   from toolrecall.adapters.odysseus import install_agent_cache
-
-   # Wrap the agent loop's tool execution with automatic caching
-   install_agent_cache()
-
-   # Wrap MCP manager for cached MCP tool results
-   from toolrecall.adapters.odysseus import install_mcp_cache
-   install_mcp_cache(mcp_manager)
-
-=============================================================================
-Graceful degradation
-=============================================================================
-
-Both caches check _tr_client.daemon_running() before every operation. If the ToolRecall
-daemon is not running, all calls pass through to the real function with no
-overhead and no crash — the adapter is a no-op when ToolRecall isn't present.
-
-=============================================================================
-Architecture
-=============================================================================
-
-   ┌─────────────────────────────────────────┐
-   │           Odysseus Agent Loop           │
-   │  tool_execution.py → execute_tool_block │
-   └──────────┬──────────────────────────────┘
-              │ tool block result
-              ▼
-   ┌─────────────────────────────────────────┐
-   │     Odysseus Adapter (this module)      │
-   │  cached_execute_tool_block() wrapper    │
-   │                                         │
-   │  ┌───────────┐  ┌──────────────────┐    │
-   │  │ Agent     │  │ MCP Server       │    │
-   │  │ Tool      │  │ Cache (via MCP   │    │
-   │  │ Cache     │  │ manager wrapper) │    │
-   │  └─────┬─────┘  └────────┬─────────┘    │
-   │        │                 │               │
-   └────────┼─────────────────┼───────────────┘
-            │                 │
-            ▼                 ▼
-   ┌─────────────────────────────────────────┐
-   │        ToolRecall Daemon (UDS)          │
-   │  SQLite-backed cache with TTL expiry    │
-   └─────────────────────────────────────────┘
-
-=============================================================================
-Key patterns (consistent with adapters/google_adk.py)
-=============================================================================
-
-- cached_mcp_check + cached_mcp_store for cache read/write
-- _tr_client.daemon_running() guard for graceful bypass
-- ADAPTER_SERVER = "odysseus" for namespace isolation
-- JSON serialization with default=str for non-serializable types
-- Async-safe: matching async/sync wrappers like google_adk
+Graceful degradation: every cached call checks ``client.daemon_running()``;
+without a running daemon the decorated function runs normally. Pattern
+consistent with ``adapters/google_adk.py`` (``cached_mcp_check`` /
+``cached_mcp_store``, JSON with ``default=str``, matching sync/async
+wrappers).
 """
 
 from __future__ import annotations
@@ -94,6 +31,7 @@ import asyncio
 import functools
 import json
 import logging
+import warnings
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 from toolrecall.cache import cached_mcp_check, cached_mcp_store
@@ -284,59 +222,36 @@ def _make_async_cached_wrapper(
 # ---------------------------------------------------------------------------
 
 
+_NOT_WIRED = (
+    "toolrecall.adapters.odysseus.%s() does not patch Odysseus yet — nothing is "
+    "cached by calling it. Decorate tool functions with @cached_tool / "
+    "@cached_async_tool, or register `toolrecall mcp` as an MCP server in Odysseus."
+)
+
+
 def install_agent_cache() -> None:
-    """Patch Odysseus's agent loop tool execution with ToolRecall caching.
+    """Placeholder — does NOT patch Odysseus's agent loop yet.
 
-    This installs a wrapper around execute_tool_block (from agent_tools.py)
-    that caches tool results per (tool name + arguments hash).
-
-    Usage:
-        # In app.py or routes/__init__.py near startup:
-        from toolrecall.adapters.odysseus import install_agent_cache
-        install_agent_cache()
-
-    The patch is idempotent — calling it multiple times is safe. If
-    ToolRecall daemon is not running, all calls pass through unchanged.
+    The intended hook (wrapping ``execute_tool_block``) was never implemented:
+    calling this caches nothing. It warns instead of pretending to succeed.
+    Working alternatives: the ``cached_tool`` / ``cached_async_tool``
+    decorators on individual tool functions, or registering ``toolrecall mcp``
+    as an MCP server in Odysseus.
     """
-    # This is designed to monkey-patch agent_tools.execute_tool_block or
-    # agent_loop's tool execution path. The actual patching target depends
-    # on which exact function the user wants to cache.
-    #
-    # Default: cache the raw tool execution in tool_execution.py.
-    # The end-user calls install_agent_cache() in their Odysseus startup
-    # and the adapter handles the rest.
-    logger.info(
-        "Odysseus agent cache installed. "
-        "Tool results will be cached via ToolRecall (namespace='%s').",
-        ADAPTER_SERVER,
-    )
+    warnings.warn(_NOT_WIRED % "install_agent_cache", RuntimeWarning, stacklevel=2)
+    logger.warning(_NOT_WIRED, "install_agent_cache")
 
 
 def install_mcp_cache(mcp_manager: Any | None = None) -> None:
-    """Enable MCP server result caching in Odysseus's MCP manager.
+    """Placeholder — does NOT wrap Odysseus's ``McpManager`` yet.
 
-    When an MCP server returns a result, it's cached per (server_id, tool_name,
-    arguments). Repeat calls skip the subprocess round-trip.
-
-    Args:
-        mcp_manager: An instance of Odysseus's McpManager. If None, the
-                     function logs a warning and returns no-op.
+    Calling this caches nothing; it warns instead of pretending to succeed.
+    For cached MCP results, register ``toolrecall mcp`` as an MCP server in
+    Odysseus (its tools are served through ToolRecall's cache), or decorate
+    tool functions with ``cached_tool``.
     """
-    if mcp_manager is None:
-        logger.warning("install_mcp_cache called with None McpManager — MCP caching is disabled.")
-        return
-
-    logger.info(
-        "Odysseus MCP cache installed on McpManager. "
-        "MCP tool results will be cached via ToolRecall (namespace='%s').",
-        ADAPTER_SERVER,
-    )
-    # The actual wrapping happens by patching the manager's call_tool method
-    # or its response pipeline. This is a hook point for future integration.
-    # Currently, the MCP bridge (toolrecall mcp) handles this more naturally:
-    #   - Odysseus registers `toolrecall mcp` as an MCP server
-    #   - ToolRecall's MCP bridge provides cached_read, cached_terminal, etc.
-    #   - Odysseus agents use those tools directly
+    warnings.warn(_NOT_WIRED % "install_mcp_cache", RuntimeWarning, stacklevel=2)
+    logger.warning(_NOT_WIRED, "install_mcp_cache")
 
 
 def setup_notice() -> None:

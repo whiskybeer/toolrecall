@@ -1,6 +1,6 @@
 # ToolRecall + Odysseus Integration
 
-Agent tool and MCP server caching for the [Odysseus AI workspace](https://github.com/pewdiepie-archdaemon/odysseus).
+Tool caching for the [Odysseus AI workspace](https://github.com/pewdiepie-archdaemon/odysseus).
 
 ## Setup
 
@@ -8,52 +8,39 @@ Agent tool and MCP server caching for the [Odysseus AI workspace](https://github
 pip install toolrecall
 ```
 
-## Agent Tool Cache
+## Tool Cache (decorators)
 
-Wrap Odysseus's tool execution with transparent caching:
-
-```python
-from toolrecall.adapters.odysseus import install_agent_cache
-
-# Call near startup — wraps tool_execution.py
-install_agent_cache()
-```
-
-Every tool block execution (shell, script, search, web_fetch, etc.) is cached by tool name + arguments hash. Repeat calls serve from cache — zero re-execution.
-
-## MCP Server Cache
-
-Wrap the MCP manager for cached built-in server results (email, memory, rag, image_gen):
+**What works:** the decorators below, and registering `toolrecall mcp` as an
+MCP server in Odysseus (its agents then get ToolRecall's cached tools).
+`install_agent_cache()` and `install_mcp_cache()` are placeholders: they patch
+nothing and emit a `RuntimeWarning`.
 
 ```python
-from toolrecall.adapters.odysseus import install_mcp_cache
-from src.mcp_manager import McpManager
-
-mgr = McpManager()
-install_mcp_cache(mgr)
-```
-
-## Decorator (per-function)
-
-For fine-grained control, use the decorator directly:
-
-```python
-from toolrecall.adapters.odysseus import cached_tool
+from toolrecall.adapters.odysseus import cached_tool, cached_async_tool
 
 @cached_tool(ttl=300)
 def search_web(query: str) -> str:
-    return external_api_call(query)  # Only on cache miss
-```
-
-Async tools also supported:
-
-```python
-from toolrecall.adapters.odysseus import cached_async_tool
+    return external_api_call(query)  # runs only on a cache miss
 
 @cached_async_tool(ttl=600)
 async def fetch_data(url: str) -> dict:
     return await http_get(url)
 ```
+
+Results are cached per function name + arguments. Decorate read-only tools
+only: within the TTL a cached call is not executed again.
+
+## Via the MCP bridge
+
+Register `toolrecall mcp` as an MCP server in Odysseus. Its agents can then use
+ToolRecall's cached `read_file`, `terminal` and `docs_search` tools, and any
+servers you pool through the [MCP multiplexer](MCP_MULTIPLEXER.md).
+
+## Not implemented
+
+`install_agent_cache()` (wrap `execute_tool_block`) and
+`install_mcp_cache(mgr)` (wrap `McpManager`) exist but patch nothing; they emit
+a `RuntimeWarning`. Use the decorators or the MCP bridge.
 
 ## Key Properties
 

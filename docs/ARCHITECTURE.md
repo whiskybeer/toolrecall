@@ -621,7 +621,7 @@ Drop-in adapters for popular agent frameworks. All communicate with the daemon o
 | **LangChain / LangGraph** | `ToolRecallCache` (LLM cache) + `cached_tool` (tool cache) | `pip install langchain-core` |
 | **Langfuse** | `@cached_tool` decorator; cache verdicts reported into Langfuse span metadata | `pip install toolrecall` (langfuse is the app's own dependency) |
 | **herdr** | `tr` binary + MCP bridge — every pane inherits the cache | Build `tr`, run `toolrecall mcp` |
-| **Odysseus** | `install_agent_cache()` + `install_mcp_cache()` | `pip install toolrecall`, then `odysseus.install_agent_cache()` |
+| **Odysseus** | `@cached_tool` / `@cached_async_tool` decorators (the `install_*_cache()` hooks are unimplemented placeholders) | `pip install toolrecall` |
 | **LiteLLM proxy** | `async_pre_call_hook` content dedup on gateway requests | Add `toolrecall.adapters.litellm.handler` to `litellm_settings: callbacks` in your proxy config |
 
 > Note: unlike the adapters above, the **LiteLLM proxy hook** is *standalone* — it
@@ -636,7 +636,7 @@ flowchart TB
         ADK["ADK\n@cached_tool"]
         LC["LangChain\nCache + Callback"]
         HR["herdr\ntr / MCP"]
-        OD["Odysseus\ninstall_agent_cache"]
+        OD["Odysseus\n@cached_tool"]
     end
 
     subgraph DaemonConnection
