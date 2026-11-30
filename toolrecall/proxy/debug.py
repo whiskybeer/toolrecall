@@ -91,8 +91,8 @@ class DebugHandler(http.server.BaseHTTPRequestHandler):
         log.debug("DebugServer: " + format, *args)
 
 
-def run_debug_server(bind: str = "127.0.0.1", port: int = 8570):
-    """Start minimal debug/demo server on localhost (:8570).
+def run_debug_server(bind: str = "127.0.0.1", port: int = 8572):
+    """Start minimal debug/demo server on localhost (:8572).
 
     Endpoints:
       GET /read?path=X   -> cached_read

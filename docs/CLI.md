@@ -235,10 +235,9 @@ Most commands accept `--help` / `-h` for per-command usage and options
 ### `toolrecall debug`
 
 - **File:** `cli/daemon.py : cmd_debug()`
-- **Purpose:** Start minimal debug/demo server on `:8570` (`--port PORT` to change).
-- **Port clash:** `[network].port` (the shared network daemon) also defaults to
-  `8570`. If the network daemon is enabled, start the debug server with
-  `--port` set to another value.
+- **Purpose:** Start minimal debug/demo server on `:8572` (`--port PORT` to change).
+  Ports in use by default: 8568 Windows IPC, 8569 forward proxy, 8570 network
+  daemon, 8571 Warp edge, 8572 debug server.
 - **Endpoints:**
   - `GET /read?path=X` — cached file read demo
   - `GET /term?cmd=X` — cached terminal demo

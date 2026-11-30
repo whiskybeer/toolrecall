@@ -222,7 +222,7 @@ def cmd_mcp_list():
 
 
 def cmd_debug():
-    """Start minimal debug/demo server on :8570."""
+    """Start minimal debug/demo server on :8572."""
     from toolrecall.proxy import run_debug_server
 
     port_override = None
@@ -243,10 +243,10 @@ def cmd_debug():
         print("  GET /health        daemon status")
         print()
         print("Example:")
-        print("  time curl http://localhost:8570/read?path=README.md")
+        print("  time curl http://localhost:8572/read?path=README.md")
         return
 
-    run_debug_server(port=port_override or 8570)
+    run_debug_server(port=port_override or 8572)
 
 
 def _clean_daemon_env() -> dict:

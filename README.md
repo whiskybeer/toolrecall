@@ -454,7 +454,7 @@ Daemon auto-start fallback: systemd -> os.fork() -> DETACHED_PROCESS (Linux -> D
 | **Go Client (tr)** | `tr read file.py`, `tr term "hostname"` | Shell scripts, CI, any language |
 | **Python Shim** | `toolrecall shim --install` | Every Python process auto-caches `open()` |
 | **Python Client** | `from toolrecall.client import cached_read` | Direct embedding in Python code |
-| **HTTP Bridge** | `toolrecall debug` on :8570 (`/read?path=` `/term?cmd=` `/stats` `/health`) | Minimal demo/testing endpoint; for production use the MCP bridge or `tr` |
+| **HTTP Bridge** | `toolrecall debug` on :8572 (`/read?path=` `/term?cmd=` `/stats` `/health`) | Minimal demo/testing endpoint; for production use the MCP bridge or `tr` |
 | **Forward Proxy** | Set `OPENAI_BASE_URL=http://localhost:8569/v1` | Cache API responses, zero tokens on hit |
 
 ### Extra storage backends
@@ -499,7 +499,7 @@ toolrecall healthcheck    Daemon/cache healthcheck — 0 running, 1 down, 2 erro
 toolrecall logs [--tail N] [--level X]   Inspect the rotating log rail
 toolrecall update         Self-update from a pinned package index ([update].index_url)
 toolrecall nginx          Generate nginx reverse-proxy config (~/.toolrecall/nginx-toolrecall.conf)
-toolrecall debug          Minimal HTTP demo server on :8570 (/read /term /stats /health)
+toolrecall debug          Minimal HTTP demo server on :8572 (/read /term /stats /health)
 toolrecall restart        Health-checked systemd restart (config check → restart → verify)
 toolrecall stop           Stop the daemon and revert agent proxy base-URL wiring
 ```
