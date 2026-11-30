@@ -1,4 +1,15 @@
-"""ToolRecall Config Defaults — discovery paths, ENV_MAP, and env overrides."""
+"""Config discovery paths, environment-variable map, and env overrides.
+
+``DEFAULT_PATHS`` are merged over the packaged ``toolrecall/config.toml`` in
+list order — ``./toolrecall.toml``, ``~/.config/toolrecall/toolrecall.toml``,
+``/etc/toolrecall/toolrecall.toml`` — and a later file overrides an earlier
+one; ``$TOOLRECALL_CONFIG`` is merged last. ``ENV_MAP`` maps each
+``TOOLRECALL_*`` variable to its ``(section, key)``; ``_apply_env_overrides``
+applies them after all files, coercing booleans, numbers and comma lists, so
+environment variables always win. ``tests/test_docs_reference_sync.py``
+requires every ``ENV_MAP`` entry to be documented in
+``docs/CONFIG_REFERENCE.md``.
+"""
 
 import logging
 import os

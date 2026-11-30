@@ -1,4 +1,22 @@
-"""ToolRecall Proxy Prefix Fingerprinting, Stabilization & Context Attribution."""
+"""Forward-proxy prompt-prefix telemetry and wire stabilisation.
+
+Provider prompt caching only pays when the start of a request is byte-identical
+to the previous turn's. This module measures and protects that:
+
+- ``_compute_prefix_fingerprint`` / ``_evaluate_prefix_bust`` hash the stable
+  prefix of a multi-turn request and estimate how many tokens a change in it
+  forced the provider to re-process (``cache_bust_tokens`` in the usage CSV;
+  summarised by ``toolrecall stats`` as ``prefix_busts``).
+- ``_stabilize_wire_prefix`` — conservative normalisation of *historical*
+  turns, so agent-side drift in old messages stops busting the provider cache.
+  On by default (``[forward_proxy] stabilize_prefix``,
+  ``TOOLRECALL_STABILIZE_PREFIX``; per request ``X-ToolRecall-Stabilize-Prefix``).
+  Unlike ``canon``, this changes the bytes that are sent.
+- ``_extract_cache_read_tokens`` reads cache-hit counts from Anthropic, OpenAI
+  and OpenRouter usage blocks.
+- ``_notify_context_attribution`` tells the Context Tracker which tracked
+  files a turn's prompt carried (best-effort, never raises).
+"""
 
 import collections
 import json

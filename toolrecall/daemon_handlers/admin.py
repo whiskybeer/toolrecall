@@ -1,4 +1,16 @@
-"""ToolRecall Daemon Handlers — lifecycle, docs, recall, failures, egress, and updater RPCs."""
+"""Daemon RPC handlers: lifecycle, knowledge DB, recall, failures, egress, updates.
+
+- Lifecycle — ``ping``, ``shutdown`` (removes PID and socket, then exits),
+  ``restart`` (starts a new daemon, then exits).
+- Recall tier — ``recall_store`` / ``recall_get`` / ``recall_stats``, and
+  ``spill_output``, which stores an oversized tool output and returns a
+  bounded preview with a ``recall_get`` pointer.
+- Knowledge DB — ``docs_search`` / ``docs_get_page``.
+- Failure ledger — ``failures_search`` / ``failures_resolve``.
+- ``egress_event`` — the forward proxy reports egress-guard matches here so
+  they are counted with the other categories.
+- ``update_pending_hint`` — the once-per-version update notice shown to agents.
+"""
 
 import os
 import signal

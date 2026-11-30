@@ -1,4 +1,21 @@
-"""ToolRecall CLI — init, setup, platform services, and agent integration wiring."""
+"""CLI — first-run commands: ``toolrecall init`` and ``toolrecall setup``.
+
+``init`` writes ``~/.config/toolrecall/toolrecall.toml`` (default-deny) and a
+mode-600 ``.env``. ``setup`` runs the whole first-run sequence: config,
+autostart service (systemd user unit on Linux, LaunchAgent on macOS), daemon
+start, MCP registration with detected agents (Claude Code, Cursor, Cline,
+OpenCode, Antigravity), the opt-in ``.pth`` shim for a Hermes venv, and the
+opt-in proxy attach for Hermes. Also holds the helpers ``toolrecall proxy``
+and ``toolrecall stop`` use to attach and detach agents' base URLs.
+
+Commands defined here:
+
+- ``toolrecall init`` — create boilerplate config and .env for users with
+  interactive setup
+- ``toolrecall setup`` — the first-run sequence above
+
+Flags and output: ``docs/CLI.md``.
+"""
 
 import logging
 import os

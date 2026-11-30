@@ -1,4 +1,18 @@
-"""ToolRecall Daemon Handlers — MCP multiplexer & MCP cache RPCs."""
+"""Daemon RPC handlers for the MCP multiplexer and the MCP cache.
+
+``_handle_mcp_call`` is the path every multiplexed tool call takes (``mcp_call``
+and gateway ``mcp__<server>__<tool>`` tools): security checks (tool access
+control, cognitive and AST injection checks), the egress guard on the
+arguments, a cache lookup for cacheable tools, the call through
+``toolrecall.mcp.multiplexer``, then storage of successful answers only —
+errors are never cached. The ``fetch`` server's results can be revalidated
+with ``If-None-Match`` instead of refetched.
+
+Also: ``mcp_list_servers``, ``mcp_tools_catalog`` (gateway tool list, read
+from the persisted catalog, never by starting servers), and the generic
+key-value cache commands ``mcp_check`` / ``mcp_store`` / ``mcp_serve`` (the
+last serves only validator-bearing rows from the shared namespace).
+"""
 
 import json
 from typing import TYPE_CHECKING, Any

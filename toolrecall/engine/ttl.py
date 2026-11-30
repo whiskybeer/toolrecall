@@ -1,4 +1,17 @@
-"""ToolRecall Engine TTL — shared SWR, adaptive TTL, and size-cap helpers."""
+"""Shared TTL helpers for the cache layers.
+
+- ``_max_file_bytes`` — largest file the file cache stores
+  (``[cache].max_file_mb``, default 5).
+- ``_swr_window`` — stale-while-revalidate window: an expired entry may be
+  served while one background refresh runs (``[cache]
+  .stale_while_revalidate``, default 0 = off).
+- ``_adaptive_cfg`` / ``_next_ttl`` — adaptive TTL: when an entry is stored
+  again, its TTL grows with its hit streak (``adaptive_factor`` per step, up to
+  ``adaptive_max_ttl``), so frequently reused output lives longer
+  (``[cache].adaptive_ttl``, default off).
+
+Per-path file TTL rules live in ``toolrecall.ttl_policy``.
+"""
 
 import os
 

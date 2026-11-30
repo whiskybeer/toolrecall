@@ -1,4 +1,17 @@
-"""ToolRecall Config — Paths, Storage (SQLite/libSQL/Recall), and Cache limits."""
+"""``Config`` properties for paths, the storage backend, recall/spill and cache
+size limits.
+
+- ``[paths]`` — ``cache_db``, ``knowledge_db``, ``skill_dirs``,
+  ``agent_home``, ``data_dir`` (agent-home detection via ``home_dirs``).
+- ``[storage]`` — ``backend`` (``sqlite`` | ``libsql`` | ``libsql-sync``),
+  ``libsql_db``, Turso sync (``sync_enabled``, ``sync_url``, ``sync_token``,
+  ``sync_interval``, ``turso_api_base``).
+- ``[recall]`` — ``enabled``, ``ttl``; ``[spill]`` — ``enabled``,
+  ``max_bytes``, ``ttl``, ``compact``, ``tools``, ``exclude_tools``,
+  ``file_dir``.
+- ``[cache]`` limits — ``file_ttl``, ``max_file_mb``,
+  ``api_cache_max_body_mb``, ``terminal_default_ttl``.
+"""
 
 import os
 from typing import TYPE_CHECKING, Any

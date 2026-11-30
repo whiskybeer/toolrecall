@@ -1,4 +1,28 @@
-"""ToolRecall Telemetry — hit/miss accounting, agent stats, and stat banking."""
+"""Cache accounting: hit/miss counters, token tallies, access log, agent stats.
+
+Every cache layer calls ``_record(category, hit, …)``; it updates the
+``cache_stats`` counters, appends one ``access_log`` row and, when an agent
+identity is known, ``agent_cache_stats``. ``get_stats()`` builds the report
+behind ``toolrecall status`` / ``stats`` / MCP ``cache_status``.
+
+Two token measures that must not be confused (see ``get_stats``):
+
+- ``io_tokens_saved`` — content served from cache instead of disk or a
+  subprocess. A latency/I-O number: the content may still reach the model.
+- ``tokens_saved_to_llm`` — content that never entered a model's context
+  (only reads tagged ``source="agent_tool"`` and wire-verified stubs). The
+  savings number.
+
+History is moved, never deleted: ``reset_stats`` and the access-log caps
+bank rows into ``cache_stats_banked`` / ``access_log_banked`` so lifetime
+totals and ``toolrecall trend`` survive resets. ``_prune_access_log`` keeps
+the newest ``[cache].access_log_keep`` work rows and money-tier rows for
+``access_log_money_keep_days``.
+
+Also here: ``record_tool_call`` / ``tool_usage_counts`` (``toolrecall
+tool-usage``), ``record_local_hits`` (shim hits served without the daemon),
+and ``_estimate_tokens`` (≈2 chars/token for code, ≈4 for prose).
+"""
 
 import logging
 import os

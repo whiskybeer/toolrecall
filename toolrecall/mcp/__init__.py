@@ -1,4 +1,9 @@
-"""ToolRecall MCP multiplexer and session management subsystem."""
+"""MCP multiplexer — one shared pool of downstream MCP servers for all agents.
+
+``multiplexer.MCPMultiplexer`` starts servers lazily on first call, stops idle
+ones (``[mcp_multiplex].idle_minutes``), restarts crashed ones, and persists the
+tool catalog for gateway mode. User docs: ``docs/MCP_MULTIPLEXER.md``.
+"""
 
 from toolrecall.mcp.multiplexer import (  # noqa: F401
     MCPClientSession,

@@ -41,13 +41,22 @@ The package-default config shipped with ToolRecall. Located at `toolrecall/confi
 
 ### Config Loading Priority
 
+Files are merged key by key in the order below; a later source overrides an
+earlier one, so the list runs from lowest to highest priority:
+
 ```
-Environment variables (TOOLRECALL_*)  ← highest priority
-CWD: toolrecall.toml
+Package default: toolrecall/config.toml   ← base defaults (lowest)
+CWD: ./toolrecall.toml
 ~/.config/toolrecall/toolrecall.toml
 /etc/toolrecall/toolrecall.toml
-Package default: config.toml          ← base defaults
+$TOOLRECALL_CONFIG (explicit file)
+Environment variables (TOOLRECALL_*)      ← highest
 ```
+
+A key set in `/etc` therefore overrides the same key in your user file, and
+both override a `./toolrecall.toml` in the working directory. A local file can
+still add keys that no other source sets. `load_config(path)` with an explicit
+path replaces all discovered files.
 
 ## Package: `toolrecall/config/`
 

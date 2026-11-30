@@ -1,4 +1,22 @@
-"""ToolRecall Terminal, Script & Code Execution Caching."""
+"""Terminal, script and code-execution caching.
+
+- ``cached_terminal(command, ttl, cwd)`` — runs the command or returns a cached
+  result. Only commands matching an allowlisted pattern are cached
+  (``DEFAULT_CACHEABLE`` plus ``[cache].terminal_ttls``); anything else runs
+  every time. The key is the normalised command plus the working directory.
+  Commands are split with ``shlex`` and run without a shell; ``shell=True`` is
+  a logged fallback (``[cache].log_shell_fallback``). Stale entries can be
+  served while one background refresh runs (stale-while-revalidate), and TTLs
+  can adapt to how often output really changes.
+- ``cached_shell_exec`` — for agents that wrap commands (``bash -c 'cd … &&
+  …'``): strips the known wrapper, caches the real command.
+- ``cached_run`` — a script file, keyed by path, mtime and TTL.
+- ``cached_exec`` — a Python code string, keyed by content hash.
+
+Whether the daemon may run commands at all is the security gate's decision
+(``[mcp].allow_terminal``, ``allowed_terminal_commands``); this module only
+caches what it is asked to run.
+"""
 
 import logging
 import os

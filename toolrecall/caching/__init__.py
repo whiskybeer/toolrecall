@@ -1,4 +1,12 @@
-"""ToolRecall Layer-2 domain caching facades (files, terminal, MCP, browser, API, work ledger)."""
+"""Layer 2 — domain caches: files and skills, terminal, MCP results, API
+responses, browser pages, work ledger.
+
+Each module in this package covers one domain and imports only Layer 1
+(``toolrecall.engine``) and telemetry, never a sibling or a runtime shell
+(daemon, CLI, proxy, MCP bridge); ``tests/test_architecture_boundaries.py``
+enforces this. This ``__init__`` re-exports the public functions so
+``toolrecall.cache`` and the daemon handlers have one import point.
+"""
 
 from toolrecall.caching.api import (  # noqa: F401
     API_CACHE_MAX_BODY_MB,

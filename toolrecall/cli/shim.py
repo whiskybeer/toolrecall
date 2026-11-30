@@ -1,4 +1,14 @@
-"""ToolRecall CLI — transparent Python .pth shim management."""
+"""CLI — ``toolrecall shim``: install, reconcile, check and remove the
+``.pth`` read cache in Python venvs.
+
+Modes: ``--install [--venv PATH | --all]``, ``--reconcile`` (only
+``[shim].required_venvs``), ``--status`` (import probe from a neutral cwd and
+content-drift check), ``--uninstall``. ``--all`` touches every discovered venv
+and refuses to run non-interactively without ``--yes``. Venv discovery and the
+drift fingerprint live in ``toolrecall.extras.venvs``.
+
+Flags and output: ``docs/CLI.md``.
+"""
 
 import logging
 import os

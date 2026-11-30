@@ -1,4 +1,18 @@
-"""ToolRecall Proxy Usage Measurement Log & SSE Usage Parsing."""
+"""Forward-proxy usage log: one CSV row per request, and SSE usage parsing.
+
+``_log_proxy_usage`` appends to ``~/.toolrecall/proxy_usage.csv``
+(``_USAGE_LOG_PATH``): cache status (HIT/MISS/STREAM), target, request-hash
+prefix, provider-reported prompt/completion/cache-read/cache-write tokens,
+cost, dedup tokens, prefix-bust tokens, and agent/model/session attribution.
+The schema is ``telemetry.usage_lane.USAGE_LOG_HEADER``; old rows read back with
+the new columns empty. No request bodies, responses or keys are written.
+
+Usage comes from the response's ``usage`` field (``_try_parse_usage``) or, for
+streams, from the final SSE events (``_parse_sse_usage_tail``). Importing this
+module creates the CSV if missing — readers that must not do that import
+``toolrecall.telemetry.usage_lane`` instead. ``anthropic_lane`` and
+``summarize_prefix_busts`` are wrappers kept for existing callers.
+"""
 
 import json
 import logging

@@ -1,4 +1,11 @@
-"""ToolRecall Config — Network Daemon (A6) properties."""
+"""``Config`` properties for the shared network daemon (``[network]``).
+
+``enabled``, ``bind``, ``port`` (default 8570), ``token``, ``tls`` /
+``tls_cert`` / ``tls_key``, ``allow_public``, and ``clients`` — the per-member
+policy table keyed by token-id. An empty token keeps the listener off; a
+token-id without a ``clients`` entry is denied everything. User docs:
+``docs/NETWORK_DAEMON.md``; threat model: ``SECURITY.md`` §9.
+"""
 
 import os
 from typing import TYPE_CHECKING, Any

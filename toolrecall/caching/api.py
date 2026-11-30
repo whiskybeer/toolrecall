@@ -1,4 +1,16 @@
-"""ToolRecall Forward-Proxy API Cache & Replay Run Forget."""
+"""Forward-proxy response cache (``api_cache``) and run-scoped forgetting.
+
+- ``cached_api_check`` / ``cached_api_store`` — the table behind proxy replay:
+  rows keyed by the proxy's request key (``toolrecall.keys``), holding the
+  provider's response. Only 2xx responses are stored; bodies above
+  ``[cache].api_cache_max_body_mb`` are skipped whole, never truncated.
+- ``forget_run(target)`` — remove what one run cached, so a failed CI run is
+  not replayed: by run id (``X-ToolRecall-Run-Id`` / ``TOOLRECALL_RUN_ID``), by
+  a key-trace directory or file (only inside ``[mcp].allowed_paths``), or by a
+  ``toolrecall replay record`` scenario name. CLI: ``toolrecall replay forget``.
+- ``invalidate_api_cache`` / ``invalidate_api_host`` — clear everything, or
+  one upstream host.
+"""
 
 import logging
 import os

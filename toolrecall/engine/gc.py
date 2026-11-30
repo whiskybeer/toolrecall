@@ -1,4 +1,14 @@
-"""ToolRecall Engine GC — cache-wide invalidation and garbage collection."""
+"""Engine maintenance: invalidate everything, and the periodic garbage collector.
+
+- ``invalidate_all`` — clear every agent cache (RAM and SQLite);
+  ``toolrecall invalidate`` / MCP ``cache_invalidate``.
+- ``garbage_collect`` — run by the daemon every 4 hours. Deletes expired
+  ``terminal_cache``, ``mcp_cache``, ``recall_cache`` and ``api_cache`` rows;
+  banks and zeroes the counters of cache categories idle for more than 24
+  hours (``cache_stats_banked``, so lifetime totals are kept); runs
+  ``VACUUM`` only when enough of the file is free (``[cache]
+  .vacuum_min_free_mb`` and ≥ 20 %), because a VACUUM holds the DB lock.
+"""
 
 import logging
 import time

@@ -1,4 +1,19 @@
-"""ToolRecall CLI — doctor diagnostics, audit, hooks, keytrace, and updater."""
+"""CLI — diagnostics, agent hooks, transcript audits, replay-miss tracing,
+self-update.
+
+Commands defined here:
+
+- ``toolrecall update`` — check the pinned index for a release and install it
+  (``--check``: report only)
+- ``toolrecall hook`` — agent lifecycle hook dispatch
+- ``toolrecall keytrace`` — explain forward-proxy replay misses from a
+  TOOLRECALL_KEY_TRACE_DIR trace
+- ``toolrecall audit`` — read-only token audits of agent session transcripts
+- ``toolrecall doctor`` — environment, agent compatibility, and configuration
+  diagnostics
+
+Flags and output: ``docs/CLI.md``.
+"""
 
 import logging
 import os

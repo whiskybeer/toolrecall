@@ -1,4 +1,11 @@
-"""ToolRecall Engine LRU — thread-safe in-memory RAM caches."""
+"""In-memory LRU caches — the first lookup tier in front of SQLite.
+
+``LRUCache`` is a thread-safe ordered dict that tracks the byte size of what
+it holds and evicts least-recently-used entries past its budget
+(``[cache].max_memory_mb`` for files). The module-level instances (files,
+skills, …) are shared by the ``caching`` facades. ``_bump_file_hits`` counts a
+RAM hit on the persisted ``file_cache`` row so hit counts survive restarts.
+"""
 
 import warnings
 from collections import OrderedDict

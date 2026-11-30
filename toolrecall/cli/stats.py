@@ -1,4 +1,28 @@
-"""ToolRecall CLI — status, stats, agent, trend, context, and failure commands."""
+"""CLI — reporting commands. All read-only except ``invalidate`` and
+``reset-stats`` (which banks counters rather than deleting them).
+
+Commands defined here:
+
+- ``toolrecall status`` — show cache status via daemon or directly (always
+  includes recent activity table)
+- ``toolrecall stats`` — detailed statistics as JSON
+- ``toolrecall agent`` — list known agents and show per-agent cache stats
+- ``toolrecall trend`` — daily hit-rate trend + worst miss classes (self-serve
+  verification)
+- ``toolrecall invalidate`` — clear the cache — whole cache, one MCP server, or
+  one site
+- ``toolrecall reset-stats`` — reset the statistics window, moving counters and
+  the trend window into lifetime totals
+- ``toolrecall tool-usage`` — which agent-facing ToolRecall tools are actually
+  called, and how often
+- ``toolrecall dedup-stats`` — which tools' outputs the request dedup actually
+  stubbed, and how much
+- ``toolrecall context`` — Context Tracker inspection (``status``, ``stale``)
+- ``toolrecall failures`` — inspect and resolve normalized recurring failure
+  signatures
+
+Flags and output: ``docs/CLI.md``.
+"""
 
 import logging
 import os

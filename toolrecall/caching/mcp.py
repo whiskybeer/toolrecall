@@ -1,4 +1,28 @@
-"""ToolRecall MCP Tool-Result Caching — TTL, ETag validation, and revalidation."""
+"""MCP tool-result caching — keys, freshness and validation.
+
+- **Key** — ``_mcp_request_key``: server, tool and RFC 8785 (JCS) canonical
+  arguments, so argument order, whitespace and number spelling cannot split
+  the cache. The one place keys are derived.
+- **What is cacheable** — ``mcp_tool_is_cacheable``: the server's
+  ``readOnlyHint`` / ``destructiveHint`` annotations decide when present;
+  otherwise a write verb in the tool name makes it uncacheable. A mutating
+  tool with neither an annotation nor a write verb is still cached (known
+  residual risk).
+- **Storage** — ``cached_mcp_check`` / ``cached_mcp_store`` / ``cached_mcp``
+  (check → fetch → store), TTL from ``[mcp_multiplex].default_ttl`` or per
+  server.
+- **Validation** — rows can carry an HTTP ``ETag``. ``revalidate_mcp_entry``
+  asks the origin with ``If-None-Match`` when a row expires and
+  ``refresh_mcp_etag`` extends it on ``304``. ``cached_mcp_serve`` (the shared
+  tier) serves only rows that carry a validator; with
+  ``[mcp].require_validator`` every row without one counts as a miss, because
+  TTL-only freshness returned wrong answers on mutating sources.
+- **Repair** — ``_heal_poisoned_mcp_row`` deletes a row that stored an error
+  instead of an answer; ``invalidate_mcp_url`` / ``invalidate_mcp_server``
+  drop rows explicitly.
+
+Policy and measurements: ``docs/MCP_CACHE_POLICY.md``.
+"""
 
 import logging
 import re

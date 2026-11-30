@@ -1,4 +1,19 @@
-"""ToolRecall Proxy Dedup, Sampling Bypass & Resilience Policy Helpers."""
+"""Forward-proxy policy helpers: request-body dedup, sampled requests, resilience.
+
+- **Dedup** — ``_maybe_dedup_body`` runs ``toolrecall.dedup`` on
+  ``/chat/completions`` and ``/messages`` bodies when ``[forward_proxy] dedup``
+  is on (default off). The first copy of a repeated block stays byte-exact, so
+  provider prompt caching is unaffected. Knobs: ``TOOLRECALL_DEDUP_MIN_CHARS``
+  (800), ``TOOLRECALL_DEDUP_PROTECT_LAST`` (2, or 0 for the ``claude-code`` /
+  ``antigravity`` profiles), ``TOOLRECALL_DEDUP_MEDIA``. Fail-open.
+- **Sampled requests** — with ``[forward_proxy] bypass_sampled`` on, a request
+  with an explicit ``temperature > 0`` is never answered from cache
+  (default off: cache transparently).
+- **Cache category** — dedup-capable LLM paths are accounted as
+  ``llm_passthrough``, everything else as ``api_cache``.
+- **Resilience** — readers for the ``[resilience]`` table (coalescing, retry,
+  circuit breaker; see ``toolrecall.resilience``).
+"""
 
 import json
 import logging

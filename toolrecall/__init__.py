@@ -1,5 +1,18 @@
-"""
-ToolRecall — Universal Tool-Output Cache for LLM Agents.
+"""ToolRecall — deterministic execution layer for LLM agent tools.
+
+One local daemon caches and replays tool calls and LLM requests, trims context
+that need not be resent, pools MCP servers and enforces a filesystem and
+terminal policy. Agents reach it through the forward proxy (``proxy``), the MCP
+bridge (``mcp_bridge``), the ``.pth`` shim (``shim``) or the Python client
+(``client``); the daemon itself is ``daemon``.
+
+Layering, enforced by ``tests/test_architecture_boundaries.py``: ``keys``
+(pure key derivation) → ``engine`` (storage) → ``telemetry`` → ``caching``
+(domain caches) → runtime shells (``daemon``, ``proxy``, ``cli``,
+``mcp_bridge``); ``config`` and ``security`` sit beside them, ``extras`` on top.
+
+Importing this package is cheap: the cache functions listed in ``__all__`` are
+loaded lazily on first attribute access. Docs: ``docs/README.md``.
 """
 
 # lazy imports — avoid loading cache (and its DB connection) at import time.

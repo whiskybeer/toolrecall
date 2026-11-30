@@ -1,4 +1,29 @@
-"""ToolRecall CLI — daemon lifecycle, proxy, MCP, serve, logs, top, and healthcheck."""
+"""CLI — daemon lifecycle and the servers it runs.
+
+Commands defined here:
+
+- ``toolrecall config-set`` — set one config value in ``toolrecall.toml``
+- ``toolrecall serve`` — start the forward proxy (caches LLM API responses)
+- ``toolrecall mcp`` — run the MCP bridge (what agents launch); ``mcp list``
+  shows registered servers
+- ``toolrecall debug`` — start minimal debug/demo server on :8572
+- ``toolrecall daemon`` — start the daemon (cache, MCP bridge, forward proxy
+  on ``:8569``), or ``stop`` / ``status`` it; what the autostart service runs
+- ``toolrecall proxy`` — attach/detach Hermes' LLM traffic to the ToolRecall
+  API proxy
+- ``toolrecall nginx`` — generate an nginx reverse-proxy config for the forward
+  proxy
+- ``toolrecall stop`` — stop the ToolRecall daemon and revert agent proxy
+  base-URL wiring
+- ``toolrecall restart`` — health check + restart via systemd: config check →
+  systemctl --user restart → verify
+- ``toolrecall logs`` — tail/filter the rotating ToolRecall log (payload-free,
+  redacted)
+- ``toolrecall top`` — live TUI dashboard (curses, zero deps)
+- ``toolrecall healthcheck`` — run the generalized daemon/cache healthcheck
+
+Flags and output: ``docs/CLI.md``.
+"""
 
 import logging
 import os

@@ -1,4 +1,16 @@
-"""ToolRecall Work Ledger — content-addressed artifact memoization."""
+"""Work ledger — remember the result of an expensive evaluation, keyed by content.
+
+For loops that evaluate the same unit of work repeatedly (an evolutionary
+search scoring candidate programs, a prompt optimiser scoring variants), the
+ledger records each *paid* evaluation under a content-addressed key
+(``toolrecall.keys.work_key``) so it is never paid for twice.
+
+- ``work_store(key, metrics)`` — record a result; returns False when the unit
+  already had one (first writer wins).
+- ``work_lookup(key)`` — the recorded result, or None.
+
+Used by the OpenEvolve adapter (``toolrecall.adapters.openevolve``).
+"""
 
 import json
 import time

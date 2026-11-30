@@ -1,4 +1,27 @@
-"""ToolRecall CLI — knowledge-base and memory indexing commands."""
+"""CLI — knowledge-DB indexing (FTS5 search behind ``docs_search``).
+
+These commands build a search index; they do not warm the file cache.
+
+Commands defined here:
+
+- ``toolrecall index`` — index skills and scanned directories (``--memory``,
+  ``--antigravity``, ``--claude``, ``--all`` add sources)
+- ``toolrecall index-antigravity`` — index Antigravity skills, plugins, and
+  conversation artifacts into FTS5 knowledge base
+- ``toolrecall index-claude`` — index Claude Code commands, skills, and
+  instructions into FTS5 knowledge base
+- ``toolrecall index-compact`` — rebuild the FTS index and VACUUM the knowledge
+  DB (reclaim bloat)
+- ``toolrecall index-remote`` — sync remote doc sources ([[sources.remote]])
+  into the knowledge database
+- ``toolrecall docs-rejects`` — which remote pages are skipped or flagged most,
+  and for what reason
+- ``toolrecall index-memory`` — index agent persistent memory stores
+  (MEMORY.md, USER.md) into knowledge DB
+- ``toolrecall index-dir`` — index a directory into the knowledge database
+
+Flags and output: ``docs/CLI.md``.
+"""
 
 import logging
 import os

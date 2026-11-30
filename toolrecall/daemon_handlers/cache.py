@@ -1,4 +1,18 @@
-"""ToolRecall Daemon Handlers — file, terminal, browser, API, and work-ledger cache RPCs."""
+"""Daemon RPC handlers for the cache layers (mixed into ``DaemonServer``).
+
+Each ``_handle_<cmd>`` receives one decoded request from the transport and
+calls the matching ``toolrecall.caching`` function. Reads, writes, patches and
+terminal commands pass the security gate first (path allowlist, terminal
+policy, per-client policy for remote callers); ``refresh_file`` needs no gate
+because it only re-reads what was already allowed. Failed tool calls are
+recorded in the failure ledger (best effort).
+
+Commands: ``read``, ``write``, ``patch``, ``skill``, ``terminal``,
+``shell_exec``, ``refresh_file``, ``invalidate``, ``status``, the
+``browser_*`` and ``api_*`` cache commands, ``api_forget`` (run-scoped
+forgetting), ``work_store`` / ``work_lookup`` (work ledger), and the
+accounting inputs ``dedup_tokens`` (bridge stubs) and ``local_hits`` (shim).
+"""
 
 from typing import TYPE_CHECKING, Any
 

@@ -1,4 +1,11 @@
-"""ToolRecall Proxy Debug/Demo Server."""
+"""``toolrecall debug`` — minimal HTTP demo server for trying the cache by hand.
+
+Four GET endpoints on ``127.0.0.1:8572`` that call the daemon over its normal
+transport: ``/read?path=`` (``cached_read``; relative paths resolve against the
+server's cwd), ``/term?cmd=`` (``cached_terminal``, subject to the terminal
+policy), ``/stats`` and ``/health``. For demos and manual testing only; agents
+use the MCP bridge, the shim or the forward proxy.
+"""
 
 import http.server
 import json

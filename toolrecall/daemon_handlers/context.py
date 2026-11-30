@@ -1,4 +1,18 @@
-"""ToolRecall Daemon Handlers — Context Tracker & compaction RPCs."""
+"""Daemon RPC handlers for the Context Tracker (``toolrecall.context_tracker``).
+
+Checkpoint lifecycle — ``context_set_checkpoint``, ``context_get_dirty``
+(dirty vs clean files since the checkpoint), ``context_get_hint`` (the short
+drop hint the MCP bridge appends to tool results), ``context_get_stale``
+(files read and later overwritten), ``context_get_stats``, ``context_reset``.
+``context_arm`` starts tracking from transport activity, so agents that never
+call ``set_checkpoint`` are still measured.
+
+Compaction and attribution — ``context_compacted`` records that a harness
+compacted its transcript and builds a handoff manifest
+(``context_get_manifest``, metadata only); ``context_get_anchors`` and
+``context_attribute_turn`` let the forward proxy attribute a turn's tokens and
+cost to the tracked files it carried. User docs: ``docs/CONTEXT_TRACKER.md``.
+"""
 
 from typing import TYPE_CHECKING, Any
 

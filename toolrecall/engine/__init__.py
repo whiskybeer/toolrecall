@@ -1,4 +1,17 @@
-"""ToolRecall Layer-1 local caching engine (RAM LRU + SQLite/libSQL I/O + GC)."""
+"""Layer 1 — the local caching engine.
+
+- ``db`` — SQLite/libSQL schema, the shared connection and ``config``
+  handle, off-path integrity checks, dump/restore recovery, the
+  sensitive-path check.
+- ``lru`` — in-memory LRU tiers in front of SQLite.
+- ``pipeline`` — shared lookup helpers (stale-while-revalidate, adaptive TTL,
+  size caps) for the Layer-2 caches.
+- ``ttl`` — TTL and size-limit readers.
+- ``gc`` — ``invalidate_all`` and the periodic ``garbage_collect``.
+
+Must not import telemetry, caching or any runtime shell (enforced by
+``tests/test_architecture_boundaries.py``).
+"""
 
 from toolrecall.engine.db import (  # noqa: F401
     SCHEMA,

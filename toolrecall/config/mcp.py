@@ -1,4 +1,20 @@
-"""ToolRecall Config — MCP Security Gate & MCP Multiplexer properties."""
+"""``Config`` properties for MCP access policy and the MCP multiplexer.
+
+- ``[mcp]`` — ``allowed_paths`` (default-deny path allowlist),
+  ``allow_terminal`` / ``allowed_terminal_commands``, ``allow_invalidate``,
+  ``emit_context_hints``, per-client hint policy (``[mcp.clients."<name>"]``).
+- ``[security]`` — ``tool_access_control`` / ``dangerous_tool_keywords``
+  (default-deny for state-changing tools), the cognitive and AST injection
+  checks, ``allow_symlink_escapes``.
+- ``[mcp_multiplex]`` — ``enabled``, ``servers``, gateway mode
+  (``gateway``, ``gateway_exclude``, ``gateway_exclude_tools``),
+  ``scoped_env``, ``idle_minutes``, ``default_ttl``, ``transparent_cache``,
+  ``fetch_revalidate``.
+
+``mcp_multiplex_servers_config`` resolves each configured server name to a
+launch command: an explicit ``[mcp_multiplex.servers_config]`` entry, else the
+registry in ``toolrecall.mcp_registry``.
+"""
 
 import os
 import sys

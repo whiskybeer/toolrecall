@@ -1,4 +1,24 @@
-"""ToolRecall File & Skill Caching — hybrid RAM LRU + SQLite file I/O cache."""
+"""File and skill caching — what ``read_file`` / ``cached_read`` and the shim use.
+
+- ``cached_read(path)`` — lookup order RAM LRU → SQLite → disk. An entry is
+  valid while the file's mtime and size match; ``[cache].file_ttls`` /
+  ``file_ttl`` can instead trust an entry for N seconds without a stat
+  (``> 0``) or never cache a path class (``0``). Sensitive paths (``.env``,
+  ``~/.ssh``, …) and files over ``[cache].max_file_mb`` are never cached.
+  ``source="agent_tool"`` marks reads that would otherwise reach a model,
+  so hits count as context savings, not just disk I/O avoided.
+- ``cached_write`` / ``cached_patch`` — skip a write whose content is already
+  on disk, a patch already applied; both update the cache entry.
+- ``invalidate_file`` / ``refresh_file`` — drop one entry; refresh also
+  re-reads it (MCP ``cache_refresh_file``).
+- ``cached_skill(name)`` — a skill directory (``SKILL.md`` and linked files)
+  as one blob, valid until a file in it changes, is added or removed;
+  ``[cache].skill_ttl`` adds a maximum age.
+
+Callers pass paths as given; ``_resolve_cache_path`` makes them absolute so
+the same file has one identity. Unchanged-file stubs for repeat reads are
+built on top of this in ``shim_stub`` / ``stub_core``.
+"""
 
 import logging
 import os

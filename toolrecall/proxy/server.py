@@ -1,4 +1,29 @@
-"""ToolRecall Forward Proxy HTTP Server & Request Handler."""
+"""ToolRecall forward proxy — HTTP server and request handler (``:8569``).
+
+Agents reach it by URL redirection (``OPENAI_BASE_URL=http://localhost:8569/v1``,
+``ANTHROPIC_BASE_URL=http://localhost:8569``); no TLS interception, headers
+and body pass through intact. ``run_forward_proxy`` binds the threaded server;
+the daemon starts it automatically, ``toolrecall serve`` runs it standalone.
+
+One request through ``ForwardProxyHandler._handle``:
+
+1. ``_resolve_target`` — upstream host and path from ``X-Target-Host``,
+   ``Host``, the path prefix and the API-key prefix. ``_host_allowed`` is the
+   SSRF guard: only known LLM hosts plus ``[forward_proxy].extra_hosts``.
+2. ``_read_body`` — the opt-in rewrites, in this order: Working Set eviction
+   (``working_set_policy``), request-body dedup (``dedup_policy``), wire-prefix
+   stabilisation (``prefix``), egress credential scan (``toolrecall.egress``).
+   Everything after this step sees the rewritten body.
+3. ``_request_policy`` — no-cache headers, sampled requests, the
+   canonicalization profile (``canon``) and the cache key
+   (``toolrecall.keys``).
+4. Serve: streaming (SSE relayed chunk by chunk, then reconstructed and
+   stored), no-cache passthrough, cache hit (replayed, also as synthetic SSE
+   for streaming clients) or miss (forwarded with optional retry, 2xx stored).
+
+Every request appends one row to the usage CSV (``usage``) with agent, model
+and session attribution (``attribution``). Only 2xx responses are cached.
+"""
 
 import http.client
 import http.server

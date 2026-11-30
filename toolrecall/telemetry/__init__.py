@@ -1,4 +1,13 @@
-"""ToolRecall telemetry and cache accounting subsystem."""
+"""Accounting — what the caches did, and what reached a model.
+
+- ``stats`` — hit/miss counters, token tallies, the access log, per-agent
+  statistics, banking of history on reset.
+- ``usage_lane`` — read-only accounting over the forward proxy's usage CSV
+  and Working Set decision log (the Anthropic lane).
+
+Depends only on Layer 1 (``toolrecall.engine``); never on caching, proxy,
+MCP or the daemon.
+"""
 
 from toolrecall.telemetry.stats import (  # noqa: F401
     TOOL_USAGE_TRACKED,

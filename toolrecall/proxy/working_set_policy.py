@@ -1,4 +1,31 @@
-"""ToolRecall Forward Proxy Lossless Working-Set Policy (OpenAI/OpenRouter default ON; Anthropic opt-in)."""
+"""Forward-proxy Working Set policy: when to evict, how much, and what to replay.
+
+The eviction itself (choosing blocks, writing stubs, archiving bodies under
+``ws_evicted/``) lives in ``toolrecall.working_set``. This module decides, per
+request, whether and how it runs:
+
+- **Switches** — ``[forward_proxy] working_set`` (default on) and
+  ``working_set_anthropic`` (default off); ``X-ToolRecall-No-Working-Set: 1``
+  opts a request out.
+- **Provider detection** — ``/messages`` paths and bodies carrying Anthropic
+  ``cache_control`` use the Anthropic policy (cache writes cost 1.25×, or 2×
+  for ``ttl: "1h"``); everything else the OpenAI/OpenRouter policy (1.0×).
+  ``_load_ws_config`` picks trigger/target/batch sizes per provider and TTL;
+  ``working_set.json`` (``TOOLRECALL_WORKING_SET_CONFIG``) overrides them.
+- **Sticky state** — evictions are remembered per conversation
+  (``TOOLRECALL_WORKING_SET_STATE``) and replayed into later, longer requests
+  of the same conversation, so a rerun sends byte-identical bodies.
+- **Anthropic breakpoint pinning** — moves Claude Code's redundant fourth
+  ``cache_control`` breakpoint to the last wave's boundary, keeping at most
+  four, never inside ``thinking`` blocks.
+- **Housekeeping** — every allow/refuse decision is one JSON line in
+  ``working_set_decisions.jsonl``; archived blobs still referenced are
+  touched, the rest pruned by age, total size and file count.
+
+Entry point: ``_maybe_working_set_body(body, path)`` → ``(body, stats|None)``,
+fail-open (any error returns the original body). User docs:
+``docs/WORKING_SET.md``.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,10 @@
-"""ToolRecall Browser Page Cache."""
+"""Browser page cache — rendered page content keyed by a caller-chosen key.
+
+``cached_browser_check`` / ``cached_browser_store`` back the client's
+``cached_browser_*`` calls: a browser-automation tool stores the text of a
+page it rendered and gets it back on the next visit within the TTL, instead
+of driving the browser again. Expired rows count as misses.
+"""
 
 import time
 import warnings

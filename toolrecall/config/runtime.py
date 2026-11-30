@@ -1,4 +1,14 @@
-"""ToolRecall Config — Normalizer, Shim, Context Tracker, and Updater properties."""
+"""``Config`` properties for the normalizer, the OS shim, the Context Tracker and
+the auto-updater.
+
+- ``[norm]`` — ``sort_lists``, ``strip_strings`` (cache-key normalisation,
+  ``toolrecall.normalizer``).
+- ``[shim]`` — ``exclude_prefixes``, ``stub_ttl``, ``stub_max_consecutive``,
+  ``required_venvs`` (also ``TOOLRECALL_SHIM_REQUIRED_VENVS``).
+- ``[tracker]`` — ``persist_ttl``, ``ignore_read_prefixes``.
+- ``[update]`` — ``enabled`` (``TOOLRECALL_UPDATE_CHECK``), ``index_url``,
+  ``auto_apply`` (``TOOLRECALL_UPDATE_AUTO_APPLY``), ``check_interval_hours``.
+"""
 
 import os
 from typing import TYPE_CHECKING, Any

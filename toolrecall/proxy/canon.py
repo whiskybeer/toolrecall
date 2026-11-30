@@ -1,4 +1,28 @@
-"""ToolRecall Proxy Canonicalizers — provider-specific request canonicalization."""
+"""Forward-proxy request canonicalization — make near-identical requests share a key.
+
+Agents put volatile text into otherwise identical prompts: timestamps, session
+ids, git SHAs, tool-result order, per-session timeouts. A canonicalization
+profile strips or normalises such fields **for the cache key only**; the
+request forwarded to the provider is unchanged.
+
+Profiles (``_canonicalize_body(body, profile)``):
+
+- ``warp`` — the Warp conversation-context sections and environment objects.
+- ``hermes`` — warp's text rules plus Hermes' skill lists and blank-line drift.
+- ``claude-code`` — hermes rules, ``cache_control`` markers dropped, tool
+  results ordered by ``tool_use_id``, Grep results order-independent,
+  ``default <n> ms`` timeouts in tool definitions replaced.
+- ``antigravity`` — the metadata timestamp and parallel tool-call order.
+- ``*-nogit`` variants and ``TOOLRECALL_IGNORE_GIT_CONTEXT`` — also normalise
+  git status, recent SHAs and the user's e-mail (``_normalize_git_context``).
+
+A profile is chosen per request by ``X-ToolRecall-Canonicalize`` or, without
+the header, ``[forward_proxy] canonicalize_default`` (default: none).
+``_key_trace`` writes per-request key material when
+``TOOLRECALL_KEY_TRACE_DIR`` is set (read with ``toolrecall keytrace``).
+``_sse_complete`` tells a finished SSE stream from a truncated one before it
+is stored. Contract, experiments and known risks: ``docs/CANONICALIZATION.md``.
+"""
 
 import json
 import logging
