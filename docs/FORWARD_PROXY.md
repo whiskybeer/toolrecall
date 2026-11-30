@@ -274,6 +274,35 @@ independent random draws from the provider:
 - **Prefix regression tracking (always-on telemetry):** For multi-turn LLM payloads (`/v1/chat/completions`, `/v1/messages`, Gemini `generateContent`), `proxy_usage.csv` records `prefix_hash` and `cache_bust_tokens` when a previously stable conversation prefix diverges mid-session. Summarize recent busts with `toolrecall stats` (`prefix_busts`).
 - **Wire prefix stabilization (`stabilize_prefix = true` default):** Enabled by default via `[forward_proxy] stabilize_prefix = true` (`TOOLRECALL_STABILIZE_PREFIX=0` to disable) or per request via `X-ToolRecall-Stabilize-Prefix: 1|0`. Only historical turns (`messages[:-1]`) have volatile runtime timestamps/paths normalized; the latest turn is always forwarded byte-exact.
 
+## Usage Log & Live Accounting
+
+`~/.toolrecall/proxy_usage.csv` is the billed-prompt record for every proxied request (header v5,
+17 columns). Beyond tokens (`prompt_tokens`, `completion_tokens`, `cache_read_tokens`,
+`cache_write_tokens`), cost and prefix telemetry, it carries **attribution**:
+
+- `agent_id` — `X-ToolRecall-Agent` header or `TOOLRECALL_AGENT_ID` env.
+- `model` — the request body's `model` field.
+- `session` — `X-ToolRecall-Run-Id` / `X-ToolRecall-Run`, `TOOLRECALL_RUN_ID`, else the body's
+  `metadata.user_id`. Claude Code declares that as semicolon-delimited pseudo-JSON
+  (`{"device_id":"…";"account_uuid":"…";"session_id":"…"}`), so the session id is extracted from
+  it; clients that declare nothing leave the column empty and are counted as `unattributed`.
+
+Attribution is telemetry only: it never enters a cache key, canonical body or dedup decision. Rows
+written before v5 read back as empty attribution (no migration).
+
+`prompt_tokens` is what the provider billed as prompt: OpenAI-compatible usage already includes the
+cached prefix, while Anthropic's `input_tokens` excludes it — there the column is
+`input + cache_read + cache_creation`. Mixing the two conventions understates a Claude Code turn by
+the whole cache-write size.
+
+Allowed working-set waves in `working_set_decisions.jsonl` carry `provider`, `agent`, `model` and
+`session` too, which is what makes the live lane possible: `toolrecall status` and `toolrecall top`
+render **Anthropic lane (24h)** from one function (`usage.anthropic_lane`) — `sent` (billed prompt
+tokens, replays excluded), `kept off wire` (wave `saved_tokens` for `provider=anthropic`),
+`share_pct = evicted / (sent + evicted)`, plus `replays`/`replay_tokens` for requests answered from
+`api_cache` without touching the provider. Treat it as context headroom, not a dollar saving: 1h
+cache writes cost 20:1 against reads.
+
 ## Outbound Egress Credential Guard (opt-in)
 
 Configured via `[security] egress_mode` (`off | warn | redact | block`, default `off`, env `TOOLRECALL_EGRESS_MODE`) and `[security] egress_allow_rules` (`TOOLRECALL_EGRESS_ALLOW_RULES`). Scans outbound POST proxy payloads and multiplexed MCP arguments against anchored credential patterns (API keys, GitHub PATs, AWS access keys, PEM private keys, Slack tokens) without storing matched secrets. In `block` mode, proxy requests return HTTP `400` and MCP calls return a security error; all findings record an `egress_guard` event.
