@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Shim drift detection ignored the whole `config/` package** (`toolrecall/extras/venvs.py`). The content fingerprint that decides whether a venv runs current shim code still listed `config.py`, which had become the `config/` package. The file hashed as `<missing>` on both sides, so a venv with outdated config code (`load_config` runs in every shimmed process) reported ✅ in sync. A manifest entry ending in `/` now covers every `.py` file in that subpackage, including modules added later. A new test fails if a manifest entry does not exist in the package.
+
 ### Documentation
 - **References to modules that became packages are fixed, and the guard now catches them** (`tests/test_module_integrity.py`). `docs/CLI.md`, `docs/CONFIG_REFERENCE.md` and `docs/TESTING.md` still cited `toolrecall/cli.py`, `config.py` and `proxy.py`. The test accepted a cited `x.py` whenever an `x/` package existed, so it never flagged them. Each `CLI.md` command now names the module that defines it.
 - **`docs/CLI.md` covers every command.** New sections: `tool-usage`, `index-remote`, `docs-rejects`, `index-compact`, `logs`, `update`. `init` writes `.env` to `~/.config/toolrecall/`, not `~/.toolrecall/`. The `debug` section notes that its default port `8570` is also the `[network].port` default.

@@ -280,7 +280,10 @@ class TestShimManifestDrift(unittest.TestCase):
         for d in (self.a, self.b):
             os.makedirs(d)
         for name in venv_mod._SHIM_MANIFEST_FILES:
+            if name.endswith("/"):
+                name += "__init__.py"
             for d in (self.a, self.b):
+                os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
                 with open(os.path.join(d, name), "w") as fh:
                     fh.write(f"# {name}\n")
 
@@ -304,6 +307,42 @@ class TestShimManifestDrift(unittest.TestCase):
 
     def test_half_removed_copy_is_not_a_match(self):
         os.remove(os.path.join(self.b, "stub_core.py"))
+        self.assertNotEqual(venv_mod._manifest_of(self.a), venv_mod._manifest_of(self.b))
+
+    def test_manifest_entries_exist_in_package(self):
+        """A stale entry hashes as <missing> on both sides and hides all drift.
+
+        ``config.py`` stayed in the manifest after it became the ``config/``
+        package, so a venv with old config code still fingerprinted as in sync.
+        """
+        pkg = os.path.dirname(os.path.abspath(venv_mod.__file__))
+        pkg = os.path.dirname(pkg)  # toolrecall/extras -> toolrecall
+        for entry in venv_mod._SHIM_MANIFEST_FILES:
+            with self.subTest(entry=entry):
+                if entry.endswith("/"):
+                    self.assertTrue(os.path.isfile(os.path.join(pkg, entry, "__init__.py")))
+                else:
+                    self.assertTrue(os.path.isfile(os.path.join(pkg, entry)))
+
+    def test_subpackage_change_changes_fingerprint(self):
+        """Editing any module of a ``dir/`` entry is drift."""
+        with open(os.path.join(self.b, "config", "__init__.py"), "a") as fh:
+            fh.write("# drift\n")
+        self.assertNotEqual(venv_mod._manifest_of(self.a), venv_mod._manifest_of(self.b))
+
+    def test_module_added_to_subpackage_changes_fingerprint(self):
+        with open(os.path.join(self.b, "config", "extra.py"), "w") as fh:
+            fh.write("# new module\n")
+        self.assertNotEqual(venv_mod._manifest_of(self.a), venv_mod._manifest_of(self.b))
+
+    def test_subpackage_non_py_files_are_ignored(self):
+        os.makedirs(os.path.join(self.b, "config", "__pycache__"))
+        with open(os.path.join(self.b, "config", "notes.txt"), "w") as fh:
+            fh.write("x")
+        self.assertEqual(venv_mod._manifest_of(self.a), venv_mod._manifest_of(self.b))
+
+    def test_missing_subpackage_is_not_a_match(self):
+        shutil.rmtree(os.path.join(self.b, "config"))
         self.assertNotEqual(venv_mod._manifest_of(self.a), venv_mod._manifest_of(self.b))
 
     def test_empty_dir_has_no_manifest(self):

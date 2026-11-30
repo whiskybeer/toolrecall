@@ -387,13 +387,19 @@ def _importable(python: str, mod: str) -> bool:
 #: editable/overlay install keeps whatever dist-info version it was first
 #: installed with, and a repo runs ahead of ``__version__`` between releases.
 #: Version strings therefore cannot see dev-ahead drift — content can.
+#: An entry ending in ``/`` stands for every ``.py`` file directly in that
+#: subpackage, so a module added to it is covered without editing this list.
+#: Every entry must exist in the shipped package (``test_venvs`` enforces it):
+#: a stale name hashes as ``<missing>`` on BOTH sides and silently hides drift —
+#: ``config.py`` stayed here after it became ``config/``, and config changes
+#: never flagged a venv as stale.
 _SHIM_MANIFEST_FILES = (
     "shim.py",
     "shim_stub.py",
     "stub_core.py",
     "client.py",
     "keys.py",
-    "config.py",
+    "config/",
 )
 
 #: Overlay .pth name — the file ``scripts/repo_overlay.py`` writes for the pipx
@@ -419,18 +425,42 @@ def _read_bytes(path: str) -> bytes:
         return fh.read()
 
 
+def _manifest_names(pkg_dir: str) -> List[str]:
+    """Expand ``_SHIM_MANIFEST_FILES`` into sorted package-relative file names.
+
+    A ``dir/`` entry becomes its ``.py`` files (POSIX-style names, so the
+    fingerprint is platform-independent). A missing or empty directory stays as
+    the bare entry, which ``_manifest_of`` then marks ``<missing>``.
+    """
+    names: List[str] = []
+    for entry in _SHIM_MANIFEST_FILES:
+        if not entry.endswith("/"):
+            names.append(entry)
+            continue
+        try:
+            files = sorted(f for f in os.listdir(os.path.join(pkg_dir, entry)) if f.endswith(".py"))
+        except OSError:
+            files = []
+        if files:
+            names.extend(entry + f for f in files)
+        else:
+            names.append(entry)
+    return sorted(names)
+
+
 def _manifest_of(pkg_dir: str) -> Optional[str]:
     """Content fingerprint of the shim modules in ``pkg_dir`` (None if absent).
 
-    Name + bytes of every file in ``_SHIM_MANIFEST_FILES``, in sorted order, in
-    one ``content_digest``. Missing files are marked explicitly, so a
-    half-removed copy cannot fingerprint the same as a complete one.
+    Name + bytes of every file in ``_SHIM_MANIFEST_FILES`` (``dir/`` entries
+    expanded), in sorted order, in one ``content_digest``. Missing files are
+    marked explicitly, so a half-removed copy cannot fingerprint the same as a
+    complete one.
     """
     from toolrecall.keys import content_digest
 
     parts: List[bytes] = []
     found = False
-    for name in sorted(_SHIM_MANIFEST_FILES):
+    for name in _manifest_names(pkg_dir):
         parts.append(name.encode("utf-8"))
         try:
             parts.append(_read_bytes(os.path.join(pkg_dir, name)))

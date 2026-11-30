@@ -334,8 +334,11 @@ deploy a non-`main` checkout — the hook runs after every commit, on whatever
 branch is checked out — unless `--force` is passed.
 
 **Scope:** the fingerprint covers the modules that decide shim behaviour
-(`shim.py`, `shim_stub.py`, `stub_core.py`, `client.py`, `keys.py`,
-`config.py`). Daemon-only changes do not flag drift.
+(`shim.py`, `shim_stub.py`, `stub_core.py`, `client.py`, `keys.py` and every
+module of the `config/` package). Daemon-only changes do not flag drift.
+Up to 0.8.28 the list named `config.py`, which had become the `config/`
+package, so config changes never flagged a venv as drifted. Run
+`toolrecall shim --status` once after upgrading.
 
 ---
 
