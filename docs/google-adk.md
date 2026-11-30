@@ -7,12 +7,12 @@
 
 - [Why ADK?](#why-adk)
 - [Four Integration Paths](#four-integration-paths)
-  - [1. Forward Proxy — no code, maximum impact](#1-forward-proxy---no-code-maximum-impact)
+  - [1. Forward Proxy — no code, maximum impact](#1-forward-proxy--no-code-maximum-impact)
   - [2. Agent-Agnostic Runtime Patch — file-read level](#2-agent-agnostic-runtime-patch--file-read-level)
   - [3. Embedded Library — deepest integration](#3-embedded-library--deepest-integration)
   - [4. `@cached_tool` — cache ADK tool results](#4-cached_tool--cache-adk-tool-results)
 - [ADK-Specific Considerations](#adk-specific-considerations)
-- [Expected Benchmark Impact](#expected-benchmark-impact)
+- [Measured Impact](#measured-impact)
 - [Limitations](#limitations)
 
 ---
@@ -160,6 +160,7 @@ ADK's `MCPToolset` wraps MCP tools into ADK tools. The Forward Proxy caches *API
 | **ADK changes** | ⚡ One decorator per tool |
 | **Setup** | `from toolrecall.adapters.google_adk import cached_tool` (daemon running) |
 | **Caches** | Return values of tools that call APIs, search or query — code the `open()` shim can't see |
+| **Saves** | Tool execution time, external API calls and rate-limit budget. **Not LLM tokens** — the model sees the same result either way. |
 
 ```python
 from toolrecall.adapters.google_adk import cached_tool
@@ -188,7 +189,18 @@ A wrong cache hit is a bug, not a missed saving, so the decorator is conservativ
 | **Fidelity** | Only results that survive a JSON round trip unchanged are stored. Tuples, dataclasses, `bytes`, sets and non-string dict keys are returned live and not cached, so a hit never has a different type from a miss. Non-JSON arguments bypass the cache for that call. |
 | **Daemon down** | Runs live; nothing is read, written or invalidated. |
 
-**Measured** (scripted fix-a-bug agent, DeepSeek V4.1 Flash via OpenRouter, 4 sessions per arm, own DB per arm; one remote lookup per session with a simulated 150 ms latency). This measures the *tool layer*: caching a tool result does not by itself reduce LLM tokens.
+**When it pays off.** Use it for tools that are slow, billed or rate-limited *and* called repeatedly with the same arguments, across turns, sessions or agents, and whose results don't change within the TTL (package registries, issue trackers, documentation search, config services). Skip it for fast local tools: a cache hit costs about 0.8 ms, more than a plain local function call, so caching `read_file` is a net loss — use the `open()` shim for files. Skip it for tools whose result changes between calls.
+
+**Measured — real HTTP tools** (a PyPI lookup and a GitHub repo-stats call, 3 packages per session, the same request repeated in 5 sessions; DeepSeek V4.1 Flash via OpenRouter; own database per arm, TTL 600 s):
+
+| Arm | Tool calls | Real HTTP calls | Time inside live tools | Median session wall time | LLM input tokens |
+|-----|:--:|:--:|:--:|:--:|:--:|
+| no cache | 30 | 30 | 3.8 s | 2.55 s | 6597 |
+| `@cached_tool` | 30 | **6** | 0.5 s | 2.16 s | 6588 |
+
+The first session fills the cache; sessions 2–5 made no HTTP calls. Wall time barely moves because the LLM round trips dominate and these public APIs answer in 0.1–0.4 s; the tool time saved is about 0.5 s per session. The practical gains are the external calls not made (GitHub's unauthenticated limit is 60 requests per hour) and the latency of slower or billed APIs. LLM tokens do not change. One model, n = 5 sessions, repeated identical requests, so this is the best case for a cache.
+
+**Measured — correctness** (fix-a-bug agent with a write tool, same model, 4 sessions per arm; one remote lookup per session with a simulated 150 ms latency):
 
 | Arm | Sessions fixed | Tool calls | LLM input tokens | Live remote lookups |
 |-----|:--:|:--:|:--:|:--:|
@@ -197,7 +209,7 @@ A wrong cache hit is a bug, not a missed saving, so the decorator is conservativ
 | `@cached_tool`, default scope | 4/4 | 24 | 17.9k | 4 |
 | `@cached_tool`, lookup in its own scope | 4/4 | 24 | 17.7k | **1** |
 
-Before the fix, a cached `apply_fix` was skipped and a re-read returned the old file, so the model kept retrying (3 of 4 sessions never fixed the file). With the default scope a repeated session gets no hits, because the write in each session evicts the lookup — safe, and what the scope option is for. One model, one task, n = 4: it shows the failure mode and the fix, not a general saving.
+Before the fix, a cached `apply_fix` was skipped and a re-read returned the old file, so the model kept retrying (3 of 4 sessions never fixed the file, 2.9× the input tokens). With the default scope a repeated session gets no hits, because the write in each session evicts the lookup. That is safe, and it is what `scope=` is for. One model, one task: this shows the failure mode and the fix, not a general saving.
 
 ---
 
@@ -234,17 +246,18 @@ ADK 2.0 has **graph-based workflows** and the **Coordinator-Specialist pattern**
 
 ---
 
-## Expected Benchmark Impact
+## Measured Impact
 
-| Scenario | Without TR | With TR (Forward Proxy) | With TR (Agent-Agnostic) |
-|----------|:---------:|:-----------------------:|:------------------------:|
-| Simple Chat (20 turns) | 100% | ~40-60% | ~40-60% |
-| Debug Loop (read→edit→test ×10) | 100% | ~27-35% | ~27-35% |
-| Long-Running (7 days, daily check) | 100% | ~5-15% (massive repetition) | ~15-25% |
-| Batch Processing (N configs) | 100% | ~20-40% | ~20-40% |
-| Code Review (10 files, 5 iterations) | 100% | ~30-45% | ~25-35% |
+The only ADK numbers measured so far are the two `@cached_tool` benchmarks in
+[section 4](#4-cached_tool--cache-adk-tool-results). The percentage table that used
+to be here was an extrapolation, not a measurement, and was removed. There is no
+measured ADK result yet for the forward proxy or the `open()` shim.
 
-Forward Proxy values are **estimates** based on ToolRecall benchmarks (55K tokens in 13h real Hermes debugging). The only measured ADK numbers are the `@cached_tool` table above.
+| Question | Answer |
+|----------|--------|
+| Does `@cached_tool` reduce LLM tokens? | **No.** The model receives the same tool result whether it came from the cache or the live call (6597 vs 6588 input tokens in the HTTP benchmark). |
+| What does it save? | Tool executions: external API calls, their latency, and rate-limit budget. |
+| Where do LLM-token savings come from? | The forward proxy (byte-identical API requests) and the context tracker (clean file content dropped from context), not tool caching. |
 
 ---
 
