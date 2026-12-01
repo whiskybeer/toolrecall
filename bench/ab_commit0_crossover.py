@@ -380,8 +380,15 @@ def grade_commit0_repo(
     commit0_dir: Path | str = DEFAULT_COMMIT0_DIR,
     python_exe: str | None = None,
     timeout: int = 120,
+    ignore: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Grade ``workspace_dir`` against unmodified official Commit0 ``tests/``."""
+    """Grade ``workspace_dir`` against unmodified official Commit0 ``tests/``.
+
+    ``ignore`` adds ``--ignore=<path>`` for each entry (relative to the repo).
+    The benchmark never passes it: published results grade the full official
+    suite. Tests use it to drop simpy's wall-clock ``tests/test_rt.py``, which
+    fails under machine load ("Simulation too slow") rather than on code.
+    """
     src_tests = Path(commit0_dir) / repo / "tests"
     if not src_tests.is_dir():
         raise FileNotFoundError(f"Official tests not found: {src_tests}")
@@ -401,6 +408,7 @@ def grade_commit0_repo(
         if repo == "tinydb":
             env["PYTHONPATH"] = str(grade_dir)
             cmd = [py, "-m", "pytest", "-o", "addopts=", "--tb=no", "-q", "tests"]
+            cmd[3:3] = [f"--ignore={p}" for p in ignore]
         elif repo == "simpy":
             env["PYTHONPATH"] = str(grade_dir / "src")
             cmd = [
@@ -409,6 +417,7 @@ def grade_commit0_repo(
                 "pytest",
                 "--ignore=tests/test_benchmark.py",
                 "--ignore=tests/test_version.py",
+                *[f"--ignore={p}" for p in ignore],
                 "--tb=no",
                 "-q",
                 "tests",
@@ -454,7 +463,15 @@ def grade_commit0_repo(
         # local checkout or pytest version can collect more (tinydb gold
         # collects 201 here). Grade against what pytest actually ran so
         # pass_pct never exceeds 100% and "N/N" means every test passed.
-        expected_total = max(expected_total, passed + failed + errors + skipped)
+        # Skips are environment-dependent (commit0's tinydb skips its YAML
+        # tests when the `yaml` extra is absent) and are not a grading result,
+        # so only what actually executed may enter the denominator. Otherwise
+        # "N/N" is unreachable in any environment with an optional dependency
+        # missing.
+        graded = passed + failed + errors
+        # With ``ignore`` the pinned count describes a suite this run did not
+        # grade, so only what pytest actually ran is the denominator.
+        expected_total = graded if ignore else max(expected_total, graded)
     denom = max(1, expected_total)
     pass_pct = round(100.0 * passed / denom, 2)
     return {
