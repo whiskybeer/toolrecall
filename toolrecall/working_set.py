@@ -69,6 +69,12 @@ __all__ = [
 POINTER_MARKER = "[toolrecall working-set]"
 
 _DEFAULT_CONTENT_KEYS = ("content", "text")
+# Single-key envelope for a scalar tool return: ``{"result": "<text>"}``. Frameworks
+# that build OpenAI tool messages from function returns (Google ADK via LiteLLM, for
+# one) wrap every non-dict return this way. Accepted as a file body only for the
+# whole payload and only from a known file-read tool — a ``result`` key next to other
+# keys is ordinary tool data, not a file.
+_RESULT_ENVELOPE_KEY = "result"
 # ``name`` covers tool payloads that identify their body by name rather than path —
 # a ``skill_view`` result is the common case. Callers gate eviction on the clean
 # set anyway, so a name collision cannot evict something they did not vouch for.
@@ -395,6 +401,8 @@ def _file_body_of(
     * ``{"path": ..., "text": ...}``
     * ``{"name": ..., "content": ...}``  (skill_view result)
     * ``{"content": ...}`` paired via ``tool_call_id`` with ``read_file({"path": ...})``
+    * ``{"result": "<text>"}`` (exactly that key, a string) paired the same way —
+      the envelope Google ADK/LiteLLM put around a ``str`` tool return
     """
     if msg.get("role") not in ("tool", "function"):
         return None
@@ -409,6 +417,13 @@ def _file_body_of(
         body = next(
             (payload[k] for k in _DEFAULT_CONTENT_KEYS if isinstance(payload.get(k), str)), ""
         )
+        if (
+            not body
+            and eff_tool in _FILE_READ_TOOLS
+            and set(payload) == {_RESULT_ENVELOPE_KEY}
+            and isinstance(payload[_RESULT_ENVELOPE_KEY], str)
+        ):
+            body = payload[_RESULT_ENVELOPE_KEY]
         if not path and body and (not eff_tool or eff_tool in _FILE_READ_TOOLS):
             path = next(
                 (str(args[k]) for k in _DEFAULT_PATH_KEYS if isinstance(args.get(k), str)),
