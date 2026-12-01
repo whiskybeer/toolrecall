@@ -30,6 +30,8 @@ import re
 import sqlite3
 import sys
 import time
+
+from toolrecall.telemetry.lane_savings import lane_savings
 from typing import Any
 
 try:
@@ -669,6 +671,14 @@ def health_header() -> dict:
     return info
 
 
+def paid_lane_snapshot() -> dict:
+    """Paid-lane savings (dollars), or {} — never raises, like the Claude lane."""
+    try:
+        return lane_savings(1.0, include_claude=False).get("hermes") or {}
+    except Exception:  # noqa: BLE001 — a dashboard must not die on data
+        return {}
+
+
 def anthropic_lane_snapshot() -> dict:
     """Live Anthropic-lane counters (24h) for the Claude Code ``/v1/messages`` path.
 
@@ -721,6 +731,7 @@ def snapshot_factory(db: str) -> dict:
         "db": db,
         "db_path": db,
         "anthropic_lane": anthropic_lane_snapshot(),
+        "paid_lane": paid_lane_snapshot(),
     }
 
 
@@ -919,6 +930,26 @@ def render_plain(snapshot: dict) -> str:
         lines.append("    models            %s" % _models)
     else:
         lines.append("WHAT YOU SAVED (24h):  no Claude traffic through the proxy yet")
+    paid = snapshot.get("paid_lane") or {}
+    if paid.get("requests") and paid.get("avoided_usd") is not None:
+        lines.append(
+            "  paid lane (hermes): avoided $%.4f today (%.1f%% of its bill) ·"
+            " eq-work %s tok · rate %s"
+            % (
+                float(paid["avoided_usd"]),
+                float(paid.get("share_pct") or 0.0),
+                human_tokens(int(paid.get("equal") or 0)),
+                paid.get("rate_source") or "-",
+            )
+        )
+        _cap = ""
+        if paid.get("capacity"):
+            _cap = " · %d requests over the 1M window" % int(paid["capacity"])
+        lines.append(
+            "    traffic %s prompt tok · %d requests%s"
+            % (human_tokens(int(paid.get("sent") or 0)), int(paid["requests"]), _cap)
+        )
+
     ctx = context_via_daemon()
     if ctx:
         lines.append("")

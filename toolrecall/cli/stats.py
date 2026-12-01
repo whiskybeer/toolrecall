@@ -164,6 +164,22 @@ def cmd_status():
                 f" ({int(lane.get('replay_tokens', 0)):,} tok never reached the provider)"
             )
             print(f"  agents: {lane_agents} | models: {lane_models}")
+            try:
+                from toolrecall.telemetry.lane_savings import lane_savings
+
+                paid = lane_savings(1.0, include_claude=False).get("hermes") or {}
+            except Exception:
+                paid = {}
+            if paid.get("requests") and paid.get("avoided_usd") is not None:
+                print("  ── Paid lane (24h) ──")
+                print(
+                    f"  avoided=${float(paid['avoided_usd']):.4f}"
+                    f" ({float(paid.get('share_pct') or 0.0):.1f}% of its bill),"
+                    f" eq-work={int(paid.get('equal') or 0):,} tok,"
+                    f" rate={paid.get('rate_source')},"
+                    f" requests={int(paid['requests'])}, sent={int(paid.get('sent') or 0):,} tok"
+                    + (f", over_window={int(paid['capacity'])}" if paid.get("capacity") else "")
+                )
         else:
             print("  ── Anthropic lane (24h): no traffic through the proxy ──")
     except Exception:

@@ -272,6 +272,12 @@ def test_action_error_paths_are_soft(seeded_db, monkeypatch):
     assert ok2 is False and msg2
 
 
+@pytest.fixture(autouse=True)
+def _no_paid_lane_reads(monkeypatch):
+    """Dashboard tests must not read the prod cache.db for paid-lane savings."""
+    monkeypatch.setattr(tui_top, "paid_lane_snapshot", lambda: {})
+
+
 # ─── Anthropic lane (24h): billed prompt vs kept off wire ────
 
 
@@ -318,6 +324,27 @@ def test_render_plain_shows_what_the_lane_saved(seeded_db, monkeypatch):
     assert "tok deduped · 1 replays" in out and "19.3K tok never sent" in out
     assert "claude-sonnet-4-5=12" in out
     assert "1 waves (1 measured)" in out
+
+
+def test_render_plain_shows_paid_lane_savings(seeded_db, monkeypatch):
+    _stub_money(monkeypatch)
+    monkeypatch.setattr(
+        tui_top,
+        "paid_lane_snapshot",
+        lambda: {
+            "requests": 12,
+            "sent": 900_000,
+            "equal": 2_000_000,
+            "avoided_usd": 0.3124,
+            "share_pct": 27.7,
+            "rate_source": "blended",
+            "capacity": 2,
+        },
+    )
+    out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
+    assert "paid lane (hermes): avoided $0.3124 today (27.7% of its bill)" in out
+    assert "eq-work 2.0M tok · rate blended" in out
+    assert "2 requests over the 1M window" in out
 
 
 def test_render_plain_quota_lane_without_a_wave_says_n_a(seeded_db, monkeypatch):
