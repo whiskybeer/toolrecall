@@ -35,11 +35,34 @@ _GOLDEN = Path(__file__).with_name("golden_rewrite.json")
 _POINTER = None  # resolved in setUpModule to keep import order explicit
 
 
+_ENV_BEFORE: dict[str, str] = {}
+
+
 def setUpModule():
     global _POINTER
     from toolrecall import working_set as ws
 
     _POINTER = ws.POINTER_MARKER
+    # Snapshot here, not in a second xunit hook: pytest runs only the FIRST module
+    # setup it finds (setUpModule before setup_module), so a separate
+    # setup_module never ran and an empty snapshot made teardown wipe conftest's
+    # TOOLRECALL_HERMETIC / NO_AUTOSTART / TRANSPORT.
+    _ENV_BEFORE.clear()
+    _ENV_BEFORE.update({k: v for k, v in os.environ.items() if k.startswith("TOOLRECALL_")})
+
+
+def tearDownModule():
+    """Undo ``corpus.configure``: it pins ~11 TOOLRECALL_* variables in os.environ.
+
+    Left in place they leaked into every later test module: the shim's default
+    exclude list read the golden workdir as TOOLRECALL_DATA_DIR, and two
+    test_shim_exclude_agent_home tests failed only in the full suite. Only
+    TOOLRECALL_* is restored; touching the rest would drop pytest's own
+    PYTEST_CURRENT_TEST mid-teardown.
+    """
+    for key in [k for k in os.environ if k.startswith("TOOLRECALL_") and k not in _ENV_BEFORE]:
+        del os.environ[key]
+    os.environ.update(_ENV_BEFORE)
 
 
 def _load_golden() -> dict:

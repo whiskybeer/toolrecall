@@ -17,6 +17,7 @@
   - `status` names the start command when the daemon is down. `status --details` has the per-cache and per-agent counters. The always-zero config keys and the static terminal-TTL table are gone.
 
 ### Fixed
+- **The proxy-rewrite golden test leaked its environment into later test modules.** `tests/rewrite_corpus.configure()` pins ~11 `TOOLRECALL_*` variables and nothing restored them, so the shim's default exclude list picked up the golden workdir as `TOOLRECALL_DATA_DIR` and two `test_shim_exclude_agent_home` tests failed only in the full suite. The module now restores `TOOLRECALL_*` on teardown (snapshot taken in its existing `setUpModule`: pytest runs only the first module setup hook it finds).
 - **ADK `@cached_tool` served wrong results.** Found by running a real ADK agent (DeepSeek V4.1 Flash) against it: in 3 of 4 sessions the model never fixed the file.
   - A write tool (`apply_fix`) was cached: the write was skipped and later reads returned the pre-write file. Cacheability now comes from `mcp_tool_is_cacheable` plus extra verbs; a non-cacheable tool always runs and drops the cached entries of its scope. New `read_only=` and `scope=` arguments.
   - `ToolContext` was stringified into the key (it contains the object address), so such tools never hit and added a row per call. The context is no longer keyed, and writes to `tool_context.state` are replayed on a hit.
