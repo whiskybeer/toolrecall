@@ -12,6 +12,8 @@ import pytest
 
 from toolrecall import tui_top
 
+_REAL_AGENTS_SNAPSHOT = tui_top.agents_snapshot  # the autouse fixture stubs the attribute
+
 
 @pytest.fixture
 def seeded_db(tmp_path, monkeypatch):
@@ -43,26 +45,9 @@ def seeded_db(tmp_path, monkeypatch):
     con.commit()
     con.close()
     monkeypatch.setattr(tui_top, "DEFAULT_PATH", str(tmp_path / "no-sock.sock"))
-    # Dashboard tests must not read the prod Anthropic-lane logs; tests that need
-    # numbers re-patch this with a fixture dict.
-    monkeypatch.setattr(
-        tui_top,
-        "anthropic_lane_snapshot",
-        lambda: {
-            "requests": 0,
-            "sent": 0,
-            "cache_read": 0,
-            "cache_write": 0,
-            "completion": 0,
-            "evicted": 0,
-            "waves": 0,
-            "sessions": 0,
-            "unattributed": 0,
-            "share_pct": 0.0,
-            "agents": {},
-            "models": {},
-        },
-    )
+    # Dashboard tests must not read the prod usage logs or cache.db; tests that
+    # need agent activity re-patch this with fixture entries.
+    monkeypatch.setattr(tui_top, "agents_snapshot", lambda db: [])
     return db
 
 
@@ -250,112 +235,122 @@ def test_action_error_paths_are_soft(seeded_db, monkeypatch):
     assert ok2 is False and msg2
 
 
-@pytest.fixture(autouse=True)
-def _no_paid_lane_reads(monkeypatch):
-    """Dashboard tests must not read the prod cache.db for paid-lane savings."""
-    monkeypatch.setattr(tui_top, "paid_lane_snapshot", lambda: {})
+# ─── Per-agent 24h summary ───────────────────────────────────
 
 
-# ─── Anthropic lane (24h): billed prompt vs kept off wire ────
-
-
-def _lane(monkeypatch, **over):
-    lane = {
+def _prov(**over):
+    p = {
+        "provider": "anthropic",
+        "label": "Anthropic",
+        "hosts": ["api.anthropic.com"],
         "requests": 12,
-        "sent": 1_204_332,
-        "cache_read": 1_100_000,
-        "cache_write": 90_000,
-        "completion": 8_000,
-        "evicted": 64_003,
-        "waves": 1,
+        "replayed": 0,
+        "billed": 0.0,
         "sessions": 1,
-        "unattributed": 0,
-        "share_pct": 5.0,
-        "agents": {"claude-code": 12},
-        "models": {"claude-sonnet-4-5": 12},
+        "removed": 64_003,
+        "waves_measured": 1,
+        "peak_prompt": 400_000,
+        "counterfactual_peak": 464_003,
+        "list_price_saved_usd": 12.84,
     }
-    lane.update(over)
-    monkeypatch.setattr(tui_top, "anthropic_lane_snapshot", lambda: dict(lane))
-    return lane
+    p.update(over)
+    return p
 
 
-def test_render_plain_shows_what_the_lane_saved(seeded_db, monkeypatch):
+def _agents(monkeypatch, *entries):
+    monkeypatch.setattr(tui_top, "agents_snapshot", lambda db: [dict(e) for e in entries])
+
+
+def test_render_plain_shows_each_agent_with_its_provider(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
-    _lane(
+    _agents(
         monkeypatch,
-        evicted_estimated=36_000,
-        calibration=1.78,
-        waves_measured=1,
-        dedup=12_345,
-        peak_prompt=400_000,
-        counterfactual_peak=464_003,
-        headroom_pct=13.8,
-        list_price_saved_usd=12.84,
+        {"agent": "claude-code", "providers": [_prov()], "reads": {"hits": 10, "misses": 0}},
+        {
+            "agent": "hermes",
+            "providers": [
+                _prov(
+                    provider="openai",
+                    label="OpenAI-compatible",
+                    hosts=["openrouter.ai"],
+                    requests=403,
+                    billed=0.62,
+                    sessions=11,
+                    removed=258_800,
+                    waves_measured=9,
+                    peak_prompt=248_800,
+                    counterfactual_peak=507_600,
+                    list_price_saved_usd=None,
+                )
+            ],
+            "reads": None,
+        },
+        {"agent": "antigravity", "providers": [], "reads": {"hits": 678, "misses": 1235}},
     )
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "Claude Code — subscription, billed in quota, not dollars" in out
-    assert "Removed from prompts   64.0K tokens, measured by Anthropic (1 clean-up)" in out
-    assert "Deepest prompt         400.0K — would have been 464.0K without ToolRecall" in out
-    assert "(14% smaller)" in out
-    assert "$12.84 — what the removed tokens would cost on an API key" in out
-    assert "12 requests in 1 sessions" in out
-    # diagnostics stay out of the summary
-    assert "36.0K" not in out and "1.78" not in out and "12.3K" not in out
+    assert "WHAT TOOLRECALL DID FOR YOU (last 24h)" in out
+    assert "  claude-code\n" in out and "  hermes\n" in out and "  antigravity\n" in out
+    assert "Anthropic — 12 requests in 1 session · no cost reported" in out
+    assert "OpenAI-compatible — 403 requests in 11 sessions · $0.62 billed by the provider" in out
+    assert "258.8K tokens, measured by the provider (9 clean-ups)" in out
+    assert "$12.84 — the removed tokens at API list prices" in out
+    assert "no model traffic through the ToolRecall proxy" in out
+    assert "678 of 1,913 answered from cache (35%)  [since stats reset]" in out
+    # Value-at-API-prices only appears where a price exists (hermes has none)
+    assert out.count("Value at API prices") == 1
 
 
 def test_status_and_top_share_the_summary(seeded_db, monkeypatch):
     """One implementation: top prints exactly the lines summary_lines builds."""
     from toolrecall.telemetry.summary import summary_lines
 
-    lane = _lane(monkeypatch, waves_measured=1, peak_prompt=400_000, counterfactual_peak=464_003)
+    entry = {"agent": "claude-code", "providers": [_prov()], "reads": None}
+    _agents(monkeypatch, entry)
     snap = tui_top.snapshot_factory(seeded_db)
     out = tui_top.render_plain(snap)
-    want = summary_lines(snap["stats"], lane, {}, tui_top.daemon_running())
+    want = summary_lines(snap["stats"], [entry], tui_top.daemon_running())
     assert "\n".join(want) in out
 
 
-def test_render_plain_paid_lane_shows_bill_not_estimated_saving(seeded_db, monkeypatch):
+def test_render_plain_agent_without_measured_removal_says_so(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
-    monkeypatch.setattr(
-        tui_top,
-        "paid_lane_snapshot",
-        lambda: {
-            "requests": 12,
-            "sent": 900_000,
-            "billed": 0.8512,
-            "equal": 2_000_000,
-            "avoided_usd": 0.3124,
-            "share_pct": 27.7,
-            "rate_source": "blended",
-            "capacity": 2,
+    _agents(
+        monkeypatch,
+        {
+            "agent": "codex",
+            "providers": [_prov(removed=0, list_price_saved_usd=None)],
+            "reads": None,
+        },
+        {
+            "agent": "gemini-cli",
+            "providers": [
+                _prov(
+                    provider="generativelanguage.googleapis.com",
+                    label="generativelanguage.googleapis.com",
+                    removed=0,
+                    list_price_saved_usd=None,
+                )
+            ],
+            "reads": None,
         },
     )
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "Billed by provider     $0.85 for 12 requests" in out
-    assert "0.3124" not in out and "27.7%" not in out  # avoided $ is a chars/4 model
-
-
-def test_render_plain_lane_without_measured_removal_says_so(seeded_db, monkeypatch):
-    _stub_money(monkeypatch)
-    _lane(monkeypatch, evicted=0, list_price_saved_usd=None, headroom_pct=0.0)
-    out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "Removed from prompts   nothing measured yet" in out
+    assert "Removed from prompts   none measured in this window" in out
+    assert "Removed from prompts   not measurable for this provider" in out
     assert "Value at API prices" not in out
 
 
-def test_render_plain_anthropic_lane_empty_is_honest(seeded_db, monkeypatch):
+def test_render_plain_no_agents_is_honest(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "Claude Code — no requests through the ToolRecall proxy" in out
-    assert "Removed from prompts" not in out
+    assert "No agent activity recorded yet" in out
 
 
-def test_anthropic_lane_snapshot_never_raises(seeded_db, monkeypatch):
-    import toolrecall.proxy.usage as _usage
+def test_agents_snapshot_never_raises(seeded_db, monkeypatch):
+    from toolrecall.telemetry import agent_activity
 
-    def boom(days=1.0):
+    def boom(*a, **k):
         raise RuntimeError("log unreadable")
 
-    monkeypatch.setattr(_usage, "anthropic_lane", boom)
-    lane = tui_top.anthropic_lane_snapshot()
-    assert lane["requests"] == 0 and lane["share_pct"] == 0.0
+    monkeypatch.setattr(agent_activity, "collect", boom)
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db) == []

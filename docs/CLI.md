@@ -78,13 +78,24 @@ Most commands accept `--help` / `-h` for per-command usage and options
 - **Purpose:** Plain-language answer to "what did ToolRecall do for me in the
   last 24h?". Same lines as the `top` saved view — both come from
   `toolrecall/telemetry/summary.py : summary_lines()`.
-- **Output:** daemon health (with the start command when it is down), then:
-  tokens removed from Claude Code prompts (measured by Anthropic as the drop in
-  its own prompt count), the deepest prompt and how deep it would have been
-  without ToolRecall, that removal priced at API list rates (subscription
-  plans are not billed in dollars), the provider bill for pay-per-token agents,
-  and file reads answered from cache. **Measured numbers only** — nothing from
-  the chars/4 estimator; those stay in `toolrecall stats` (JSON).
+- **Output:** daemon health (with the start command when it is down), then one
+  block **per agent** (Claude Code, Hermes, Antigravity, Codex, …, whatever
+  talks to ToolRecall), built by `telemetry/agent_activity.py : collect()`:
+  - for each provider the agent used: requests, sessions, the provider-reported
+    cost ("no cost reported" when the provider reports none — a subscription and
+    an API key look the same here), and replays answered from the API cache;
+  - tokens removed from its prompts, measured as the drop in the provider's own
+    prompt count either side of a clean-up (Anthropic and OpenAI-format
+    providers, incl. OpenRouter; "not measurable for this provider" otherwise),
+    the deepest prompt with and without ToolRecall, and that removal at API list
+    prices where a price is known;
+  - tool reads (file/terminal/MCP/skill) answered from cache, **since the last
+    stats reset** — also for agents with no proxy traffic.
+
+  Agents are grouped by product: `antigravity:swarm_worker` → `antigravity`,
+  `hermes-agent` → `hermes`; traffic with no agent id is `unattributed`.
+  **Measured numbers only** — nothing from the chars/4 estimator; those stay in
+  `toolrecall stats` (JSON).
 - **Flags:** `--details` adds per-cache and per-agent hit/miss counters, the
   access-log window and recent accesses (repeats collapsed).
 

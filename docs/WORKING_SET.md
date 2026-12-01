@@ -58,9 +58,9 @@ What ToolRecall adds is the cache economics: each wave is gated on estimated pay
 
 ## Seeing what it did
 
-- `toolrecall status` and `toolrecall top` show, for the last 24h, the tokens
-  removed from Claude Code prompts as Anthropic measured them, and the deepest
-  prompt with and without ToolRecall. See
+- `toolrecall status` and `toolrecall top` show, per agent, for the last 24h,
+  the tokens removed from its prompts as the provider measured them, and the
+  deepest prompt with and without ToolRecall. See
   [Observability](OBSERVABILITY.md).
 - Every wave decision (allowed or refused, with the reason) is one line in
   `working_set_decisions.jsonl`.

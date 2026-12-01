@@ -51,6 +51,34 @@ def default_decisions_path() -> Path:
     return Path(os.path.expanduser("~/.toolrecall/working_set_decisions.jsonl"))
 
 
+ANTHROPIC_HOSTS = ("api.anthropic.com",)
+
+# Provider tag used in working_set_decisions.jsonl, by upstream host. OpenRouter
+# speaks the OpenAI wire format, so its waves are tagged ``openai``.
+PROVIDER_OF_HOST = {
+    "api.anthropic.com": "anthropic",
+    "openrouter.ai": "openai",
+    "api.openai.com": "openai",
+}
+UNATTRIBUTED = "unattributed"
+
+
+def agent_key(raw: str | None) -> str:
+    """Stable per-product agent name from a raw ``agent_id``.
+
+    ``antigravity:swarm_worker`` -> ``antigravity`` (sub-roles of one product),
+    ``hermes-agent`` -> ``hermes`` (same product, MCP client id), empty/``-`` ->
+    ``unattributed``.
+    """
+    a = (raw or "").strip()
+    if a in ("", "-", "(none)"):
+        return UNATTRIBUTED
+    a = a.split(":", 1)[0]
+    if a.endswith("-agent") and len(a) > 6:
+        a = a[:-6]
+    return a
+
+
 def iter_usage_rows_tail(usage_csv: str, days: float, chunk: int = 1 << 20) -> list[dict]:
     """Parse only the tail of the usage CSV needed for ``days``.
 
@@ -135,6 +163,9 @@ def anthropic_lane(
     usage_csv: str | None = None,
     decisions_path: str | os.PathLike | None = None,
     measured_only: bool = False,
+    agent: str | None = None,
+    hosts: tuple[str, ...] = ANTHROPIC_HOSTS,
+    provider: str = "anthropic",
 ) -> dict:
     """Tokens actually sent to Anthropic vs tokens ToolRecall kept off the wire.
 
@@ -164,6 +195,11 @@ def anthropic_lane(
     ``list_price_saved_usd``. User-facing summaries (``status``, ``top``) use it so
     no chars/4 figure reaches a headline; ``evicted_estimated``/``calibration``
     are still reported for diagnostics.
+
+    ``agent`` (an :func:`agent_key` name), ``hosts`` and ``provider`` narrow the
+    same accounting to one agent on one provider — the defaults keep the original
+    all-agents Anthropic lane. ``provider`` is the tag the wave decisions carry
+    (see ``PROVIDER_OF_HOST``).
     """
     usage_csv = usage_csv or default_usage_csv()
     decisions_path = decisions_path or default_decisions_path()
@@ -204,7 +240,9 @@ def anthropic_lane(
                     continue
             except (TypeError, ValueError):
                 continue
-            if (r.get("target_host") or "") != "api.anthropic.com":
+            if (r.get("target_host") or "") not in hosts:
+                continue
+            if agent is not None and agent_key(r.get("agent_id")) != agent:
                 continue
             out["requests"] = int(out["requests"]) + 1
             # A HIT never reaches the provider: its prompt was replayed from the
@@ -236,9 +274,9 @@ def anthropic_lane(
                 out["cost_usd"] = float(out["cost_usd"]) + float(r.get("cost_usd") or 0)
             except (TypeError, ValueError):
                 pass
-            agent = (r.get("agent_id") or "").strip() or "(none)"
+            row_agent = (r.get("agent_id") or "").strip() or "(none)"
             model = (r.get("model") or "").strip() or "(unknown)"
-            out["agents"][agent] = out["agents"].get(agent, 0) + 1
+            out["agents"][row_agent] = out["agents"].get(row_agent, 0) + 1
             out["models"][model] = out["models"].get(model, 0) + 1
             if not _hit:
                 try:
@@ -280,7 +318,9 @@ def anthropic_lane(
                     continue
                 if not o.get("allowed"):
                     continue
-                if (o.get("provider") or "") != "anthropic":
+                if (o.get("provider") or "") != provider:
+                    continue
+                if agent is not None and agent_key(o.get("agent")) != agent:
                     continue
                 saved = int(o.get("saved_tokens") or 0)
                 ts = float(o.get("ts") or 0)

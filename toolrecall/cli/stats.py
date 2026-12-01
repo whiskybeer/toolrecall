@@ -132,19 +132,14 @@ def cmd_status():
 
     stats = get_stats()
     try:
-        from toolrecall.telemetry.usage_lane import anthropic_lane
+        from toolrecall.cache import get_agent_stats
+        from toolrecall.telemetry import agent_activity
 
-        claude = anthropic_lane(1.0, measured_only=True)
+        agents = agent_activity.collect(1.0, agent_stats=get_agent_stats())
     except Exception:  # noqa: BLE001 — a status line must not die on log data
-        claude = {}
-    try:
-        from toolrecall.telemetry.lane_savings import lane_savings
+        agents = []
 
-        paid = lane_savings(1.0, include_claude=False).get("hermes") or {}
-    except Exception:  # noqa: BLE001
-        paid = {}
-
-    for line in summary_lines(stats, claude, paid, _daemon_running()):
+    for line in summary_lines(stats, agents, _daemon_running()):
         print(line)
     if "--details" in sys.argv[2:]:
         _print_details(stats)

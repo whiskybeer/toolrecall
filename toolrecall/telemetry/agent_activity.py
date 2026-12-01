@@ -1,0 +1,175 @@
+"""Per-agent 24h activity for ``toolrecall status`` / ``top``.
+
+Agent- and provider-agnostic: rows are grouped by the agent that made the
+request (``agent_id`` in the usage log) and the provider it went to, never by a
+fixed "Claude" / "Hermes" lane. Each agent gets only what is *measured* for it:
+
+* proxy traffic (requests, provider-reported cost, API-cache replays) — any host;
+* removed-from-prompt tokens — wherever the provider reports prompt sizes either
+  side of a working-set wave (Anthropic and OpenAI-format providers today);
+* tool-read cache hits/misses — any agent that reads through ToolRecall's MCP
+  bridge or shim, even when it has no proxy traffic at all.
+
+Nothing here uses the chars/4 estimator. Reads only the local log files and
+``cache.db``; never the network.
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+
+from toolrecall.telemetry import usage_lane
+
+# Tool-read caches. ``llm_passthrough`` rows are proxied LLM calls (a miss by
+# definition) and ``api_cache`` is LLM-response replay — counting either would
+# drown every agent's real read hit rate.
+READ_CATEGORIES = ("file_cache", "terminal_cache", "mcp_cache", "mcp_dedup", "skill_cache")
+
+# Internal callers that are not agents a person runs.
+HIDDEN_AGENTS = {"toolrecall-probe"}
+SHIM_AGENT = "stub"  # file-read shim hits are recorded under agent ``stub:shim``
+
+PROVIDER_LABEL = {"anthropic": "Anthropic", "openai": "OpenAI-compatible"}
+
+
+def _hosts_for(provider: str) -> tuple[str, ...]:
+    return tuple(h for h, p in usage_lane.PROVIDER_OF_HOST.items() if p == provider)
+
+
+def _cache_by_agent(agent_stats: list[dict]) -> dict[str, dict]:
+    out: dict[str, dict] = defaultdict(lambda: {"hits": 0, "misses": 0})
+    for r in agent_stats or []:
+        if r.get("category") not in READ_CATEGORIES:
+            continue
+        key = usage_lane.agent_key(r.get("agent_id"))
+        out[key]["hits"] += int(r.get("hits") or 0)
+        out[key]["misses"] += int(r.get("misses") or 0)
+    return dict(out)
+
+
+def _traffic_by_agent(rows: list[dict], cut: float) -> dict[str, dict]:
+    """agent -> host -> {requests, replayed, billed, sessions} for the window."""
+    out: dict[str, dict[str, dict]] = defaultdict(dict)
+    for r in rows:
+        try:
+            if float(r.get("timestamp") or 0) < cut:
+                continue
+        except (TypeError, ValueError):
+            continue
+        host = (r.get("target_host") or "").lower()
+        if not host:
+            continue
+        slot = out[usage_lane.agent_key(r.get("agent_id"))].setdefault(
+            host, {"requests": 0, "replayed": 0, "billed": 0.0, "sessions": set()}
+        )
+        if (r.get("cache_status") or "").upper() == "HIT":
+            slot["replayed"] += 1  # answered from api_cache: never reached the provider
+            continue
+        slot["requests"] += 1
+        try:
+            slot["billed"] += float(r.get("cost_usd") or 0)
+        except (TypeError, ValueError):
+            pass
+        sess = (r.get("session") or "").strip()
+        if sess:
+            slot["sessions"].add(sess)
+    return out
+
+
+def collect(
+    days: float = 1.0,
+    usage_csv: str | None = None,
+    decisions_path: str | None = None,
+    agent_stats: list[dict] | None = None,
+) -> list[dict]:
+    """One entry per agent active in the window, busiest first.
+
+    ``agent_stats`` is :func:`toolrecall.telemetry.stats.get_agent_stats` output
+    (injected so tests and the daemon-down path decide where it comes from).
+
+    Entry shape::
+
+        {"agent": "hermes",
+         "providers": [{"provider": "openai", "label": "OpenAI-compatible",
+                        "hosts": ["openrouter.ai"], "requests": 403, "replayed": 0,
+                        "billed": 0.62, "sessions": 3,
+                        "removed": 0, "waves_measured": 0, "peak_prompt": 0,
+                        "counterfactual_peak": 0, "list_price_saved_usd": None}],
+         "reads": {"hits": 2, "misses": 13}}
+    """
+    usage_csv = usage_csv or usage_lane.default_usage_csv()
+    cut = time.time() - days * 86400
+    try:
+        rows = usage_lane.iter_usage_rows_tail(usage_csv, days)
+    except OSError:
+        rows = []
+    traffic = _traffic_by_agent(rows, cut)
+    reads = _cache_by_agent(agent_stats or [])
+
+    entries: list[dict] = []
+    for agent in set(traffic) | set(reads):
+        if agent in HIDDEN_AGENTS:
+            continue
+        provs: dict[str, dict] = {}
+        for host, t in traffic.get(agent, {}).items():
+            prov = usage_lane.PROVIDER_OF_HOST.get(host, host)
+            p = provs.setdefault(
+                prov,
+                {
+                    "provider": prov,
+                    "label": PROVIDER_LABEL.get(prov, prov),
+                    "hosts": [],
+                    "requests": 0,
+                    "replayed": 0,
+                    "billed": 0.0,
+                    "sessions": set(),
+                },
+            )
+            p["hosts"].append(host)
+            p["requests"] += t["requests"]
+            p["replayed"] += t["replayed"]
+            p["billed"] += t["billed"]
+            p["sessions"] |= t["sessions"]
+        plist = []
+        for prov, p in sorted(provs.items(), key=lambda kv: -kv[1]["requests"]):
+            p["sessions"] = len(p["sessions"])
+            p.update(
+                removed=0,
+                waves_measured=0,
+                peak_prompt=0,
+                counterfactual_peak=0,
+                list_price_saved_usd=None,
+            )
+            if prov in usage_lane.PROVIDER_OF_HOST.values():
+                try:
+                    lane = usage_lane.anthropic_lane(
+                        days,
+                        usage_csv=usage_csv,
+                        decisions_path=decisions_path,
+                        measured_only=True,
+                        agent=agent,
+                        hosts=_hosts_for(prov),
+                        provider=prov,
+                    )
+                except Exception:  # noqa: BLE001 — a status line must not die on log data
+                    lane = {}
+                p.update(
+                    removed=int(lane.get("evicted") or 0),
+                    waves_measured=int(lane.get("waves_measured") or 0),
+                    peak_prompt=int(lane.get("peak_prompt") or 0),
+                    counterfactual_peak=int(lane.get("counterfactual_peak") or 0),
+                    list_price_saved_usd=lane.get("list_price_saved_usd"),
+                )
+            plist.append(p)
+        entries.append({"agent": agent, "providers": plist, "reads": reads.get(agent)})
+
+    def _weight(e: dict) -> tuple[int, int]:
+        r = e["reads"] or {"hits": 0, "misses": 0}
+        return (
+            sum(p["requests"] for p in e["providers"]),
+            r["hits"] + r["misses"],
+        )
+
+    entries.sort(key=_weight, reverse=True)
+    return entries

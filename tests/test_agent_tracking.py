@@ -289,8 +289,7 @@ class TestAgentTracking:
 
         _record("file_cache", hit=True, tokens_saved=120, agent_id="status-agent")
         # Hermetic: the 24h lane summary reads ~/.toolrecall logs and cache.db.
-        monkeypatch.setattr("toolrecall.telemetry.usage_lane.anthropic_lane", lambda *a, **k: {})
-        monkeypatch.setattr("toolrecall.telemetry.lane_savings.lane_savings", lambda *a, **k: {})
+        monkeypatch.setattr("toolrecall.telemetry.agent_activity.collect", lambda *a, **k: [])
         monkeypatch.setattr(sys, "argv", ["toolrecall", "status", "--details"])
         cmd_status()
         captured = capsys.readouterr()

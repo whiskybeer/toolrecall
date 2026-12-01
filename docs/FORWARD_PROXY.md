@@ -260,8 +260,9 @@ the whole cache-write size.
 
 Allowed working-set waves in `working_set_decisions.jsonl` carry `provider`, `agent`, `model` and
 `session` too, which is what makes the live lane possible: `toolrecall status` and `toolrecall top`
-summarise the 24h lane from one function (`usage.anthropic_lane(measured_only=True)`,
-so a wave the provider never measured counts 0 there) — `sent` (billed prompt
+summarise the 24h traffic per agent and provider (`agent_activity.collect`, which calls
+`usage.anthropic_lane(measured_only=True, agent=…, hosts=…, provider=…)`, so a wave the
+provider never measured counts 0 there) — `sent` (billed prompt
 tokens, replays excluded), `kept off wire` (wave `saved_tokens` for `provider=anthropic`),
 `share_pct = evicted / (sent + evicted)`, plus `replays`/`replay_tokens` for requests answered from
 `api_cache` without touching the provider. Treat it as context headroom, not a dollar saving: 1h

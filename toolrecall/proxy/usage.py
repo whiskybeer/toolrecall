@@ -359,7 +359,7 @@ def _iter_usage_rows_tail(days: float, chunk: int = 1 << 20) -> list[dict]:
     return _lane.iter_usage_rows_tail(_USAGE_LOG_PATH, days, chunk)
 
 
-def anthropic_lane(days: float = 1.0, measured_only: bool = False) -> dict:
+def anthropic_lane(days: float = 1.0, measured_only: bool = False, **kw) -> dict:
     """Anthropic-lane accounting over this proxy's logs.
 
     Thin wrapper over :func:`toolrecall.telemetry.usage_lane.anthropic_lane`
@@ -374,6 +374,7 @@ def anthropic_lane(days: float = 1.0, measured_only: bool = False) -> dict:
         usage_csv=_USAGE_LOG_PATH,
         decisions_path=_wsp._resolve_decisions_path(),
         measured_only=measured_only,
+        **kw,
     )
 
 

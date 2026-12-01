@@ -31,7 +31,7 @@ import sqlite3
 import sys
 import time
 
-from toolrecall.telemetry.lane_savings import lane_savings
+from toolrecall.telemetry import agent_activity
 from toolrecall.telemetry.summary import summary_lines
 from typing import Any
 
@@ -76,13 +76,17 @@ HELP_TEXT = [
     "",
     "SAVED VIEW (press 1): what ToolRecall did for you in the last 24h.",
     "  Same lines as `toolrecall status`. Measured numbers only:",
-    "  removed from prompts   drop in Anthropic's own prompt count when",
+    "  One block per agent (Claude Code, Hermes, Antigravity, ...):",
+    "  removed from prompts   drop in the provider's own prompt count when",
     "                         ToolRecall cleaned up a session's context",
     "  deepest prompt         largest prompt sent, and how large it would",
     "                         have been with the removed tokens still in it",
-    "  value at API prices    removed tokens priced at list rates; on a",
-    "                         subscription nothing is billed in dollars",
-    "  file reads             reads answered from the local cache",
+    "  value at API prices    removed tokens priced at list rates (only where",
+    "                         a price is known; not what you were billed)",
+    "  no cost reported       the provider gives no dollar cost (subscription",
+    "                         or API key look the same)",
+    "  tool reads             file/MCP reads answered from the local cache,",
+    "                         counted since the last stats reset",
     "",
     "Data: daemon UDS when up, read-only SQLite fallback when down.",
     "Actions need the daemon; they are safe (no cache-wide invalidation).",
@@ -680,60 +684,33 @@ def summary_for(snapshot: dict) -> list[str]:
     """The shared 24h summary for a snapshot (see ``toolrecall.telemetry.summary``)."""
     return summary_lines(
         snapshot.get("stats") or {},
-        snapshot.get("anthropic_lane") or {},
-        snapshot.get("paid_lane") or {},
+        snapshot.get("agents") or [],
         daemon_running(),
     )
 
 
-def paid_lane_snapshot() -> dict:
-    """Paid-lane savings (dollars), or {} — never raises, like the Claude lane."""
+def _agent_stats_from_db(db: str) -> list[dict]:
+    """Per-agent cache counters straight from ``db`` (read-only; [] on any error)."""
     try:
-        return lane_savings(1.0, include_claude=False).get("hermes") or {}
-    except Exception:  # noqa: BLE001 — a dashboard must not die on data
-        return {}
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            con.row_factory = sqlite3.Row
+            return [dict(r) for r in con.execute("SELECT * FROM agent_cache_stats")]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
 
 
-def anthropic_lane_snapshot() -> dict:
-    """Live Anthropic-lane counters (24h) for the Claude Code ``/v1/messages`` path.
+def agents_snapshot(db: str) -> list[dict]:
+    """Per-agent 24h activity (any agent, any provider); [] — never an exception.
 
-    Reuses the proxy's own accounting (``toolrecall.telemetry.usage_lane.anthropic_lane``)
-    so ``top`` and ``status`` can never disagree: ``sent`` = prompt tokens billed
-    to Anthropic, ``evicted`` = tokens a working-set wave kept off the wire,
-    ``share_pct`` = evicted/(sent+evicted). Zeros — never an exception — when the
-    lane is empty or the logs are unreadable; a dashboard must not die on data.
+    Same collector ``toolrecall status`` uses, so the two cannot disagree.
     """
     try:
-        from toolrecall.telemetry.usage_lane import anthropic_lane
-
-        lane = anthropic_lane(1.0, measured_only=True)
-    except Exception:
-        lane = {}
-    return {
-        "requests": int(lane.get("requests") or 0),
-        "sent": int(lane.get("sent") or 0),
-        "cache_read": int(lane.get("cache_read") or 0),
-        "cache_write": int(lane.get("cache_write") or 0),
-        "completion": int(lane.get("completion") or 0),
-        "evicted": int(lane.get("evicted") or 0),
-        "waves": int(lane.get("waves") or 0),
-        "sessions": int(lane.get("sessions") or 0),
-        "unattributed": int(lane.get("unattributed") or 0),
-        "share_pct": float(lane.get("share_pct") or 0.0),
-        "agents": dict(lane.get("agents") or {}),
-        "models": dict(lane.get("models") or {}),
-        "replays": int(lane.get("replays") or 0),
-        "replay_tokens": int(lane.get("replay_tokens") or 0),
-        "peak_prompt": int(lane.get("peak_prompt") or 0),
-        "counterfactual_peak": int(lane.get("counterfactual_peak") or 0),
-        "headroom_pct": float(lane.get("headroom_pct") or 0.0),
-        "headroom_tokens": int(lane.get("headroom_tokens") or 0),
-        "evicted_estimated": int(lane.get("evicted_estimated") or 0),
-        "calibration": float(lane.get("calibration") or 1.0),
-        "waves_measured": int(lane.get("waves_measured") or 0),
-        "dedup": int(lane.get("dedup") or 0),
-        "list_price_saved_usd": lane.get("list_price_saved_usd"),
-    }
+        return agent_activity.collect(1.0, agent_stats=_agent_stats_from_db(db))
+    except Exception:  # noqa: BLE001 — a dashboard must not die on data
+        return []
 
 
 def snapshot_factory(db: str) -> dict:
@@ -745,8 +722,7 @@ def snapshot_factory(db: str) -> dict:
         "stats": stats,
         "db": db,
         "db_path": db,
-        "anthropic_lane": anthropic_lane_snapshot(),
-        "paid_lane": paid_lane_snapshot(),
+        "agents": agents_snapshot(db),
     }
 
 
@@ -873,8 +849,6 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             state["money"] = money_today()
         except Exception:  # noqa: BLE001 — money block must never break the TUI
             state["money"] = None
-        # Anthropic lane (billed prompt vs kept off wire) — carried in the snapshot
-        state["anthropic_lane"] = (state["snap"] or {}).get("anthropic_lane") or {}
         # trend reads the db directly (like log_fn); cheap + daemon-independent
         try:
             from toolrecall.trend import coverage, daily_trend, miss_classes, savings_trend

@@ -29,10 +29,12 @@ times out is reported as `unknown`, never `inactive`.
 ## Hit rates — `status` and `stats`
 
 `toolrecall status` answers "what did ToolRecall do for me in the last 24h?"
-in a few plain lines: tokens removed from Claude Code prompts (measured by
-Anthropic), the deepest prompt with and without ToolRecall, that removal at API
-list prices, the bill of pay-per-token agents, and file reads served from
-cache. It shows measured numbers only. `toolrecall status --details` adds the
+as one short block per agent (Claude Code, Hermes, Antigravity, Codex, …) and
+provider: requests and provider-reported cost, tokens removed from prompts
+(measured by the provider), the deepest prompt with and without ToolRecall, that
+removal at API list prices, and tool reads served from cache. It shows measured
+numbers only, and says "not measurable" or "no cost reported" where a provider
+gives nothing to measure. `toolrecall status --details` adds the
 per-cache and per-agent counters. `toolrecall stats` returns everything as
 JSON, including `context_flow`, `shim_timeouts`, `prefix_busts`,
 `non_replayable` and the chars/4 estimates the summary leaves out.
