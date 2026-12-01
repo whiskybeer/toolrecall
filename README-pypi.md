@@ -147,7 +147,7 @@ client, Go client `tr` — sharing one cache and one security gate.
 
 ```
 toolrecall setup        One-time: config, autostart service, daemon, agent integration
-toolrecall status       Hit rates per cache layer
+toolrecall status       What it did for you in the last 24h (--details: hit rates)
 toolrecall trend        Daily hit rate and the path classes that miss
 toolrecall top          Live dashboard
 toolrecall doctor       Diagnose an agent's integration (claude, antigravity, …)

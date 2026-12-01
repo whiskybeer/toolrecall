@@ -19,7 +19,7 @@ loaded lazily on first attribute access. Docs: ``docs/README.md``.
 # This prevents SQLite lock conflicts when both daemon and client open the DB.
 # Each submodule is imported on first access via __getattr__.
 
-__version__ = "0.8.28"
+__version__ = "0.8.29"
 
 
 def __getattr__(name):
