@@ -248,7 +248,9 @@ independent random draws from the provider:
 - `session` — `X-ToolRecall-Run-Id` / `X-ToolRecall-Run`, `TOOLRECALL_RUN_ID`, else the body's
   `metadata.user_id`. Claude Code declares that as semicolon-delimited pseudo-JSON
   (`{"device_id":"…";"account_uuid":"…";"session_id":"…"}`), so the session id is extracted from
-  it; clients that declare nothing leave the column empty and are counted as `unattributed`.
+  it; clients that declare nothing leave the column empty and are counted as `unattributed`. The body's
+  top-level `session_id` is read too. A Working Set clean-up is tagged with the same session as its
+  request, so the next response can measure it exactly.
 
 Attribution is telemetry only: it never enters a cache key, canonical body or dedup decision. Rows
 written before v5 read back as empty attribution (no migration).

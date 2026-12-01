@@ -31,8 +31,13 @@ times out is reported as `unknown`, never `inactive`.
 `toolrecall status` answers "what did ToolRecall do for me in the last 24h?"
 as one short block per *active* agent (Claude Code, Hermes, Antigravity, Codex, …;
 idle ones are omitted) and provider: requests and provider-reported cost, tokens removed from prompts
-(measured by the provider), the deepest prompt with and without ToolRecall, that
-removal at API list prices, and tool reads served from cache. It shows measured
+(measured by the provider), the deepest prompt with and without ToolRecall, what
+that removal is worth, and tool reads served from cache. Claude (subscription) is
+valued at API list prices; a pay-per-token lane such as Hermes on OpenRouter shows
+"Saved, net" at the rates the provider actually billed, fitted per model from its own
+rows, minus the cache rebuild after each clean-up. A clean-up is valued only for the
+later requests of its own session; one without a session id is counted in the tokens
+but not in the money. It shows measured
 numbers only, and says "not measurable" or "no cost reported" where a provider
 gives nothing to measure. `toolrecall status --week` / `--month` / `--total` widen the window (`--period` also
 works, and `p` cycles it in `top`). `toolrecall status --details` adds the

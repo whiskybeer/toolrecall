@@ -126,13 +126,24 @@ def iter_usage_rows_tail(
 
 
 def _list_price_savings(
-    meta: list[dict], waves: list[dict], calib: float
+    meta: list[dict],
+    waves: list[dict],
+    calib: float,
+    billed_rates: dict[str, dict[str, float]] | None = None,
 ) -> tuple[float | None, int]:
-    """Dollar value of the waves at list prices, from measured tokens.
+    """Dollar value of the waves, from measured tokens.
 
-    This is a *counterfactual* price for a flat-fee lane: what the same traffic
-    would have cost on an API key. The bill never charges it, so callers must
-    label it "at list prices", never "saved $X" without that qualifier.
+    For a model in the list-price table this is a *counterfactual* price for a
+    flat-fee lane: what the same traffic would have cost on an API key. The bill
+    never charges it, so callers must label it "at list prices".
+
+    ``billed_rates`` (per model: ``{"read": cached $/M, "write_1h": fresh $/M}``,
+    fitted on the lane's own provider-billed rows of that model) prices models the
+    table does not know -
+    a pay-per-token lane such as OpenRouter. There a turn that missed the cache
+    would have paid the fresh rate for the evicted tokens, a cached turn the
+    cached rate, and the rebuild after a wave costs ``tail x (fresh - cached)``:
+    the same formula, with the provider's real rates instead of a table.
     """
     total = 0.0
     priced = 0
@@ -144,16 +155,19 @@ def _list_price_savings(
             continue
         # A wave only shrinks the prompts of ITS OWN session. Crediting it to every
         # later request in the window (any session) inflates the value roughly by
-        # the number of sessions - invisible over 24h, large over a week. A wave
-        # with no session id keeps the old all-requests behaviour.
+        # the number of sessions. A wave with no session id cannot be attributed,
+        # so it is not priced: live, 8 such OpenRouter waves across 7 interleaved
+        # sessions were credited 1,157 times for 267 requests ($0.42 "saved" on a
+        # $0.31 bill). Its tokens still count in ``evicted``; only the money waits
+        # for an attributable wave.
         sess = w.get("session") or ""
+        if not sess:
+            continue
         turns = [
-            m
-            for m in meta
-            if m["ts"] > w["ts"] and m["p"] >= 10_000 and (not sess or m.get("session") == sess)
+            m for m in meta if m["ts"] > w["ts"] and m["p"] >= 10_000 and m.get("session") == sess
         ]
         for m in turns:
-            rates = rates_for(m["model"])
+            rates = rates_for(m["model"]) or (billed_rates or {}).get(m["model"])
             if rates is None:
                 continue
             per_tok = rates["write_1h"] if m["cr"] == 0 else rates["read"]
@@ -162,7 +176,7 @@ def _list_price_savings(
         tail = int(w.get("tail") or 0) or int(w.get("saved_tail", 0) * calib)
         if tail:
             model = next((m["model"] for m in turns if m["cr"] == 0), w.get("model", ""))
-            rates = rates_for(model)
+            rates = rates_for(model) or (billed_rates or {}).get(model)
             if rates is not None:
                 total -= tail * (rates["write_1h"] - rates["read"]) / 1e6
     return (total if priced else None), priced
@@ -308,6 +322,8 @@ def anthropic_lane(
                             "model": (r.get("model") or ""),
                             "cr": int(float(r.get("cache_read_tokens") or 0) or 0),
                             "cw": int(float(r.get("cache_write_tokens") or 0) or 0),
+                            "cp": int(float(r.get("completion_tokens") or 0) or 0),
+                            "cost": float(r.get("cost_usd") or 0) or 0.0,
                             "session": (r.get("session") or "").strip(),
                         }
                     )
@@ -433,7 +449,28 @@ def anthropic_lane(
             cf_peak = max(cf_peak, prompt + int(cum))
     out["counterfactual_peak"] = int(cf_peak)
     out["headroom_pct"] = round(100.0 * (1.0 - peak / cf_peak), 1) if cf_peak > peak else 0.0
-    usd, priced_turns = _list_price_savings(meta, wave_recs, fill)
+    billed_rates: dict[str, dict[str, float]] = {}
+    out["price_basis"] = "list"
+    if provider != "anthropic":
+        # Pay-per-token lane: price from the rates the provider actually billed,
+        # never from a table (the table only lists Anthropic models). Fitted per
+        # model: one lane can mix models with different cache discounts, and a
+        # single fit across them is refused (it cannot match either price list).
+        from toolrecall.telemetry.lane_savings import fit_rates
+
+        by_model: dict[str, list[tuple[int, int, int, float]]] = {}
+        for m in meta:
+            if m.get("cost", 0.0) > 0:
+                by_model.setdefault(m["model"], []).append(
+                    (m["p"], m["cr"], m.get("cp", 0), m["cost"])
+                )
+        for model_name, reqs in by_model.items():
+            fit = fit_rates(reqs)
+            if fit is not None:
+                billed_rates[model_name] = {"write_1h": fit[0] * 1e6, "read": fit[1] * 1e6}
+        if billed_rates:
+            out["price_basis"] = "billed"
+    usd, priced_turns = _list_price_savings(meta, wave_recs, fill, billed_rates)
     out["list_price_saved_usd"] = round(usd, 2) if usd is not None else None
     out["priced_turns"] = priced_turns
     out["sessions"] = len(out["sessions"])

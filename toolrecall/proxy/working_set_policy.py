@@ -850,9 +850,16 @@ def _maybe_working_set_body(
             ws_model = str(envelope.get("model") or "").strip()
             if ws_model:
                 stats["model"] = ws_model
+            # Same key the usage log writes for this request (server.py:
+            # ``run_id or extract_model_session(body)``). Reading only
+            # metadata.user_id left every OpenAI-format wave without a session,
+            # so _measure_pending_wave could never close it and the lane fell
+            # back to neighbour matching, which is wrong when sessions interleave.
             ws_meta = envelope.get("metadata")
-            ws_session = normalize_session_id(
-                ws_meta.get("user_id") if isinstance(ws_meta, dict) else ""
+            ws_session = (run_id or "").strip() or normalize_session_id(
+                (ws_meta.get("user_id") if isinstance(ws_meta, dict) else "")
+                or envelope.get("session_id")
+                or ""
             )
             if ws_session:
                 stats["session"] = ws_session

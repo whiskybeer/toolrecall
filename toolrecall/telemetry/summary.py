@@ -90,8 +90,12 @@ def _provider_lines(p: dict) -> list[str]:
         usd = p.get("list_price_saved_usd")
         if usd is not None:
             usd = float(usd)
+            billed = p.get("price_basis") == "billed"
             if usd >= 0.005:
-                text = "$%.2f — the removed tokens at API list prices" % usd
+                text = "$%.2f — the removed tokens at %s" % (
+                    usd,
+                    "the rates the provider billed" if billed else "API list prices",
+                )
             elif usd > -0.005:
                 text = "about $0 so far — the saving and the cache rebuild cost cancel out"
             else:
@@ -101,7 +105,7 @@ def _provider_lines(p: dict) -> list[str]:
                     "-$%.2f net so far — rebuilding the prompt cache after a"
                     " clean-up cost more than it saved" % abs(usd)
                 )
-            out.append(_row("Value at API prices", text))
+            out.append(_row("Saved, net" if billed else "Value at API prices", text))
     elif p["provider"] in ("anthropic", "openai"):
         out.append(_row("Removed from prompts", "none measured in this window"))
     else:

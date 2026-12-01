@@ -174,6 +174,7 @@ def collect(
                 peak_prompt=0,
                 counterfactual_peak=0,
                 list_price_saved_usd=None,
+                price_basis="list",
             )
             if prov in usage_lane.PROVIDER_OF_HOST.values():
                 try:
@@ -195,6 +196,7 @@ def collect(
                     peak_prompt=int(lane.get("peak_prompt") or 0),
                     counterfactual_peak=int(lane.get("counterfactual_peak") or 0),
                     list_price_saved_usd=lane.get("list_price_saved_usd"),
+                    price_basis=lane.get("price_basis") or "list",
                 )
             plist.append(p)
         entries.append({"agent": agent, "providers": plist, "reads": reads.get(agent)})

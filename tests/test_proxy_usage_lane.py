@@ -448,3 +448,212 @@ def test_list_price_credits_a_wave_only_to_its_own_session(tmp_path, monkeypatch
     monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
     lane = usage.anthropic_lane(1.0)
     assert lane["priced_turns"] == 1  # only A's one later turn, not B's 20
+
+
+# ── Pay-per-token lanes: waves carry the request's session, priced at billed rates ──
+
+from toolrecall.telemetry import usage_lane  # noqa: E402
+
+DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017"
+# Billed rates (USD/token) the fit must recover: fresh input, cached input, output.
+_FRESH, _CACHED, _OUT = 0.020e-6, 0.001e-6, 0.20e-6
+
+
+def _billed(pt, crt, ct):
+    return _FRESH * (pt - crt) + _CACHED * crt + _OUT * ct
+
+
+def _or_row(ts, pt, crt, ct=300, session="hermes-A"):
+    return _row(ts, host="openrouter.ai", pt=pt, ct=ct, crt=crt, cwt=0, agent="hermes",
+                model=DEEPSEEK, session=session, cost=_billed(pt, crt, ct))  # fmt: skip
+
+
+def test_openai_wave_takes_the_session_from_run_id_or_body(tmp_path, monkeypatch):
+    """Usage rows key a request by ``run_id or body session``; the wave must use the
+    same key, or the proxy's follow-up measurement can never close it."""
+    import json
+
+    from toolrecall.proxy import working_set_policy as wsp
+
+    dec = tmp_path / "decisions.jsonl"
+    monkeypatch.setenv("TOOLRECALL_FORWARD_WORKING_SET", "true")
+    monkeypatch.setenv("TOOLRECALL_WORKING_SET_DECISIONS", str(dec))
+    monkeypatch.setenv("TOOLRECALL_WORKING_SET_STATE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("TOOLRECALL_WORKING_SET_CONFIG", str(tmp_path / "cfg.json"))
+    (tmp_path / "cfg.json").write_text(
+        json.dumps({"trigger_tokens": 2000, "target_tokens": 500, "min_batch_tokens": 500})
+    )
+    body_text = "def f():\n    return 1\n" * 400
+
+    def body(tag, **extra):
+        msgs = [{"role": "user", "content": "review"}]
+        for i in range(14):  # enough history that the cut pays for its cache rebuild
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": f"c{i}",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json.dumps({"path": f"m{i}.py"}),
+                            },
+                        }
+                    ],
+                }
+            )
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": f"c{i}",
+                    "content": json.dumps({"content": body_text + tag + str(i)}),
+                }
+            )
+        msgs.append({"role": "user", "content": "go on"})
+        return json.dumps({"model": DEEPSEEK, "messages": msgs, **extra}).encode()  # fmt: skip
+
+    def last_wave():
+        recs = [json.loads(x) for x in dec.read_text().splitlines() if x.strip()]
+        return [r for r in recs if r.get("allowed")][-1]
+
+    wsp._maybe_working_set_body(body("a", session_id="body-sess"), "/v1/chat/completions")
+    assert last_wave().get("session") == "body-sess"
+    # a different conversation: the same one would only replay the earlier cut
+    wsp._maybe_working_set_body(body("b"), "/v1/chat/completions", run_id="run-7")
+    assert last_wave().get("session") == "run-7"
+
+
+def test_paid_lane_prices_waves_at_its_own_billed_rates(tmp_path, monkeypatch):
+    """OpenRouter models are not in the list-price table: the lane is priced from
+    the rates the provider billed, and labelled as such."""
+    now = time.time()
+    rows = []
+    for i in range(20):  # varied sizes so the 3-column fit is well conditioned
+        pt = 60_000 + 7_000 * i
+        rows.append(
+            _or_row(now - 600 + 20 * i, pt, crt=pt - 3_000 - 500 * (i % 5), ct=200 + 37 * i)
+        )
+    p = _point_at(tmp_path, monkeypatch, rows)
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "openai", "session": "hermes-A", "saved_tokens": 30000}\n'
+            % (now - 450)
+        )
+        f.write(
+            '{"type": "wave_measured", "ts": %f, "session": "hermes-A", "measured_drop": 30000, "measured_tail": 20000}\n'
+            % (now - 449)
+        )
+    lane = usage_lane.anthropic_lane(
+        1.0,
+        usage_csv=p,
+        decisions_path=dec,
+        hosts=("openrouter.ai",),
+        provider="openai",
+        measured_only=True,
+    )
+    assert lane["price_basis"] == "billed"
+    later = sum(1 for r in rows if r[0] > now - 450)
+    expected = 30_000 * _CACHED * later - 20_000 * (_FRESH - _CACHED)
+    assert lane["priced_turns"] == later
+    assert abs(lane["list_price_saved_usd"] - round(expected, 2)) <= 0.01
+
+
+def test_anthropic_lane_keeps_list_prices(tmp_path, monkeypatch):
+    now = time.time()
+    rows = [
+        _row(now - 100 + i, pt=150_000, crt=140_000, cwt=0, model="claude-opus-5-5", session="A")
+        for i in range(5)
+    ]
+    p = _point_at(tmp_path, monkeypatch, rows)
+    dec = str(tmp_path / "d.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "session": "A", "saved_tokens": 40000}\n'
+            % (now - 200)
+        )
+    lane = usage_lane.anthropic_lane(1.0, usage_csv=p, decisions_path=dec)
+    assert lane["price_basis"] == "list"
+
+
+def test_paid_lane_fits_each_model_separately(tmp_path):
+    """One lane can mix models with different cache discounts (live: 0.023/0.0012
+    vs 0.05/0.05 $/M). A single fit across both is refused; per-model fits price
+    each turn at its own model's billed rates."""
+    now = time.time()
+    other = "deepseek/deepseek-v4-flash"
+    o_fresh, o_cached, o_out = 0.05e-6, 0.049e-6, 0.30e-6
+    rows = []
+    for i in range(20):
+        pt = 60_000 + 7_000 * i
+        rows.append(
+            _or_row(now - 600 + 20 * i, pt, crt=pt - 3_000 - 500 * (i % 5), ct=200 + 37 * i)
+        )
+        ot, oc, oo = 40_000 + 5_000 * i, 35_000 + 4_000 * i - 300 * (i % 4), 150 + 29 * i
+        rows.append(_row(now - 590 + 20 * i, host="openrouter.ai", pt=ot, ct=oo, crt=oc, cwt=0, agent="hermes",
+                         model=other, session="hermes-B", cost=o_fresh * (ot - oc) + o_cached * oc + o_out * oo))  # fmt: skip
+    p = str(tmp_path / "u.csv")
+    _write(p, rows)
+    dec = str(tmp_path / "d.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "openai", "session": "hermes-A", "saved_tokens": 30000}\n'
+            % (now - 450)
+        )
+        f.write(
+            '{"type": "wave_measured", "ts": %f, "session": "hermes-A", "measured_drop": 30000, "measured_tail": 20000}\n'
+            % (now - 449)
+        )
+    lane = usage_lane.anthropic_lane(
+        1.0,
+        usage_csv=p,
+        decisions_path=dec,
+        hosts=("openrouter.ai",),
+        provider="openai",
+        measured_only=True,
+    )
+    assert lane["price_basis"] == "billed"
+    later_a = sum(1 for r in rows if r[0] > now - 450 and r[16] == "hermes-A")
+    expected = 30_000 * _CACHED * later_a - 20_000 * (_FRESH - _CACHED)
+    assert lane["priced_turns"] == later_a  # only session A's turns
+    assert abs(lane["list_price_saved_usd"] - round(expected, 2)) <= 0.01
+
+
+def test_wave_without_session_is_not_priced(tmp_path):
+    """Live: unattributed OpenRouter waves across interleaved sessions were credited
+    1,157 times for 267 requests. Unattributable money is not reported; the evicted
+    tokens still are."""
+    now = time.time()
+    rows = []
+    for i in range(20):
+        pt = 60_000 + 7_000 * i
+        rows.append(
+            _or_row(
+                now - 600 + 20 * i,
+                pt,
+                crt=pt - 3_000 - 500 * (i % 5),
+                ct=200 + 37 * i,
+                session=f"s{i % 4}",
+            )
+        )
+    p = str(tmp_path / "u.csv")
+    _write(p, rows)
+    dec = str(tmp_path / "d.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "openai", "saved_tokens": 30000}\n'
+            % (now - 450)
+        )
+    lane = usage_lane.anthropic_lane(
+        1.0,
+        usage_csv=p,
+        decisions_path=dec,
+        hosts=("openrouter.ai",),
+        provider="openai",
+        measured_only=False,
+    )
+    assert lane["priced_turns"] == 0
+    assert lane["list_price_saved_usd"] is None
+    assert lane["evicted"] > 0
