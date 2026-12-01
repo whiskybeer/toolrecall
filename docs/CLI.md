@@ -101,8 +101,17 @@ Most commands accept `--help` / `-h` for per-command usage and options
   `hermes-agent` → `hermes`; traffic with no agent id is `unattributed`.
   **Measured numbers only** — nothing from the chars/4 estimator; those stay in
   `toolrecall stats` (JSON).
-- **Flags:** `--details` adds per-cache and per-agent hit/miss counters, the
-  access-log window and recent accesses (repeats collapsed).
+- **Flags:**
+  - `--period day|week|month|total` (default `day`): the window. `day` is the
+    last 24h, `week` 7 days, `month` 30 days, `total` every record still in the
+    usage log (the heading then says "since <date of the first record>").
+    Shortcuts `--day --week --month --total`; aliases `weekly`, `monthly`, `all`.
+    "Active" is judged inside the chosen window, so a week lists every agent that
+    worked at any point that week.
+  - `--details` adds per-cache and per-agent hit/miss counters, the access-log
+    window and recent accesses (repeats collapsed).
+  - Tool-read counters are cumulative since the last stats reset and cannot be
+    windowed, so they are labelled `[since stats reset]` in every period.
 
 ### `toolrecall stats`
 
@@ -652,7 +661,9 @@ Safer options:
 - **Usage:** `toolrecall top` (interactive; auto plain-text snapshot when
   stdout is not a tty) · `toolrecall top --once` (single snapshot).
 - **Options:** `--interval SECONDS` (default 2.0), `--db PATH` (cache.db
-  override), `--once`.
+  override), `--once`, `--period day|week|month|total` (or `--week` etc.; the
+  same windows as `status`). In the interactive view `p` cycles
+  24h → 7 days → 30 days → all history; the wider windows are cached for 15–60 s.
 
 ## Key Source Files Referenced
 

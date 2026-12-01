@@ -79,13 +79,15 @@ def agent_key(raw: str | None) -> str:
     return a
 
 
-def iter_usage_rows_tail(usage_csv: str, days: float, chunk: int = 1 << 20) -> list[dict]:
+def iter_usage_rows_tail(
+    usage_csv: str, days: float, chunk: int = 1 << 20, max_bytes: int = 16 << 20
+) -> list[dict]:
     """Parse only the tail of the usage CSV needed for ``days``.
 
     The file is append-only history (tens of thousands of rows); a dashboard that
     re-parses all of it every 2 s gets slower every month. Read backwards in
-    ``chunk`` blocks until the oldest parsed row predates the cutoff (cap 16 MiB,
-    then fall back to a full read) and drop the partial first line.
+    ``chunk`` blocks until the oldest parsed row predates the cutoff (cap
+    ``max_bytes``, 16 MiB by default; week/month/total views raise it) and drop the partial first line.
 
     The column names are supplied explicitly: a tail read has no header line, and
     ``csv.DictReader`` would otherwise treat the first *data* row as the header
@@ -118,8 +120,8 @@ def iter_usage_rows_tail(usage_csv: str, days: float, chunk: int = 1 << 20) -> l
             oldest = cut
         if oldest <= cut or want >= size:
             return rows
-        if want >= min(size, 16 << 20):
-            return rows  # window bigger than 16 MiB of tail: accept what we have
+        if want >= min(size, max_bytes):
+            return rows  # window bigger than the cap: accept what we have
         want = min(size, want * 2)
 
 
@@ -140,7 +142,16 @@ def _list_price_savings(
         evicted = w["measured"] or int(w.get("saved", 0) * calib)
         if not evicted:
             continue
-        turns = [m for m in meta if m["ts"] > w["ts"] and m["p"] >= 10_000]
+        # A wave only shrinks the prompts of ITS OWN session. Crediting it to every
+        # later request in the window (any session) inflates the value roughly by
+        # the number of sessions - invisible over 24h, large over a week. A wave
+        # with no session id keeps the old all-requests behaviour.
+        sess = w.get("session") or ""
+        turns = [
+            m
+            for m in meta
+            if m["ts"] > w["ts"] and m["p"] >= 10_000 and (not sess or m.get("session") == sess)
+        ]
         for m in turns:
             rates = rates_for(m["model"])
             if rates is None:
@@ -166,6 +177,7 @@ def anthropic_lane(
     agent: str | None = None,
     hosts: tuple[str, ...] = ANTHROPIC_HOSTS,
     provider: str = "anthropic",
+    rows: list[dict] | None = None,
 ) -> dict:
     """Tokens actually sent to Anthropic vs tokens ToolRecall kept off the wire.
 
@@ -199,7 +211,8 @@ def anthropic_lane(
     ``agent`` (an :func:`agent_key` name), ``hosts`` and ``provider`` narrow the
     same accounting to one agent on one provider — the defaults keep the original
     all-agents Anthropic lane. ``provider`` is the tag the wave decisions carry
-    (see ``PROVIDER_OF_HOST``).
+    (see ``PROVIDER_OF_HOST``). ``rows`` lets a caller that already parsed the
+    usage log (one pass for many agents) skip re-reading it.
     """
     usage_csv = usage_csv or default_usage_csv()
     decisions_path = decisions_path or default_decisions_path()
@@ -234,7 +247,7 @@ def anthropic_lane(
     pts: list[tuple[float, int]] = []
     meta: list[dict] = []
     try:
-        for r in iter_usage_rows_tail(usage_csv, days):
+        for r in rows if rows is not None else iter_usage_rows_tail(usage_csv, days):
             try:
                 if float(r.get("timestamp") or 0) < cut:
                     continue
@@ -295,6 +308,7 @@ def anthropic_lane(
                             "model": (r.get("model") or ""),
                             "cr": int(float(r.get("cache_read_tokens") or 0) or 0),
                             "cw": int(float(r.get("cache_write_tokens") or 0) or 0),
+                            "session": (r.get("session") or "").strip(),
                         }
                     )
             sess = (r.get("session") or "").strip()

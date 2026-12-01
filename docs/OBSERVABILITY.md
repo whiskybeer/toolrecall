@@ -34,7 +34,8 @@ idle ones are omitted) and provider: requests and provider-reported cost, tokens
 (measured by the provider), the deepest prompt with and without ToolRecall, that
 removal at API list prices, and tool reads served from cache. It shows measured
 numbers only, and says "not measurable" or "no cost reported" where a provider
-gives nothing to measure. `toolrecall status --details` adds the
+gives nothing to measure. `toolrecall status --week` / `--month` / `--total` widen the window (`--period` also
+works, and `p` cycles it in `top`). `toolrecall status --details` adds the
 per-cache and per-agent counters. `toolrecall stats` returns everything as
 JSON, including `context_flow`, `shim_timeouts`, `prefix_busts`,
 `non_replayable` and the chars/4 estimates the summary leaves out.

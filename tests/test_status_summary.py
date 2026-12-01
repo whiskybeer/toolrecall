@@ -67,7 +67,7 @@ def test_summary_is_not_tied_to_one_vendor_or_agent():
 def test_summary_daemon_down_says_how_to_start():
     out = "\n".join(summary_lines({}, [], daemon_live=False))
     assert "daemon not running" in out and "toolrecall daemon" in out
-    assert "No agent activity recorded yet" in out
+    assert "No agent activity in the last 24h" in out
 
 
 def test_summary_negative_value_is_explained_not_hidden():
@@ -103,3 +103,88 @@ def test_cmd_status_prints_summary_and_details(monkeypatch):
 
     out = run("--details")
     assert "DETAILS" in out and "file_cache" in out and "32.0%" in out
+
+
+def test_heading_names_the_window():
+    def head(period, since=None):
+        return summary_lines({}, [], True, period, since)[2]
+
+    assert head("day") == "WHAT TOOLRECALL DID FOR YOU (last 24h)"
+    assert head("week") == "WHAT TOOLRECALL DID FOR YOU (last 7 days)"
+    assert head("month") == "WHAT TOOLRECALL DID FOR YOU (last 30 days)"
+    assert head("total", 1_784_469_056.0).endswith("(all recorded history, since 2026-07-19)")
+    assert head("total").endswith("(all recorded history)")  # no records: no date claimed
+
+
+def test_empty_window_hint_points_at_longer_windows():
+    day = "\n".join(summary_lines({}, [], True, "day"))
+    assert "No agent activity in the last 24h. Try: toolrecall status --week" in day
+    week = "\n".join(summary_lines({}, [], True, "week"))
+    assert "No agent activity recorded in this period." in week
+
+
+def _status(monkeypatch, *args):
+    from toolrecall.cli import stats as cli_stats
+
+    seen = {}
+
+    def fake_collect(days, **kw):
+        seen.update(days=days, max_bytes=kw.get("max_bytes"))
+        kw["info"]["since"] = 1_784_469_056.0
+        return [dict(CLAUDE)]
+
+    monkeypatch.setattr("toolrecall.cache.get_stats", lambda: dict(STATS))
+    monkeypatch.setattr("toolrecall.cache.get_agent_stats", lambda: [])
+    monkeypatch.setattr("toolrecall.telemetry.agent_activity.collect", fake_collect)
+    monkeypatch.setattr(cli_stats, "_daemon_running", lambda: True)
+    monkeypatch.setattr(sys, "argv", ["toolrecall", "status", *args])
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        cli_stats.cmd_status()
+    return buf.getvalue(), seen
+
+
+def test_status_period_option_and_shortcuts(monkeypatch):
+    for args, days, label in (
+        ((), 1.0, "last 24h"),
+        (("--period", "week"), 7.0, "last 7 days"),
+        (("--period=monthly",), 30.0, "last 30 days"),
+        (("--week",), 7.0, "last 7 days"),
+        (("--total",), 36500.0, "all recorded history, since 2026-07-19"),
+    ):
+        out, seen = _status(monkeypatch, *args)
+        assert seen["days"] == days, args
+        assert label in out, args
+    # wider windows may parse more of the usage log than the 24h default
+    assert _status(monkeypatch, "--total")[1]["max_bytes"] > _status(monkeypatch)[1]["max_bytes"]
+
+
+def test_status_rejects_an_unknown_period(monkeypatch, capsys):
+    import pytest
+
+    with pytest.raises(SystemExit) as e:
+        _status(monkeypatch, "--period", "fortnight")
+    assert e.value.code == 2
+    assert "unknown period 'fortnight' (use: day, week, month, total)" in capsys.readouterr().err
+
+
+def test_longer_window_hint_only_on_the_default_view(monkeypatch):
+    assert "--week | --month | --total" in _status(monkeypatch)[0]
+    assert "--week | --month | --total" not in _status(monkeypatch, "--week")[0]
+
+
+def test_period_parsing_is_forgiving_and_last_flag_wins():
+    from toolrecall.telemetry import periods
+
+    assert periods.parse_args([])[0].key == "day"
+    assert periods.parse_args(["--details", "--MONTH".lower()])[0].key == "month"
+    assert periods.parse_args(["--week", "--period", "all"])[0].key == "total"
+    assert periods.parse_args(["--period"])[1] is not None  # missing value
+    assert periods.next_period("total") == "day" and periods.next_period("bogus") == "day"
+
+
+def test_single_request_is_not_pluralised():
+    out = "\n".join(
+        summary_lines({}, [dict(CLAUDE, providers=[_prov(requests=1, sessions=1)])], True)
+    )
+    assert "Anthropic — 1 request in 1 session ·" in out

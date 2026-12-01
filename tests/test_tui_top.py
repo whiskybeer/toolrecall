@@ -47,7 +47,7 @@ def seeded_db(tmp_path, monkeypatch):
     monkeypatch.setattr(tui_top, "DEFAULT_PATH", str(tmp_path / "no-sock.sock"))
     # Dashboard tests must not read the prod usage logs or cache.db; tests that
     # need agent activity re-patch this with fixture entries.
-    monkeypatch.setattr(tui_top, "agents_snapshot", lambda db: [])
+    monkeypatch.setattr(tui_top, "agents_snapshot", lambda db, period="day": ([], None))
     return db
 
 
@@ -258,7 +258,9 @@ def _prov(**over):
 
 
 def _agents(monkeypatch, *entries):
-    monkeypatch.setattr(tui_top, "agents_snapshot", lambda db: [dict(e) for e in entries])
+    monkeypatch.setattr(
+        tui_top, "agents_snapshot", lambda db, period="day": ([dict(e) for e in entries], None)
+    )
 
 
 def test_render_plain_shows_each_agent_with_its_provider(seeded_db, monkeypatch):
@@ -343,7 +345,7 @@ def test_render_plain_agent_without_measured_removal_says_so(seeded_db, monkeypa
 def test_render_plain_no_agents_is_honest(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "No agent activity recorded yet" in out
+    assert "No agent activity in the last 24h" in out
 
 
 def test_agents_snapshot_never_raises(seeded_db, monkeypatch):
@@ -353,4 +355,59 @@ def test_agents_snapshot_never_raises(seeded_db, monkeypatch):
         raise RuntimeError("log unreadable")
 
     monkeypatch.setattr(agent_activity, "collect", boom)
-    assert _REAL_AGENTS_SNAPSHOT(seeded_db) == []
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db) == ([], None)
+
+
+def test_period_flows_into_the_summary_and_snapshot(seeded_db, monkeypatch):
+    seen = {}
+
+    def fake(db, period="day"):
+        seen["period"] = period
+        return [{"agent": "codex", "providers": [_prov()], "reads": None}], 1_784_469_056.0
+
+    monkeypatch.setattr(tui_top, "agents_snapshot", fake)
+    snap = tui_top.snapshot_factory(seeded_db, "total")
+    assert seen["period"] == "total" and snap["period"] == "total"
+    out = tui_top.render_plain(snap)
+    assert "WHAT TOOLRECALL DID FOR YOU (all recorded history, since 2026-07-19)" in out
+
+
+def test_main_once_accepts_period_flags(seeded_db, monkeypatch, capsys):
+    got = []
+
+    def fake_snapshot(db, period="day"):
+        got.append(period)
+        return {"stats": {}, "agents": [], "period": period, "since": None}
+
+    monkeypatch.setattr(tui_top, "snapshot_factory", fake_snapshot)
+    monkeypatch.setattr(tui_top, "access_rows", lambda db, limit=20: [])
+    for argv, want in (
+        (["--once", "--db", seeded_db], "day"),
+        (["--once", "--db", seeded_db, "--period", "weekly"], "week"),
+        (["--once", "--db", seeded_db, "--month"], "month"),
+        (["--once", "--db", seeded_db, "--total"], "total"),
+    ):
+        assert tui_top.main(argv) == 0
+        assert got[-1] == want
+    with pytest.raises(SystemExit):
+        tui_top.main(["--once", "--db", seeded_db, "--period", "fortnight"])
+
+
+def test_wider_windows_are_cached_but_the_day_view_is_not(seeded_db, monkeypatch):
+    from toolrecall.telemetry import agent_activity
+
+    calls = []
+
+    def fake_collect(days, **kw):
+        calls.append(days)
+        kw["info"]["since"] = 1.0
+        return []
+
+    monkeypatch.setattr(agent_activity, "collect", fake_collect)
+    monkeypatch.setattr(tui_top, "_agents_cache", {})
+    for _ in range(3):
+        _REAL_AGENTS_SNAPSHOT(seeded_db, "week")
+    assert calls == [7.0]  # cached within the TTL
+    for _ in range(3):
+        _REAL_AGENTS_SNAPSHOT(seeded_db, "day")
+    assert calls == [7.0, 1.0, 1.0, 1.0]  # the cheap 24h view is always fresh

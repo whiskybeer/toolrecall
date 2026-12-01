@@ -122,29 +122,46 @@ def cmd_status():
     output: ``toolrecall stats``.
     """
     from toolrecall.cache import get_stats
+    from toolrecall.telemetry import periods
     from toolrecall.telemetry.summary import summary_lines
 
     if "--help" in sys.argv[2:] or "-h" in sys.argv[2:]:
-        print("Usage: toolrecall status [--details]")
+        print("Usage: toolrecall status [--period day|week|month|total] [--details]")
+        print("  --period P  window to report: day (default, last 24h), week, month, total")
+        print("              (also --day --week --month --total; aliases weekly, monthly, all)")
         print("  --details   also show per-cache and per-agent counters and recent accesses")
         print("  JSON:       toolrecall stats")
         return
 
+    period, err = periods.parse_args(sys.argv[2:])
+    if err:
+        print("toolrecall status: " + err, file=sys.stderr)
+        sys.exit(2)
+
     stats = get_stats()
+    info: dict = {}
     try:
         from toolrecall.cache import get_agent_stats
         from toolrecall.telemetry import agent_activity
 
-        agents = agent_activity.collect(1.0, agent_stats=get_agent_stats())
+        agents = agent_activity.collect(
+            period.days,
+            agent_stats=get_agent_stats(),
+            max_bytes=period.max_bytes,
+            info=info,
+        )
     except Exception:  # noqa: BLE001 — a status line must not die on log data
         agents = []
 
-    for line in summary_lines(stats, agents, _daemon_running()):
+    for line in summary_lines(stats, agents, _daemon_running(), period.key, info.get("since")):
         print(line)
     if "--details" in sys.argv[2:]:
         _print_details(stats)
     else:
-        print("  More: toolrecall status --details · toolrecall top")
+        more = "  More: toolrecall status --details · toolrecall top"
+        if period.key == "day":
+            more += "\n        Longer windows: toolrecall status --week | --month | --total"
+        print(more)
 
 
 def _context_flow_snapshot() -> dict:

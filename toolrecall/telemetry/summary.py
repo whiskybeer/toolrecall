@@ -20,6 +20,10 @@ module reads nothing itself.
 
 from __future__ import annotations
 
+import time
+
+from toolrecall.telemetry.periods import PERIODS
+
 SHIM_LABEL = "file-read shim (serves every agent)"
 
 
@@ -48,7 +52,8 @@ def _reads_text(hits: int, misses: int) -> str | None:
 
 
 def _traffic_text(p: dict) -> str:
-    bits = ["%s requests" % f"{int(p['requests']):,}"]
+    n = int(p["requests"])
+    bits = ["%s request%s" % (f"{n:,}", "" if n == 1 else "s")]
     sessions = int(p.get("sessions") or 0)
     if sessions:
         bits[0] += " in %d session%s" % (sessions, "" if sessions == 1 else "s")
@@ -119,15 +124,28 @@ def _agent_lines(entry: dict) -> list[str]:
     return out
 
 
+def heading(period: str = "day", since_ts: float | None = None) -> str:
+    """ "WHAT TOOLRECALL DID FOR YOU (last 7 days)"; total adds the first record's date."""
+    p = PERIODS.get(period, PERIODS["day"])
+    label = p.label
+    if p.key == "total" and since_ts:
+        label += ", since " + time.strftime("%Y-%m-%d", time.localtime(since_ts))
+    return "WHAT TOOLRECALL DID FOR YOU (%s)" % label
+
+
 def summary_lines(
     stats: dict | None,
     agents: list[dict] | None,
     daemon_live: bool,
+    period: str = "day",
+    since_ts: float | None = None,
 ) -> list[str]:
-    """The 24h summary as printable lines (no trailing blank line).
+    """The summary for ``period`` (day/week/month/total) as printable lines.
 
-    ``agents`` is :func:`toolrecall.telemetry.agent_activity.collect` output;
-    ``stats`` is the cache stats dict (``file_cache`` hits/misses).
+    ``agents`` is :func:`toolrecall.telemetry.agent_activity.collect` output for
+    that window; ``stats`` is the cache stats dict (``file_cache`` hits/misses);
+    ``since_ts`` is the oldest request in the window (shown for "total").
+    No trailing blank line.
     """
     out: list[str] = []
     if daemon_live:
@@ -137,14 +155,17 @@ def summary_lines(
             "ToolRecall  ○ daemon not running — figures read from disk.  Start: toolrecall daemon"
         )
     out.append("")
-    out.append("WHAT TOOLRECALL DID FOR YOU (last 24h)")
+    out.append(heading(period, since_ts))
     if agents:
         for entry in agents:
             out.append("")
             out.extend(_agent_lines(entry))
     else:
         out.append("")
-        out.append("  No agent activity recorded yet. Point an agent at ToolRecall to start.")
+        if period == "day":
+            out.append("  No agent activity in the last 24h. Try: toolrecall status --week")
+        else:
+            out.append("  No agent activity recorded in this period.")
 
     fc = (stats or {}).get("file_cache")
     if isinstance(fc, dict):

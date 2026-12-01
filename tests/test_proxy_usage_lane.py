@@ -421,3 +421,30 @@ def test_measured_only_drops_the_chars4_fallback(tmp_path, monkeypatch):
     assert measured["counterfactual_peak"] == measured["peak_prompt"] == 150_000
     assert measured["headroom_pct"] == 0.0
     assert measured["evicted_estimated"] == 40_000  # still reported for diagnostics
+
+
+def test_list_price_credits_a_wave_only_to_its_own_session(tmp_path, monkeypatch):
+    """Over a week the window holds many sessions. A wave in session A must not
+    be priced against session B's later turns (it only shrank A's prompts)."""
+    OPUS = "claude-opus-5-5"
+    now = time.time()
+    rows = [
+        _row(now - 400, pt=200_000, session="A", crt=0, cwt=0, model=OPUS),
+        _row(now - 300, pt=150_000, session="A", crt=140_000, cwt=0, model=OPUS),
+        # many later turns of a DIFFERENT session
+        *[
+            _row(now - 200 + i, pt=150_000, session="B", crt=140_000, cwt=0, model=OPUS)
+            for i in range(20)
+        ],
+    ]
+    p = _point_at(tmp_path, monkeypatch, rows)
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "session": "A",'
+            ' "saved_tokens": 50000}\n' % (now - 350)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", p)
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
+    lane = usage.anthropic_lane(1.0)
+    assert lane["priced_turns"] == 1  # only A's one later turn, not B's 20

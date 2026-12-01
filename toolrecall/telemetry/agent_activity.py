@@ -100,11 +100,17 @@ def collect(
     usage_csv: str | None = None,
     decisions_path: str | None = None,
     agent_stats: list[dict] | None = None,
+    max_bytes: int = 16 << 20,
+    info: dict | None = None,
 ) -> list[dict]:
     """One entry per agent active in the window (idle ones omitted), busiest first.
 
     ``agent_stats`` is :func:`toolrecall.telemetry.stats.get_agent_stats` output
     (injected so tests and the daemon-down path decide where it comes from).
+    The usage log is parsed once and shared by every agent/provider. ``max_bytes``
+    caps how much of its tail is parsed (wider windows raise it). If ``info`` is
+    given it receives ``since``: the oldest request timestamp seen in the window
+    (``None`` when there is none), which the "total" view prints.
 
     Entry shape::
 
@@ -119,9 +125,19 @@ def collect(
     usage_csv = usage_csv or usage_lane.default_usage_csv()
     cut = time.time() - days * 86400
     try:
-        rows = usage_lane.iter_usage_rows_tail(usage_csv, days)
+        rows = usage_lane.iter_usage_rows_tail(usage_csv, days, max_bytes=max_bytes)
     except OSError:
         rows = []
+    if info is not None:
+        stamps = []
+        for r in rows:
+            try:
+                ts = float(r.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ts >= cut:
+                stamps.append(ts)
+        info["since"] = min(stamps) if stamps else None
     traffic = _traffic_by_agent(rows, cut)
     reads = _cache_by_agent(agent_stats or [], cut)
 
@@ -169,6 +185,7 @@ def collect(
                         agent=agent,
                         hosts=_hosts_for(prov),
                         provider=prov,
+                        rows=rows,
                     )
                 except Exception:  # noqa: BLE001 — a status line must not die on log data
                     lane = {}

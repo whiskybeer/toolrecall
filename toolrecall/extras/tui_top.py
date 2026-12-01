@@ -31,7 +31,7 @@ import sqlite3
 import sys
 import time
 
-from toolrecall.telemetry import agent_activity
+from toolrecall.telemetry import agent_activity, periods
 from toolrecall.telemetry.summary import summary_lines
 from typing import Any
 
@@ -76,6 +76,8 @@ HELP_TEXT = [
     "",
     "SAVED VIEW (press 1): what ToolRecall did for you in the last 24h.",
     "  Same lines as `toolrecall status`. Measured numbers only:",
+    "  p cycles the window: last 24h -> 7 days -> 30 days -> all history.",
+    "  Only agents active in that window are listed.",
     "  One block per agent (Claude Code, Hermes, Antigravity, ...):",
     "  removed from prompts   drop in the provider's own prompt count when",
     "                         ToolRecall cleaned up a session's context",
@@ -686,6 +688,8 @@ def summary_for(snapshot: dict) -> list[str]:
         snapshot.get("stats") or {},
         snapshot.get("agents") or [],
         daemon_running(),
+        snapshot.get("period") or periods.DEFAULT,
+        snapshot.get("since"),
     )
 
 
@@ -702,27 +706,50 @@ def _agent_stats_from_db(db: str) -> list[dict]:
         return []
 
 
-def agents_snapshot(db: str) -> list[dict]:
-    """Per-agent 24h activity (any agent, any provider); [] — never an exception.
+# Re-computing a week/month/total window parses a large part of the usage log, so
+# those are cached; the 24h window is cheap and always fresh.
+_AGENTS_TTL = {"day": 0.0, "week": 15.0, "month": 60.0, "total": 60.0}
+_agents_cache: dict[str, tuple[float, tuple[list[dict], float | None]]] = {}
 
-    Same collector ``toolrecall status`` uses, so the two cannot disagree.
+
+def agents_snapshot(db: str, period: str = periods.DEFAULT) -> tuple[list[dict], float | None]:
+    """``(per-agent activity for the period, oldest request timestamp)``.
+
+    Never raises: ``([], None)`` on any error. Same collector ``toolrecall status``
+    uses, so the two cannot disagree.
     """
+    p = periods.PERIODS.get(period, periods.PERIODS[periods.DEFAULT])
+    hit = _agents_cache.get(p.key)
+    if hit and time.time() - hit[0] < _AGENTS_TTL.get(p.key, 0.0):
+        return hit[1]
+    info: dict = {}
     try:
-        return agent_activity.collect(1.0, agent_stats=_agent_stats_from_db(db))
+        agents = agent_activity.collect(
+            p.days,
+            agent_stats=_agent_stats_from_db(db),
+            max_bytes=p.max_bytes,
+            info=info,
+        )
     except Exception:  # noqa: BLE001 — a dashboard must not die on data
-        return []
+        return [], None
+    result = (agents, info.get("since"))
+    _agents_cache[p.key] = (time.time(), result)
+    return result
 
 
-def snapshot_factory(db: str) -> dict:
-    """One stats snapshot: daemon stats w/ sqlite fallback."""
+def snapshot_factory(db: str, period: str = periods.DEFAULT) -> dict:
+    """One stats snapshot for ``period``: daemon stats w/ sqlite fallback."""
     stats = stats_via_daemon()
     if stats is None:
         stats = stats_via_sqlite(db)
+    agents, since = agents_snapshot(db, period)
     return {
         "stats": stats,
         "db": db,
         "db_path": db,
-        "agents": agents_snapshot(db),
+        "period": period,
+        "since": since,
+        "agents": agents,
     }
 
 
@@ -798,8 +825,8 @@ def render_plain(snapshot: dict) -> str:
 VIEW_NAMES = ["context", "log", "trend", "stats", "help"]
 
 
-def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
-    """Interactive loop. Returns exit code."""
+def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.DEFAULT) -> int:
+    """Interactive loop. ``snapshot_fn(period)`` builds a snapshot. Returns exit code."""
     curses.curs_set(0)
     scr.nodelay(True)
     try:
@@ -819,6 +846,7 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
 
     state: dict[str, Any] = {
         "view": "context",
+        "period": period,
         "sel": 0,
         "scroll": 0,
         "snap": None,
@@ -840,7 +868,7 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
         if not force and now - state["last"] < interval:
             return
         state["last"] = now
-        state["snap"] = snapshot_fn()
+        state["snap"] = snapshot_fn(state["period"])
         state["log"] = log_fn()
         state["ctx"] = context_via_daemon()
         state["stats"] = state["snap"].get("stats") if isinstance(state["snap"], dict) else None
@@ -884,9 +912,10 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
         # header: status line, then key hints on their own line (visibility)
         y = put(
             0,
-            " toolrecall top  [%s]  stats from: %s  pid %s%s  %ds"
+            " toolrecall top  [%s]  period: %s  stats from: %s  pid %s%s  %ds"
             % (
                 view,
+                periods.PERIODS[state["period"]].label,
                 "daemon" if daemon else "disk (daemon unreachable)",
                 (state["snap"] and snap and health_header().get("pid")) or "-",
                 "" if health_header().get("pid_alive") else " (dead)",
@@ -894,7 +923,7 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             ),
             A_BOLD,
         )
-        y = put(y, " 1 saved  2 log  3 trend  4 stats  5 help  r refresh  q quit", A_DIM)
+        y = put(y, " 1 saved  2 log  3 trend  4 stats  5 help  p period  r refresh  q quit", A_DIM)
         y = put(y, "", 0)  # gap between chrome and view body
 
         # wrong-user warning: own db missing but another user's exists
@@ -1335,6 +1364,13 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             state["scroll"] = max(0, state["scroll"] - 10)
         elif key == curses.KEY_NPAGE:
             state["scroll"] += 10
+        elif key == ord("p"):
+            state["period"] = periods.next_period(state["period"])
+            state["scroll"] = 0
+            toast("period: " + periods.PERIODS[state["period"]].label)
+            # Only the summary depends on the window; skip the full refresh (trend,
+            # money, log, context cost ~2 s) so the key feels immediate.
+            state["snap"] = snapshot_fn(state["period"])
         elif key in (ord("r"), curses.KEY_REFRESH):
             refresh_data(force=True)
         elif key == ord("c") and state["view"] == "context":
@@ -1358,20 +1394,32 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--interval", type=float, default=2.0, help="refresh seconds")
     ap.add_argument("--db", default=None, help="cache.db path override")
     ap.add_argument("--once", action="store_true", help="one snapshot, no curses")
+    ap.add_argument(
+        "--period",
+        default=periods.DEFAULT,
+        help="window for the summary: day (default), week, month, total (key p cycles)",
+    )
+    for flag in periods.SHORTCUT_FLAGS:
+        ap.add_argument(
+            flag, dest="shortcut", action="store_const", const=flag[2:], help=argparse.SUPPRESS
+        )
     args = ap.parse_args(argv)
+    chosen = periods.resolve(args.shortcut or args.period)
+    if chosen is None:
+        ap.error("unknown period %r (use: %s)" % (args.period, ", ".join(periods.ORDER)))
 
     db = resolve_db(args.db)
-    snapshot = lambda: snapshot_factory(db)  # noqa: E731
+    snapshot = lambda period=chosen.key: snapshot_factory(db, period)  # noqa: E731
     log_fn = lambda: access_rows(db)  # noqa: E731
 
     if args.once or not sys.stdout.isatty():
-        snap = snapshot()
+        snap = snapshot(chosen.key)
         snap["db"] = db
         print(render_plain(snap))
         return 0
 
     try:
-        return curses.wrapper(run_curses, snapshot, log_fn, args.interval)
+        return curses.wrapper(run_curses, snapshot, log_fn, args.interval, chosen.key)
     except KeyboardInterrupt:
         # Ctrl+C: terminal already restored by curses.wrapper's finally.
         return 0
