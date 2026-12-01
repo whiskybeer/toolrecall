@@ -160,8 +160,9 @@ def test_wave_drop_is_measured_from_the_provider_not_the_estimate(tmp_path, monk
         tmp_path,
         monkeypatch,
         [
-            _row(now - 120, pt=225_627),
+            _row(now - 180, pt=225_627),
             _row(now - 60, pt=120_404, crt=0, cwt=76_938),
+            _row(now - 20, pt=200_000),
         ],
     )
     dec = str(tmp_path / "working_set_decisions.jsonl")
@@ -178,7 +179,61 @@ def test_wave_drop_is_measured_from_the_provider_not_the_estimate(tmp_path, monk
     assert lane["calibration"] == 1.74
     assert lane["waves_measured"] == 1
     assert lane["peak_prompt"] == 225_627
-    assert lane["headroom_pct"] == 31.8  # 105,223 / (225,627 + 105,223)
+    # Counterfactual is per request: the 200k row plus what had been evicted by then.
+    assert lane["counterfactual_peak"] == 305_223
+    assert lane["headroom_pct"] == 26.1  # 1 - 225,627 / 305,223
+
+
+def test_headroom_does_not_double_count_a_wave_after_the_peak(tmp_path, monkeypatch):
+    """A wave that fires AFTER the peak cannot have made that peak smaller.
+
+    Live case: the deepest prompt (488,689) came just before wave 3, so adding all
+    three waves to it overstated the counterfactual by wave 3's 157,838 tokens.
+    """
+    now = time.time()
+    _point_at(
+        tmp_path,
+        monkeypatch,
+        [
+            _row(now - 300, pt=900_000),
+            _row(now - 180, pt=1_000_000),
+            _row(now - 60, pt=700_000),
+        ],
+    )
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 200000}\n'
+            % (now - 240)
+        )
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 300000}\n'
+            % (now - 90)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", str(tmp_path / "proxy_usage.csv"))
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
+    lane = usage.anthropic_lane(1.0)
+    assert lane["peak_prompt"] == 1_000_000
+    # At the peak only wave 1 (200k) had fired: 1.0M + 200k = 1.2M. Adding wave 2
+    # (300k) to it — the old formula — would claim 1.5M and 33.3 %.
+    assert lane["counterfactual_peak"] == 1_200_000
+    assert lane["headroom_pct"] == 16.7  # 1 - 1,000,000 / 1,200,000
+
+
+def test_headroom_ignores_a_wave_that_fired_after_the_last_request(tmp_path, monkeypatch):
+    now = time.time()
+    _point_at(tmp_path, monkeypatch, [_row(now - 120, pt=500_000), _row(now - 60, pt=520_000)])
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 100000}\n'
+            % (now - 30)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", str(tmp_path / "proxy_usage.csv"))
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
+    lane = usage.anthropic_lane(1.0)
+    assert lane["counterfactual_peak"] == 520_000  # no request carried the eviction
+    assert lane["headroom_pct"] == 0.0
 
 
 def test_share_pct_is_evicted_over_sent_plus_evicted(tmp_path, monkeypatch):
@@ -200,10 +255,11 @@ def test_share_pct_is_evicted_over_sent_plus_evicted(tmp_path, monkeypatch):
     lane = usage.anthropic_lane(1.0)
     assert lane["waves"] == 1 and lane["evicted"] == 100_000
     assert lane["share_pct"] == 10.0  # 100k / (900k + 100k)
-    # Headroom: the deepest prompt was 900k with the wave in effect; without it
-    # the same session would have reached 1M, i.e. 10% more context.
+    # No request after the wave, so there is no measured post-wave depth yet:
+    # the counterfactual equals the observed peak and headroom is 0.
     assert lane["peak_prompt"] == 900_000
-    assert lane["headroom_pct"] == 10.0
+    assert lane["counterfactual_peak"] == 900_000
+    assert lane["headroom_pct"] == 0.0
 
 
 # ─── regressions found live on 2026-11-30 ────────────────────

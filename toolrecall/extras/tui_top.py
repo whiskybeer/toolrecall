@@ -700,6 +700,7 @@ def anthropic_lane_snapshot() -> dict:
         "replays": int(lane.get("replays") or 0),
         "replay_tokens": int(lane.get("replay_tokens") or 0),
         "peak_prompt": int(lane.get("peak_prompt") or 0),
+        "counterfactual_peak": int(lane.get("counterfactual_peak") or 0),
         "headroom_pct": float(lane.get("headroom_pct") or 0.0),
         "headroom_tokens": int(lane.get("headroom_tokens") or 0),
     }
@@ -877,11 +878,11 @@ def render_plain(snapshot: dict) -> str:
         )
         if lane.get("headroom_pct"):
             lines.append(
-                "    headroom: %s tok = %.1f%% of the %s-tok peak prompt"
+                "    headroom: %.1f%% (peak %s vs counterfactual %s)"
                 % (
-                    human_tokens(lane.get("headroom_tokens", lane["evicted"])),
                     lane["headroom_pct"],
                     human_tokens(lane.get("peak_prompt", 0)),
+                    human_tokens(lane.get("counterfactual_peak", 0)),
                 )
             )
         _tail = "    cache_read %s · cache_write %s · requests %d · waves %d · sessions %d" % (

@@ -148,6 +148,7 @@ def anthropic_lane(
         "evicted_estimated": 0,
         "calibration": 1.0,
         "waves_measured": 0,
+        "counterfactual_peak": 0,
     }
     pts: list[tuple[float, int]] = []
     try:
@@ -299,8 +300,23 @@ def anthropic_lane(
     out["headroom_tokens"] = int(sum(w["measured"] or w["saved"] * calibration for w in wave_recs))
     denom = int(out["sent"]) + int(out["evicted"])
     out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
+    # Time-aware counterfactual. Adding every wave to the global peak double counts
+    # any wave that fired AFTER that peak (a live session peaked at 488,689 just
+    # before its third wave: 488,689+317,772 overstates by that wave). The honest
+    # comparison is per request: prompt + tokens evicted so far, maximised over the
+    # session — the deepest prompt without ToolRecall.
     peak = int(out["peak_prompt"])
-    room = peak + int(out["headroom_tokens"])
-    out["headroom_pct"] = round(100.0 * int(out["headroom_tokens"]) / room, 1) if room else 0.0
+    cf_peak = peak
+    if pts:
+        cum = 0
+        wi = 0
+        ordered = sorted(wave_recs, key=lambda w: w["ts"])
+        for ts_row, prompt in pts:
+            while wi < len(ordered) and ordered[wi]["ts"] <= ts_row:
+                cum += ordered[wi]["measured"] or ordered[wi]["saved"] * calibration
+                wi += 1
+            cf_peak = max(cf_peak, prompt + int(cum))
+    out["counterfactual_peak"] = int(cf_peak)
+    out["headroom_pct"] = round(100.0 * (1.0 - peak / cf_peak), 1) if cf_peak > peak else 0.0
     out["sessions"] = len(out["sessions"])
     return out
