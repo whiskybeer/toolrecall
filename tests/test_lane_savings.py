@@ -68,9 +68,9 @@ def test_fit_rates_refuses_an_unstable_sample():
 
 
 def test_stub_provenance_markers_are_location_based_not_file_type():
-    assert ls._provenance("/home/hermes/project/app.py") == "agent"
-    assert ls._provenance("/home/hermes/.venv/lib/python3.11/site-packages/x.py") == "infra"
-    assert ls._provenance("/home/hermes/toolrecall/plugin.yaml") == "infra"
+    assert ls._provenance("/home/u/project/app.py") == "agent"
+    assert ls._provenance("/home/u/.venv/lib/python3.11/site-packages/x.py") == "infra"
+    assert ls._provenance("/home/u/toolrecall/plugin.yaml") == "infra"
 
 
 def test_lane_savings_prices_only_the_paid_lane(tmp_path, monkeypatch):
