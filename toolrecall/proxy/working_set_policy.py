@@ -318,6 +318,47 @@ def _save_sticky_state(state_path: Path, sticky: dict[str, str]) -> None:
         log.debug("proxy working-set: could not persist sticky state (%s)", exc)
 
 
+def _append_decision(record: dict[str, Any]) -> None:
+    """Append one record to the decisions log, rotating it when it grows too large."""
+    decisions_path = _resolve_decisions_path()
+    decisions_path.parent.mkdir(parents=True, exist_ok=True)
+    with decisions_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    try:
+        if decisions_path.stat().st_size > _DECISIONS_MAX_BYTES:
+            lines = decisions_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            tail = lines[-max(1, int(_DECISIONS_KEEP_LINES)) :]
+            tmp_path = decisions_path.with_name(
+                f"{decisions_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            )
+            tmp_path.write_text("\n".join(tail) + "\n", encoding="utf-8")
+            os.replace(tmp_path, decisions_path)
+    except OSError:
+        pass
+
+
+def log_measured_wave(record: dict[str, Any]) -> None:
+    """Record the provider-measured size of the wave that just fired.
+
+    ``_log_decision`` can only report the chars/4 estimate — the provider's token
+    counts arrive with the *next* response. The usage logger calls this once that
+    response lands, so a wave ends up with both numbers: ``saved_tokens``
+    (estimate, from the decision) and ``measured_drop``/``measured_tail``
+    (provider truth, keyed by the same ``ts`` and ``session``).
+    """
+    try:
+        _append_decision(
+            {
+                "source": "proxy",
+                "type": "wave_measured",
+                "pid": os.getpid(),
+                **record,
+            }
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        log.debug("proxy working-set: could not write measured wave (%s)", exc)
+
+
 def _log_decision(stats: dict[str, Any] | None, reason: str) -> None:
     try:
         decisions_path = _resolve_decisions_path()

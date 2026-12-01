@@ -210,12 +210,16 @@ def anthropic_lane(
     except OSError:
         pass
     wave_recs: list[dict] = []
+    meas: list[dict] = []
     try:
         with open(decisions_path, encoding="utf-8") as f:
             for line in f:
                 try:
                     o = json.loads(line)
                 except json.JSONDecodeError:
+                    continue
+                if o.get("type") == "wave_measured":
+                    meas.append(o)
                     continue
                 if not o.get("allowed"):
                     continue
@@ -230,7 +234,15 @@ def anthropic_lane(
                 # active in this window. Without this the headline shrinks as the
                 # window rolls, which is a measurement artifact, not physics.
                 if in_window or (o.get("session") or "") in out["sessions"]:
-                    wave_recs.append({"ts": ts, "saved": saved, "window": in_window, "measured": 0})
+                    wave_recs.append(
+                        {
+                            "ts": ts,
+                            "saved": saved,
+                            "window": in_window,
+                            "measured": 0,
+                            "session": (o.get("session") or ""),
+                        }
+                    )
     except OSError:
         pass
 
@@ -245,6 +257,23 @@ def anthropic_lane(
     p_ts = [p[0] for p in pts]
     measured = est_measured = 0
     for w in wave_recs:
+        # 1) the proxy's own follow-up record (preferred: written from the very
+        #    next response, no neighbour heuristics).
+        hit = next(
+            (
+                m
+                for m in meas
+                if (m.get("session") or "") == w["session"]
+                and abs(float(m.get("ts") or 0) - w["ts"]) <= 300
+                and int(m.get("measured_drop") or 0) > 0
+            ),
+            None,
+        )
+        if hit is not None:
+            w["measured"] = int(hit["measured_drop"])
+            measured += w["measured"]
+            est_measured += w["saved"]
+            continue
         if not w["window"]:
             continue  # no request rows that old in the tail read
         i = bisect.bisect_right(p_ts, w["ts"])

@@ -179,6 +179,61 @@ def _csv_escape(s: str) -> str:
     return s.replace(",", ";").replace("\n", " ").replace("\r", " ")
 
 
+_LAST_PROMPT: dict[str, int] = {}
+_PENDING_WAVE: dict[str, dict] = {}
+
+
+def note_wave(session: str, saved_tokens: int, tail_tokens: int) -> None:
+    """Register a working-set wave so the next response can measure its real drop.
+
+    The decision record can only carry the chars/4 estimate (the provider's counts
+    arrive later). This remembers the previous provider-measured prompt size; the
+    next non-HIT response closes the loop and writes ``measured_drop`` /
+    ``measured_tail`` into the decision log.
+    """
+    key = (session or "").strip()
+    if not key:
+        return  # unattributed rows share no identity: measuring would misattribute
+    _PENDING_WAVE[key] = {
+        "wave_ts": round(time.time(), 3),
+        "saved": int(saved_tokens),
+        "tail": int(tail_tokens),
+        "prev": int(_LAST_PROMPT.get(key, 0)),
+    }
+
+
+def _measure_pending_wave(
+    session: str, prompt_tokens: int, cache_write: int, model: str, cache_status: str
+) -> None:
+    """Close a pending wave with the provider's own prompt delta, once."""
+    key = (session or "").strip()
+    if not key:
+        return
+    prev = int(_LAST_PROMPT.get(key, 0))
+    _LAST_PROMPT[key] = int(prompt_tokens)
+    if (cache_status or "").upper() == "HIT":
+        return  # replays never reach the provider: no measurement to be had
+    pend = _PENDING_WAVE.pop(key, None)
+    if not pend or prev <= 0 or pend.get("prev", 0) <= 0:
+        return
+    drop = prev - int(prompt_tokens)
+    if drop <= 0:
+        return
+    from toolrecall.proxy.working_set_policy import log_measured_wave
+
+    log_measured_wave(
+        {
+            "ts": pend["wave_ts"],
+            "session": key,
+            "model": model,
+            "measured_drop": drop,
+            "measured_tail": int(cache_write),
+            "saved_tokens": pend["saved"],
+            "tail_tokens": pend["tail"],
+        }
+    )
+
+
 def _log_proxy_usage(
     cache_status: str,
     target_host: str,
@@ -273,6 +328,7 @@ def _log_proxy_usage(
     except (TypeError, ValueError):
         cost_usd = 0.0
     ts = time.time()
+    _measure_pending_wave(session, int(pt or 0), int(cwt or 0), model, cache_status)
     with _USAGE_LOG_LOCK:
         try:
             with open(_USAGE_LOG_PATH, "a") as f:

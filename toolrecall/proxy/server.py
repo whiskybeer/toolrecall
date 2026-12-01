@@ -66,6 +66,7 @@ from toolrecall.proxy.usage import (
     _log_proxy_usage,
     _parse_sse_usage_tail,
     _try_parse_usage,
+    note_wave,
 )
 from toolrecall.proxy.working_set_policy import _maybe_working_set_body
 from toolrecall.transport import TransportClient
@@ -431,6 +432,15 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 agent_id=_resolve_request_agent(self.headers),
                 run_id=_resolve_run_id(self.headers),
             )
+            # Arm a measurement: the provider's prompt on this response minus the
+            # previous one is the real size of the eviction (the decision record
+            # only has the chars/4 estimate). Closed by _log_proxy_usage.
+            if _ws_stats and int(_ws_stats.get("saved_tokens") or 0) > 0:
+                note_wave(
+                    str(_ws_stats.get("session") or ""),
+                    int(_ws_stats.get("saved_tokens") or 0),
+                    int(_ws_stats.get("tail_tokens") or 0),
+                )
 
         # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
         # Rewrites duplicate large text blocks in chat-completions and
