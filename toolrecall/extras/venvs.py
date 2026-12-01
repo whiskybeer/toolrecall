@@ -709,7 +709,18 @@ def ensure_shim(venv: Venv) -> bool:
     needs_sync = target is None or (running is not None and target != running)
     if source is not None:
         has_snapshot = os.path.isdir(os.path.join(venv.site_packages, "toolrecall"))
-        if needs_sync or has_snapshot:
+        # Write the repo overlay even when the content already matches: the
+        # overlay is also what gives `tr_shim.pth` a path to import the
+        # package from. A venv created with --system-site-packages processes
+        # ITS OWN site-packages before the base interpreter's, so without the
+        # 00_ overlay the shim import fails at startup and every process runs
+        # unshimmed while the fingerprint still reports "in sync" (reproduced
+        # on a bare Linux runner: applied=False with matching manifests).
+        if (
+            needs_sync
+            or has_snapshot
+            or not os.path.isfile(os.path.join(venv.site_packages, _OVERLAY_PTH))
+        ):
             _overlay_into(venv, source)
             target = _venv_manifest(venv.python)
     elif needs_sync:
