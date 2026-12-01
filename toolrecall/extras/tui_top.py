@@ -1,9 +1,9 @@
 """toolrecall top — zero-dependency interactive TUI dashboard (stdlib curses).
 
 Views (``1``–``5`` or ``Tab``; ``VIEW_NAMES`` holds the internal names):
-  1  Saved ("context") — tokens never sent to the model today (stubbed
-     re-reads + deduped blocks) vs billed prompt tokens, replays, the
-     Anthropic lane; Enter refreshes a stale file, ``c`` sets a checkpoint
+  1  Saved ("context") — the plain-language 24h summary shared with
+     ``toolrecall status`` (measured numbers only), then the context tracker;
+     Enter refreshes a stale file, ``c`` sets a checkpoint
   2  Access log — scrollable recent request log (HIT/MISS colored)
   3  Trend — daily hit rate and worst path classes (``toolrecall.trend``)
   4  Cache stats — per-cache hits/misses/hit-rate/token accounting (I/O)
@@ -32,6 +32,7 @@ import sys
 import time
 
 from toolrecall.telemetry.lane_savings import lane_savings
+from toolrecall.telemetry.summary import summary_lines
 from typing import Any
 
 try:
@@ -73,17 +74,15 @@ HELP_TEXT = [
     "r         force refresh now",
     "q / esc   quit",
     "",
-    "SAVED VIEW (press 1): how much was NOT sent to the model?",
-    "  headline      tokens never sent, as a multiple of what was sent",
-    "                and in whole context windows.",
-    "  comparison    sent vs what the model would have received without",
-    "                ToolRecall (same sessions, recalculated from today's",
-    "                actual requests).",
-    "  big message   the largest single message, and how big it would",
-    "                have been — the same removed content piled up, not",
-    "                an extra saving. Shown only when it differs.",
-    "  the limit is MEASURED: the largest request the provider actually",
-    "  accepted (a hard-coded 200K was empirically wrong).",
+    "SAVED VIEW (press 1): what ToolRecall did for you in the last 24h.",
+    "  Same lines as `toolrecall status`. Measured numbers only:",
+    "  removed from prompts   drop in Anthropic's own prompt count when",
+    "                         ToolRecall cleaned up a session's context",
+    "  deepest prompt         largest prompt sent, and how large it would",
+    "                         have been with the removed tokens still in it",
+    "  value at API prices    removed tokens priced at list rates; on a",
+    "                         subscription nothing is billed in dollars",
+    "  file reads             reads answered from the local cache",
     "",
     "Data: daemon UDS when up, read-only SQLite fallback when down.",
     "Actions need the daemon; they are safe (no cache-wide invalidation).",
@@ -671,6 +670,22 @@ def health_header() -> dict:
     return info
 
 
+def daemon_running() -> bool:
+    """Same liveness rule as ``toolrecall status``: pid alive and socket present."""
+    h = health_header()
+    return bool(h.get("pid_alive") and h.get("socket"))
+
+
+def summary_for(snapshot: dict) -> list[str]:
+    """The shared 24h summary for a snapshot (see ``toolrecall.telemetry.summary``)."""
+    return summary_lines(
+        snapshot.get("stats") or {},
+        snapshot.get("anthropic_lane") or {},
+        snapshot.get("paid_lane") or {},
+        daemon_running(),
+    )
+
+
 def paid_lane_snapshot() -> dict:
     """Paid-lane savings (dollars), or {} — never raises, like the Claude lane."""
     try:
@@ -691,7 +706,7 @@ def anthropic_lane_snapshot() -> dict:
     try:
         from toolrecall.telemetry.usage_lane import anthropic_lane
 
-        lane = anthropic_lane(1.0)
+        lane = anthropic_lane(1.0, measured_only=True)
     except Exception:
         lane = {}
     return {
@@ -764,211 +779,40 @@ def action_set_checkpoint() -> tuple[bool, str]:
 
 
 def render_plain(snapshot: dict) -> str:
-    """Plain-text snapshot (non-tty / agentic mode, --once)."""
-    lines = []
-    st = snapshot.get("stats") or {}
-    daemon = st.get("_daemon", False)
-    lines.append("toolrecall top  " + time.strftime("%Y-%m-%d %H:%M:%S"))
-    lines.append(
-        "daemon: %s  db: %s" % ("live" if daemon else "down (sqlite fallback)", snapshot["db"])
-    )
-    lines.append("")
-    lines.append(
-        "%-14s %8s %8s %7s %12s %10s"
-        % ("cache [IO]", "hits", "misses", "rate", "IO saved", "last-act")
-    )
-    for cat in CATEGORIES:
-        c = st.get(cat)
-        if not c:
-            continue
-        lines.append(
-            "%-14s %8s %8s %7s %12s %10s"
-            % (
-                cat,
-                f"{c['hits']:,}",
-                f"{c['misses']:,}",
-                c["hit_rate"],
-                human_tokens(c["tokens_served_from_cache"]),
-                age_str(c.get("updated_at", 0)),
-            )
-        )
-    # End-user ordering (2026-09-16): money truth + measured not-sent FIRST,
-    # IO table last (tech detail). Same contract as the curses view order.
-    # 2026-09-19 layout: the saved view = three sections, one question each
-    # (1 held back / 2 session capacity / 3 billed) — HELP_TEXT documents it.
-    money = money_today()
-    stubs_today, stubs_window = stubbed_today(snapshot.get("db_path") or snapshot.get("db", ""))
-    _dy = (money or {}).get("dedup_tokens", 0)
-    _notsent = _dy + stubs_today
+    """Plain-text snapshot (non-tty / agentic mode, --once).
 
-    lines.append("")
-    # ── HEADLINE: not sent to the model (2026-09-20: this is where the
-    # saving is — operator's call). Bill passage and today-footer removed.
-    _rp = snapshot.get("replay") or {}
-    _avoided = _rp.get("avoided_total", _notsent)
-    _naive = _rp.get("naive_total", (money or {}).get("prompt", 0) + _notsent)
-    _sent = (money or {}).get("prompt", 0)
-    lines.append("SAVED TO LLM TODAY:  %s tok  (never sent to the model)" % human_tokens(_avoided))
-    if _sent and _avoided:
-        _ratio = _avoided / _sent
-        _windows = _avoided / float(_rp.get("limit") or _CONTEXT_WALL)
-        lines.append(
-            "    %.2fx everything that was sent  ·  ~ %.1f full context windows"
-            % (_ratio, _windows)
-        )
-    lines.append("")
-    if money:
-        lines.append("  Sent to the model:   %s tok" % human_tokens(_sent))
-        _more = (_naive / _sent) if _sent else 0.0
-        lines.append(
-            "  Without ToolRecall:  %s tok   —  %.2fx more for the model to read"
-            % (human_tokens(_naive), _more)
-        )
-    # Biggest single message: only when the removed content actually piled
-    # up again (peak_naive > peak_actual); otherwise the line says nothing.
-    if _rp.get("peak_naive", 0) > _rp.get("peak_actual", 0):
-        _pa, _pn = _rp["peak_actual"], _rp["peak_naive"]
+    The shared 24h summary first, then the details a person acts on: stale
+    files and the recent access log. Measured numbers only — no chars/4 figures.
+    """
+    lines = ["toolrecall top  " + time.strftime("%Y-%m-%d %H:%M:%S"), ""]
+    lines.extend(summary_for(snapshot))
+
+    st = snapshot.get("stats") or {}
+    rows = [(c, st[c]) for c in CATEGORIES if st.get(c) and (st[c]["hits"] or st[c]["misses"])]
+    if rows:
         lines.append("")
-        lines.append(
-            "  Biggest single message:  %s tok  ->  without ToolRecall %s tok  (%.1fx)"
-            % (human_tokens(_pa), human_tokens(_pn), _pn / max(1, _pa))
-        )
-        lines.append("    same removed content piled up again in one message — not an extra saving")
-    if _rp.get("wall_naive", 0) > _rp.get("wall_act", 0):
-        lines.append(
-            "    %d of %d messages would not have fit at all"
-            " (largest accepted: %s tok)"
-            % (_rp["wall_naive"], _rp["requests"], human_tokens(_rp.get("limit", 0)))
-        )
-    lines.append("")
-    if _notsent:
-        lines.append("  Why: your agent reads the same files again, and every message repeats")
-        lines.append("  the whole conversation. ToolRecall answers a re-read from memory, so")
-        lines.append("  that content is sent once instead of in every later message.")
-    else:
-        lines.append("  Nothing was held back today (no repeated file reads, no repeated text).")
-    lines.append("")
-    if money:
-        _cost = ""
-        if money.get("cost_usd") is not None:
-            _cost = "  $%.4f" % money["cost_usd"]
-        lines.append(
-            "Details: %s prompt / %s completion tok billed%s  ·  replays %d"
-            % (
-                human_tokens(money["prompt"]),
-                human_tokens(money["completion"]),
-                _cost,
-                money["replays"],
-            )
-        )
-        _cr = money.get("cache_read_tokens") or 0
-        _cd = money.get("cache_discount_usd") or 0.0
-        if _cr or _cd:
-            # Provider prefix-cache: a BILL-side discount on SENT tokens —
-            # deliberately NOT in the not-sent math.
-            _cpct = (100.0 * _cr / money["prompt"]) if money["prompt"] else 0.0
-            _line = "  provider prefix-cache: %s tok re-served by provider  —  %.1f%% of sent" % (
-                human_tokens(_cr),
-                _cpct,
-            )
-            if _cd:
-                _line += "  ·  discount $%.4f (provider-reported)" % _cd
-            lines.append(_line)
-    else:
-        lines.append("  no proxy traffic captured today")
-    # ── Anthropic lane: billed prompt vs what TR kept off the wire. Separate
-    # from the not-sent headline above (that one counts file reads and dedup
-    # stubs; this one counts working-set evictions on /v1/messages).
-    lane = snapshot.get("anthropic_lane") or anthropic_lane_snapshot()
-    lines.append("")
-    if lane.get("requests") or lane.get("waves"):
-        usd = lane.get("list_price_saved_usd")
-        lines.append("WHAT YOU SAVED (24h) — claude lane, subscription (quota, not dollars)")
-        lines.append(
-            "    off the wire      %s tok measured (log estimate %s ×%.2f)"
-            % (
-                human_tokens(lane["evicted"]),
-                human_tokens(lane.get("evicted_estimated", lane["evicted"])),
-                float(lane.get("calibration", 1.0)),
-            )
-        )
-        if lane.get("headroom_pct"):
+        lines.append("DETAILS")
+        lines.append("  %-14s %12s %12s %6s" % ("cache", "hits", "misses", "rate"))
+        for cat, c in rows:
             lines.append(
-                "    headroom          %.1f%% — peak %s vs %s without ToolRecall"
-                % (
-                    lane["headroom_pct"],
-                    human_tokens(lane.get("peak_prompt", 0)),
-                    human_tokens(lane.get("counterfactual_peak", 0)),
-                )
+                "  %-14s %12s %12s %6s" % (cat, f"{c['hits']:,}", f"{c['misses']:,}", c["hit_rate"])
             )
-        if usd is None:
-            lines.append("    list-price value  n/a (no measured wave in this window)")
-        else:
-            lines.append(
-                "    list-price value  $%.2f — what these tokens would cost on an API key;"
-                " not billed on this plan" % float(usd)
-            )
-        _one = "    one-shots         %s tok deduped · %d replays" % (
-            human_tokens(lane.get("dedup", 0)),
-            int(lane.get("replays", 0)),
-        )
-        if lane.get("replay_tokens"):
-            _one += " (%s tok never sent)" % human_tokens(lane.get("replay_tokens", 0))
-        lines.append(_one)
-        _tail = "    traffic           %s prompt tok · %d requests · %d waves" % (
-            human_tokens(lane["sent"]),
-            lane["requests"],
-            lane["waves"],
-        )
-        if lane.get("waves_measured"):
-            _tail += " (%d measured)" % int(lane["waves_measured"])
-        _tail += " · sessions %d" % lane["sessions"]
-        if lane.get("unattributed"):
-            _tail += " · unattributed rows %d" % lane["unattributed"]
-        lines.append(_tail)
-        _models = ", ".join("%s=%d" % (m, n) for m, n in sorted(lane["models"].items())[:3]) or "-"
-        lines.append("    models            %s" % _models)
-    else:
-        lines.append("WHAT YOU SAVED (24h):  no Claude traffic through the proxy yet")
-    paid = snapshot.get("paid_lane") or {}
-    if paid.get("requests") and paid.get("avoided_usd") is not None:
-        lines.append(
-            "  paid lane (hermes): avoided $%.4f today (%.1f%% of its bill) ·"
-            " eq-work %s tok · rate %s"
-            % (
-                float(paid["avoided_usd"]),
-                float(paid.get("share_pct") or 0.0),
-                human_tokens(int(paid.get("equal") or 0)),
-                paid.get("rate_source") or "-",
-            )
-        )
-        _cap = ""
-        if paid.get("capacity"):
-            _cap = " · %d requests over the 1M window" % int(paid["capacity"])
-        lines.append(
-            "    traffic %s prompt tok · %d requests%s"
-            % (human_tokens(int(paid.get("sent") or 0)), int(paid["requests"]), _cap)
-        )
 
     ctx = context_via_daemon()
-    if ctx:
+    stale = (ctx or {}).get("stale", [])
+    if stale:
         lines.append("")
-        for e in ctx.get("stale", [])[:10]:
-            lines.append("  stale: %s (~%s tok)" % (e["path"], human_tokens(e["est_tokens"])))
+        lines.append("  changed on disk since the agent read them (%d):" % len(stale))
+        for e in stale[:10]:
+            lines.append("    " + e["path"])
     log = snapshot.get("log") or []
     if log:
         lines.append("")
-        lines.append("recent access log:")
-        for cat, path, hit, tokens, ts in log[-10:]:
+        lines.append("  recent accesses:")
+        for cat, path, hit, _tokens, ts in log[-10:]:
             lines.append(
-                "  %s  %-13s %-4s %5s  %s"
-                % (
-                    age_str(ts),
-                    cat,
-                    "HIT" if hit else "MISS",
-                    human_tokens(tokens) if tokens else "-",
-                    (path or "")[-60:],
-                )
+                "    %6s  %-13s %-4s  %s"
+                % (age_str(ts), cat, "hit" if hit else "miss", (path or "")[-60:])
             )
     return "\n".join(lines)
 
@@ -1006,9 +850,6 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
         "ctx": None,
         "stats": None,
         "trend": None,
-        "stubs_today": 0,
-        "stubs_window": 0,
-        "replay": None,
         "toast": "",
         "toast_ts": 0.0,
         "last": 0.0,
@@ -1032,18 +873,6 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             state["money"] = money_today()
         except Exception:  # noqa: BLE001 — money block must never break the TUI
             state["money"] = None
-        # day-scoped stub tokens (access_log) — same cadence, never breaks the TUI
-        try:
-            state["stubs_today"], state["stubs_window"] = stubbed_today(
-                (state["snap"] or {}).get("db_path", "")
-            )
-        except Exception:  # noqa: BLE001 — stub block must never break the TUI
-            state["stubs_today"] = state["stubs_window"] = 0
-        # session-replay tier (naive-world reconstruction) — same cadence
-        try:
-            state["replay"] = session_replay_today(db=(state["snap"] or {}).get("db_path", ""))
-        except Exception:  # noqa: BLE001 — replay block must never break the TUI
-            state["replay"] = None
         # Anthropic lane (billed prompt vs kept off wire) — carried in the snapshot
         state["anthropic_lane"] = (state["snap"] or {}).get("anthropic_lane") or {}
         # trend reads the db directly (like log_fn); cheap + daemon-independent
@@ -1081,10 +910,10 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
         # header: status line, then key hints on their own line (visibility)
         y = put(
             0,
-            " toolrecall top  [%s]  daemon: %s  pid %s%s  %ds"
+            " toolrecall top  [%s]  stats from: %s  pid %s%s  %ds"
             % (
                 view,
-                "live" if daemon else "down(sqlite)",
+                "daemon" if daemon else "disk (daemon unreachable)",
                 (state["snap"] and snap and health_header().get("pid")) or "-",
                 "" if health_header().get("pid_alive") else " (dead)",
                 interval,
@@ -1122,149 +951,13 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             for line in HELP_TEXT:
                 y = put(y, " " + line)
         elif view == "context":
-            # ── VIEW 1: SAVED — not-sent headline, plain words ──
-            money = state.get("money")
-            _dy = (money or {}).get("dedup_tokens", 0)
-            _st = state.get("stubs_today", 0) or 0
-            _notsent = _dy + _st
-            _rp = state.get("replay") or {}
-            _avoided = _rp.get("avoided_total", _notsent)
-            _naive = _rp.get("naive_total", (money or {}).get("prompt", 0) + _notsent)
-            _sent = (money or {}).get("prompt", 0)
-
-            y = put(y, "", 0)
-            y = put(
-                y,
-                " SAVED TO LLM TODAY:  %s tok  (never sent to the model)" % human_tokens(_avoided),
-                A_BOLD,
-            )
-            if _sent and _avoided:
-                y = put(
-                    y,
-                    "     %.2fx everything that was sent  ·  ~ %.1f full context windows"
-                    % (_avoided / _sent, _avoided / float(_rp.get("limit") or _CONTEXT_WALL)),
-                    A_HIT,
-                )
-            y = put(y, "", 0)
-            if money:
-                y = put(y, "   Sent to the model:   %s tok" % human_tokens(_sent))
-                y = put(
-                    y,
-                    "   Without ToolRecall:  %s tok   —  %.2fx more for the model to read"
-                    % (human_tokens(_naive), (_naive / _sent) if _sent else 0.0),
-                )
-            lane = state.get("anthropic_lane") or {}
-            y = put(y, "", 0)
-            if lane.get("requests") or lane.get("waves"):
-                y = put(
-                    y,
-                    " WHAT YOU SAVED (24h):  %s tok off the wire measured · headroom %.1f%%"
-                    " · list-price value %s"
-                    % (
-                        human_tokens(lane.get("evicted", 0)),
-                        float(lane.get("headroom_pct", 0.0)),
-                        (
-                            "$%.2f" % float(lane["list_price_saved_usd"])
-                            if lane.get("list_price_saved_usd") is not None
-                            else "n/a"
-                        ),
-                    ),
-                    A_HIT,
-                )
-                y = put(
-                    y,
-                    "     requests %d · waves %d · sessions %d%s"
-                    % (
-                        lane.get("requests", 0),
-                        lane.get("waves", 0),
-                        lane.get("sessions", 0),
-                        (("  · replayed %d" % lane["replays"]) if lane.get("replays") else "")
-                        + (
-                            ("  · unattributed %d" % lane["unattributed"])
-                            if lane.get("unattributed")
-                            else ""
-                        ),
-                    ),
-                    A_DIM,
-                )
-            else:
-                y = put(
-                    y,
-                    " ANTHROPIC LANE (24h):  no traffic through the proxy yet",
-                    A_DIM,
-                )
-            if _rp.get("peak_naive", 0) > _rp.get("peak_actual", 0):
-                _pa, _pn = _rp["peak_actual"], _rp["peak_naive"]
-                y = put(y, "", 0)
-                y = put(
-                    y,
-                    "   Biggest single message:  %s tok  ->  without ToolRecall %s tok  (%.1fx)"
-                    % (human_tokens(_pa), human_tokens(_pn), _pn / max(1, _pa)),
-                    A_BOLD,
-                )
-                y = put(
-                    y,
-                    "     same removed content piled up again in one message — not an extra saving",
-                )
-            if _rp.get("wall_naive", 0) > _rp.get("wall_act", 0):
-                y = put(
-                    y,
-                    "     %d of %d messages would not have fit at all (largest accepted: %s tok)"
-                    % (
-                        _rp["wall_naive"],
-                        _rp["requests"],
-                        human_tokens(_rp.get("limit", 0)),
-                    ),
-                    A_HIT,
-                )
-            y = put(y, "", 0)
-            if _notsent:
-                y = put(
-                    y,
-                    "   Why: your agent reads the same files again, and every message",
-                )
-                y = put(
-                    y,
-                    "   repeats the whole conversation. ToolRecall answers a re-read from",
-                )
-                y = put(
-                    y,
-                    "   memory, so that content is sent once instead of in every later one.",
-                )
-            else:
-                y = put(
-                    y,
-                    "   Nothing was held back today (no repeated file reads, no repeated text).",
-                    A_DIM,
-                )
-            y = put(y, "", 0)
-            if money:
-                _cost = ""
-                if money.get("cost_usd") is not None:
-                    _cost = "  $%.4f" % money["cost_usd"]
-                y = put(
-                    y,
-                    " Details: %s prompt / %s completion tok billed%s  ·  replays %d"
-                    % (
-                        human_tokens(money["prompt"]),
-                        human_tokens(money["completion"]),
-                        _cost,
-                        money["replays"],
-                    ),
-                )
-                _cr = money.get("cache_read_tokens") or 0
-                _cd = money.get("cache_discount_usd") or 0.0
-                if _cr or _cd:
-                    _cpct = (100.0 * _cr / money["prompt"]) if money["prompt"] else 0.0
-                    _line = (
-                        "  provider prefix-cache: %s tok re-served by provider  —  %.1f%% of sent"
-                        % (human_tokens(_cr), _cpct)
-                    )
-                    if _cd:
-                        _line += "  ·  discount $%.4f (provider-reported)" % _cd
-                    y = put(y, _line, A_HIT)
-            else:
-                y = put(y, " Details: no proxy traffic captured today", A_DIM)
+            # ── VIEW 1: SAVED — the shared 24h summary (same lines as
+            # `toolrecall status`; measured numbers only) ──
+            for _i, _line in enumerate(summary_for(snap)):
+                _attr = A_BOLD if (_line and not _line.startswith(" ")) else 0
+                if _i == 0:
+                    _attr = A_BOLD if daemon_running() else A_MISS
+                y = put(y, " " + _line, _attr)
             # Blocked reads: security-gate refusals — also wire-verified
             # never-sent (content never reached the LLM).
             blocked = blocked_reads_today()
@@ -1273,30 +966,16 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                 y = put(y + 1, "", 0)  # section gap
                 y = put(
                     y,
-                    "  blocked reads (never sent to LLM): %d / %d paths"
+                    "  blocked reads (refused, never sent to the model): %d on %d paths"
                     % (n_blocked, len(blocked)),
                     A_BOLD,
                 )
                 for b in blocked[:4]:
                     y = put(
                         y,
-                        "    %4dx  %8s  %s"
-                        % (b["count"], b["size_str"], b["path"][: max(24, max_x - 40)]),
+                        "    %4dx  %s" % (b["count"], b["path"][: max(24, max_x - 12)]),
                         A_DIM,
                     )
-            # IO hint for the curious — one line, no table (view 4 has it)
-            _io_saved = 0
-            for _cat in ("file_cache", "skill_cache", "terminal_cache"):
-                c = (state.get("stats") or {}).get(_cat)
-                if isinstance(c, dict):
-                    _io_saved += c.get("tokens_served_from_cache", 0)
-            if _io_saved:
-                y = put(y + 1, "", 0)  # section gap
-                y = put(
-                    y,
-                    "  IO saved (disk reads avoided, not money): %s" % human_tokens(_io_saved),
-                    A_DIM,
-                )
             # ── VIEW 1 (cont.): context tracker hygiene — stale + clean ──
             ctx = state["ctx"]
             if max_y - y > 4:
@@ -1320,24 +999,12 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                             ctx.get("total_read", 0),
                         ),
                     )
-                    # MEASURED tier: wire-verified not-sent tokens (bridge dedup stubs).
-                    _measured = 0
-                    for _cat in (state.get("stats") or {}).values():
-                        if isinstance(_cat, dict) and _cat.get("tokens_not_sent_measured"):
-                            _measured += _cat["tokens_not_sent_measured"]
-                    if _measured:
-                        y = put(
-                            y,
-                            "  measured not-sent: %s tok  (dedup stubs — wire-verified)"
-                            % human_tokens(_measured),
-                        )
                     stale = ctx.get("stale", [])
                     y = put(y + 1, "", 0)  # section gap
                     y = put(
                         y,
-                        "  stale files (read then overwritten — context copy is"
-                        " WRONG): %d  (~%s tok reclaimable)"
-                        % (len(stale), human_tokens(ctx.get("est_reclaimable_tokens", 0))),
+                        "  changed on disk since the agent read them (its copy is out of date): %d"
+                        % len(stale),
                         A_BOLD if stale else 0,
                     )
                     body_h = max(1, max_y - y - 2)
@@ -1345,13 +1012,8 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                     state["sel"] = max(0, min(state["sel"], max(0, len(stale) - 1)))
                     for i, e in enumerate(stale[state["scroll"] : state["scroll"] + body_h]):
                         idx = state["scroll"] + i
-                        line = "  %s %s (~%s tok, size %s)"
-                        args = (
-                            ">" if idx == state["sel"] else " ",
-                            e["path"],
-                            human_tokens(e["est_tokens"]),
-                            human_tokens(e.get("size", 0)),
-                        )
+                        line = "  %s %s"
+                        args = (">" if idx == state["sel"] else " ", e["path"])
                         y = put(
                             y,
                             line % args,
@@ -1375,11 +1037,7 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
                             A_BOLD,
                         )
                         for p in shown:
-                            try:
-                                size_str = human_tokens(os.path.getsize(p))
-                            except OSError:
-                                size_str = "?"
-                            y = put(y, "    %8s  %s" % (size_str, p), A_DIM)
+                            y = put(y, "    " + p, A_DIM)
         elif view == "stats":
             # ── VIEW 4: per-cache IO stats (tech view) ──
             narrow = max_x < 88
@@ -1638,7 +1296,7 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
         msg = state["toast"] if time.time() - state["toast_ts"] < 4 else ""
         if not msg:
             msg = {
-                "context": "view: saved (billed + measured not-sent) — press 4 for cache IO",
+                "context": "view: saved (last 24h, measured) — press 4 for cache counters, 5 for help",
                 "stats": "view: per-cache IO stats (tech)",
                 "log": "view: access log (up/down scroll)",
                 "trend": "view: daily hit-rate trend",
@@ -1735,10 +1393,6 @@ def main(argv: list | None = None) -> int:
     if args.once or not sys.stdout.isatty():
         snap = snapshot()
         snap["db"] = db
-        try:
-            snap["replay"] = session_replay_today(db=db)
-        except Exception:  # noqa: BLE001 — replay must never break the snapshot
-            snap["replay"] = None
         print(render_plain(snap))
         return 0
 

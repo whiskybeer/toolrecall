@@ -283,16 +283,20 @@ class TestAgentTracking:
         assert set(data["totals"].values()) == {0}
 
     def test_cli_status_includes_active_agents(self, _clean_agent_stats, monkeypatch, capsys):
-        """toolrecall status includes an Active Agents section when agent stats exist."""
+        """`toolrecall status --details` lists per-agent hits/misses (2026-12-01:
+        the default summary stays short; token estimates are not shown)."""
         from toolrecall.cli import cmd_status
 
         _record("file_cache", hit=True, tokens_saved=120, agent_id="status-agent")
-        monkeypatch.setattr(sys, "argv", ["toolrecall", "status"])
+        # Hermetic: the 24h lane summary reads ~/.toolrecall logs and cache.db.
+        monkeypatch.setattr("toolrecall.telemetry.usage_lane.anthropic_lane", lambda *a, **k: {})
+        monkeypatch.setattr("toolrecall.telemetry.lane_savings.lane_savings", lambda *a, **k: {})
+        monkeypatch.setattr(sys, "argv", ["toolrecall", "status", "--details"])
         cmd_status()
         captured = capsys.readouterr()
-        assert "Active Agents" in captured.out
-        assert "agent status-agent: 1 hits, 0 misses" in captured.out
-        assert "tokens_saved=120" in captured.out
+        row = next(line for line in captured.out.splitlines() if "status-agent" in line)
+        assert row.split() == ["status-agent", "1", "0", "100%"]
+        assert "tokens_saved" not in captured.out
 
     def test_mcp_bridge_passes_agent_id(self, monkeypatch):
         """MCPBridge passes agent_id from env or clientInfo to UDS requests."""

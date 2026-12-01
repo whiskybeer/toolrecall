@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+- **`toolrecall status` and `toolrecall top` show one plain-language summary, measured numbers only.** Before, `top` led with "SAVED TO LLM TODAY: 56.0M tok" (a chars/4 estimate) while `status` showed 157.8K measured. The two commands disagreed by about 350×, and there were three "without ToolRecall" peaks and three dollar figures to choose from. Both commands now print the same lines from `toolrecall/telemetry/summary.py`: tokens removed from Claude Code prompts as Anthropic measured them, the deepest prompt with and without ToolRecall, that removal at API list prices (subscriptions are not billed in dollars), the bill of pay-per-token agents, and file reads served from cache.
+  - The chars/4 tiers are no longer shown: stubbed/deduped "not sent", the session replay, the paid-lane "avoided $", IO tokens saved and per-file token estimates. They are still in `toolrecall stats` (JSON).
+  - `usage_lane.anthropic_lane(measured_only=True)` counts a wave without a measured prompt drop as 0 instead of scaling its estimate, so the "without ToolRecall" peak is measured too.
+  - `status` names the start command when the daemon is down. `status --details` has the per-cache and per-agent counters. The always-zero config keys and the static terminal-TTL table are gone.
+
 ### Fixed
 - **ADK `@cached_tool` served wrong results.** Found by running a real ADK agent (DeepSeek V4.1 Flash) against it: in 3 of 4 sessions the model never fixed the file.
   - A write tool (`apply_fix`) was cached: the write was skipped and later reads returned the pre-write file. Cacheability now comes from `mcp_tool_is_cacheable` plus extra verbs; a non-cacheable tool always runs and drops the cached entries of its scope. New `read_only=` and `scope=` arguments.

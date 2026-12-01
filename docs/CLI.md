@@ -75,13 +75,23 @@ Most commands accept `--help` / `-h` for per-command usage and options
 ### `toolrecall status`
 
 - **File:** `cli/stats.py : cmd_status()`
-- **Purpose:** Show cache hit/miss statistics from the daemon. Falls back to direct SQLite if no daemon is running.
-- **Output:** Human-readable table with hits, misses, hit rate, tokens intercepted per cache layer.
+- **Purpose:** Plain-language answer to "what did ToolRecall do for me in the
+  last 24h?". Same lines as the `top` saved view — both come from
+  `toolrecall/telemetry/summary.py : summary_lines()`.
+- **Output:** daemon health (with the start command when it is down), then:
+  tokens removed from Claude Code prompts (measured by Anthropic as the drop in
+  its own prompt count), the deepest prompt and how deep it would have been
+  without ToolRecall, that removal priced at API list rates (subscription
+  plans are not billed in dollars), the provider bill for pay-per-token agents,
+  and file reads answered from cache. **Measured numbers only** — nothing from
+  the chars/4 estimator; those stay in `toolrecall stats` (JSON).
+- **Flags:** `--details` adds per-cache and per-agent hit/miss counters, the
+  access-log window and recent accesses (repeats collapsed).
 
 ### `toolrecall stats`
 
 - **File:** `cli/stats.py : cmd_stats()`
-- **Purpose:** Same as `status` but returns JSON-formatted detailed statistics.
+- **Purpose:** Full counters as JSON (the raw data behind `status`, including estimates).
 - **Flags:**
   - `--by-agent`: Print human-readable per-agent breakdown from `agent_cache_stats`.
   - `--agent-id <id>`: Filter per-agent breakdown to a specific agent identity.
@@ -602,31 +612,17 @@ Safer options:
   Read-only by design: the only write actions are the safe ones (refresh
   a stale file, set a context checkpoint). No invalidate/reset keys.
 - **Views** (`1`–`5` or `Tab` to cycle, `q` quit, lone `ESC` quits):
-  - `1` **saved** — billed truth + measured not-sent (the end-user view):
-    `sent to LLM today` vs the umbrella `not sent (measured)` total —
-    stubbed re-reads (unchanged file re-reads replaced by one-line stubs,
-    today-scoped from `access_log`) + deduped blocks (byte-identical
-    blocks removed within a request, from the proxy usage CSV). Both
-    mechanisms are wire-verified and disjoint (stubbed content never
-    reaches the proxy), so the sum is exact; the percentage uses the
-    pre-removal base (`removed / (billed + removed)`). Below it: billed
-    prompt/completion, replays, the provider prefix-cache line (`X tok
- re-served by provider — p% of sent [· discount $Y]` — bill-side
- discount on sent tokens, outside the umbrella; dollars only when the
- provider reports them), provider-reported cost, the median-request
- diagnostic, the cumulative stub ledger (explicitly "logged days" —
- `access_log` is a rolling window), and blocked reads. The REPLAY
- tier below it reconstructs the naive-world equivalent for the same
- sessions (15-min gap rule, stubs/dedup switched off, 200K wall) —
- inputs measured, counterfactual constructed.
+  - `1` **saved** — the same 24h summary as `toolrecall status`
+    (`telemetry/summary.py`, measured numbers only), then the context
+    tracker: files changed on disk since the agent read them (`Enter`
+    refreshes one) and blocked reads.
   - `2` **log** — scrollable access-log tail (`↑`/`↓`, `PgUp`/`PgDn`)
   - `3` **trend** — daily file_cache hit-rate from `access_log` (7-day view
     with bar visual) + worst hit-rate path classes (the plateau diagnostic,
     from `toolrecall/trend.py`; daemon-independent, reads the db directly)
   - `4` **stats** — per-cache IO hits/misses/hit-rate/token accounting
     (latency tier: content reaches the LLM either way — not money)
-  - `5` **help** — keybindings + the metric-tier vocabulary (IO / CONTEXT /
-    MONEY — don't conflate)
+  - `5` **help** — keybindings + what each summary line means
 - **Wrong-user guard:** if the current user has no cache data but another
   user's `~/.toolrecall/cache.db` exists on the box (daemon runs as that
   user), the stats view says so and prints the `sudo -u` escape instead of

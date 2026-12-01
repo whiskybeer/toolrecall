@@ -3,8 +3,8 @@
 
 Commands defined here:
 
-- ``toolrecall status`` — show cache status via daemon or directly (always
-  includes recent activity table)
+- ``toolrecall status`` — plain-language 24h summary (measured numbers only);
+  ``--details`` adds the raw counters
 - ``toolrecall stats`` — detailed statistics as JSON
 - ``toolrecall agent`` — list known agents and show per-agent cache stats
 - ``toolrecall trend`` — daily hit-rate trend + worst miss classes (self-serve
@@ -31,188 +31,125 @@ import sys
 logger = logging.getLogger("toolrecall.cli")
 
 
-def cmd_status():
-    """Show cache status via daemon or directly (always includes recent activity table)."""
-    from toolrecall.cache import get_stats
+def _daemon_running() -> bool:
+    """Daemon pid alive and its socket present (cheap, no IPC round-trip)."""
+    from toolrecall.transport import DEFAULT_PATH
 
-    stats = get_stats()
-    print("=" * 50)
-    print("  ToolRecall Cache Status")
-    print("=" * 50)
-    for k, v in stats.items():
-        if k == "recent":
-            continue
-        if k == "access_log" and isinstance(v, dict):
-            # Window coverage, not a cache category: a reader must be able to see
-            # when per-day numbers stop being measurable (a pruned window turns
-            # into "unmeasurable", never a false 0).
-            from datetime import datetime, timezone
+    try:
+        with open(os.path.expanduser("~/.toolrecall/daemon.pid")) as f:
+            pid = f.read().strip()
+    except OSError:
+        return False
+    return pid.isdigit() and os.path.exists("/proc/" + pid) and os.path.exists(DEFAULT_PATH)
 
-            def _fmt(ts):
-                return (
-                    datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-                    if ts
-                    else "-"
-                )
 
+def _print_details(stats: dict) -> None:
+    """``status --details``: the raw counters behind the summary (no estimates)."""
+    from datetime import datetime, timezone
+
+    print()
+    print("DETAILS")
+    rows = [
+        (k, v)
+        for k, v in stats.items()
+        if isinstance(v, dict) and "hits" in v and (v.get("hits") or v.get("misses"))
+    ]
+    if rows:
+        print("  %-18s %12s %12s %6s" % ("cache", "hits", "misses", "rate"))
+        for k, v in rows:
             print(
-                f"  access_log window: {v.get('rows', 0):,} rows"
-                f" ({_fmt(v.get('window_start_ts'))} → {_fmt(v.get('window_end_ts'))} UTC,"
-                f" keep {v.get('keep', 0):,})"
+                "  %-18s %12s %12s %6s" % (k, f"{v['hits']:,}", f"{v['misses']:,}", v["hit_rate"])
             )
-            print(
-                f"    money tier: {v.get('money_rows', 0):,} rows from"
-                f" {_fmt(v.get('money_window_start_ts'))} UTC"
-                f" (keep {v.get('money_keep_days', 0):g}d),"
-                f" banked days: {v.get('banked_days', 0)}"
-            )
-            continue
-        if isinstance(v, dict) and "hits" in v:
-            saved = v.get("tokens_served_from_cache", v.get("tokens_not_read_from_disk", 0))
-            adjusted = v.get(
-                "tokens_served_from_cache_adjusted",
-                v.get("tokens_not_read_from_disk_adjusted", 0),
-            )
-            read = v.get("tokens_served_from_disk", v.get("tokens_read_from_disk", 0))
-            context = v.get("tokens_not_sent_to_llm", v.get("tokens_saved_to_llm", 0))
-            content_tokens = v.get("cached_content_tokens", 0)
-            saved_str = f", tokens_served_from_cache={saved:,}" if saved else ""
-            adjusted_str = f", adjusted={adjusted:,}" if adjusted and adjusted != saved else ""
-            read_str = f", tokens_served_from_disk={read:,}" if read else ""
-            # 2026-09-19 rename: this column is the CONTEXT-tier ESTIMATE
-            # (per-HIT counter); the MEASURED not-sent tier lives in
-            # tokens_not_sent_measured (mcp_dedup). The old human label
-            # ("tokens_not_sent_to_llm=") collided with the measured tier's
-            # name and read as billed-truth.
-            context_str = f", context_estimate={context:,}" if context else ""
-            content_str = f", cached_content_tokens={content_tokens:,}" if content_tokens else ""
-            # A banked total means the GC reset this row at some point; without
-            # showing the lifetime sum, housekeeping would look like "nothing
-            # ever happened here" (which is exactly how a 2.02 B io total
-            # disappeared unnoticed).
-            banked = v.get("banked_io_tokens_saved") or 0
-            lifetime_str = (
-                f", lifetime_io_saved={v.get('lifetime_io_tokens_saved', 0):,}"
-                f" (+{banked:,} banked, {v.get('bank_count', 0)}x)"
-                if banked
-                else ""
-            )
-            print(
-                f"  {k}: {v['hits']} hits, {v['misses']} misses, "
-                f"hit_rate={v['hit_rate']}{read_str}{saved_str}{adjusted_str}"
-                f"{context_str}{content_str}{lifetime_str}"
-            )
-        else:
-            print(f"  {k}: {v}")
 
-    # ─── Per-Agent Summary ──────────────────
     try:
         from toolrecall.cache import get_agent_stats
 
         agent_rows = get_agent_stats()
-        if agent_rows:
-            print()
-            print("  ── Active Agents ──")
-            agents = sorted(set(r["agent_id"] for r in agent_rows))
-            for aid in agents:
-                rows = [r for r in agent_rows if r["agent_id"] == aid]
-                a_hits = sum(r["hits"] for r in rows)
-                a_misses = sum(r["misses"] for r in rows)
-                a_saved = sum(r["tokens_saved"] for r in rows)
-                total_a = a_hits + a_misses
-                rate_str = f"{a_hits / total_a * 100:.0f}%" if total_a > 0 else "0%"
-                saved_str = f", tokens_saved={a_saved:,}" if a_saved else ""
-                print(
-                    f"  agent {aid}: {a_hits} hits, {a_misses} misses ({rate_str} hit rate){saved_str}"
-                )
-    except Exception:
-        pass
+    except Exception:  # noqa: BLE001 — details are best-effort
+        agent_rows = []
+    if agent_rows:
+        print()
+        print("  %-28s %10s %10s %6s" % ("agent", "hits", "misses", "rate"))
+        for aid in sorted({r["agent_id"] for r in agent_rows}):
+            mine = [r for r in agent_rows if r["agent_id"] == aid]
+            h = sum(r["hits"] for r in mine)
+            m = sum(r["misses"] for r in mine)
+            rate = f"{h / (h + m) * 100:.0f}%" if h + m else "-"
+            print("  %-28s %10s %10s %6s" % (aid[:28], f"{h:,}", f"{m:,}", rate))
 
-    # ─── Anthropic lane (live proxy accounting) ──────────────
+    log = stats.get("access_log")
+    if isinstance(log, dict) and log.get("rows"):
+
+        def _fmt(ts):
+            return (
+                datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+                if ts
+                else "-"
+            )
+
+        print()
+        print(
+            f"  access log: {log.get('rows', 0):,} rows, "
+            f"{_fmt(log.get('window_start_ts'))} → {_fmt(log.get('window_end_ts'))} UTC"
+        )
+
+    recent = stats.get("recent") or []
+    if recent:
+        print()
+        print("  recent accesses (repeats collapsed)")
+        print("  %8s  %-4s %4s  %s" % ("ago", "", "", "path"))
+        prev = None
+        shown: list[list] = []
+        for r in recent:
+            key = (r.get("path") or r.get("category"), bool(r.get("hit")))
+            if key == prev:
+                shown[-1][3] += 1
+                continue
+            prev = key
+            shown.append([r.get("since_status", ""), "hit" if r.get("hit") else "miss", key[0], 1])
+        for ago, kind, path, n in shown:
+            path = path or ""
+            if len(path) > 60:
+                path = "..." + path[-57:]
+            print("  %8s  %-4s %4s  %s" % (ago, kind, ("×%d" % n) if n > 1 else "", path))
+
+
+def cmd_status():
+    """Plain-language 24h summary; ``--details`` adds the raw counters.
+
+    The summary is :func:`toolrecall.telemetry.summary.summary_lines`, the same
+    lines ``toolrecall top`` shows — measured numbers only. Machine-readable
+    output: ``toolrecall stats``.
+    """
+    from toolrecall.cache import get_stats
+    from toolrecall.telemetry.summary import summary_lines
+
+    if "--help" in sys.argv[2:] or "-h" in sys.argv[2:]:
+        print("Usage: toolrecall status [--details]")
+        print("  --details   also show per-cache and per-agent counters and recent accesses")
+        print("  JSON:       toolrecall stats")
+        return
+
+    stats = get_stats()
     try:
         from toolrecall.telemetry.usage_lane import anthropic_lane
 
-        lane = anthropic_lane(1.0)
-        print()
-        if int(lane["requests"]) or int(lane["waves"]):
-            lane_agents = (
-                ", ".join(f"{a}={n}" for a, n in sorted(lane["agents"].items())[:3]) or "-"
-            )
-            lane_models = (
-                ", ".join(f"{m}={n}" for m, n in sorted(lane["models"].items())[:3]) or "-"
-            )
-            print("  ── Anthropic lane (24h) ──")
-            print(
-                f"  sent={int(lane['sent']):,} tok"
-                f" (cache_read={int(lane['cache_read']):,}, cache_write={int(lane['cache_write']):,},"
-                f" completion={int(lane['completion']):,})"
-            )
-            _lp = lane.get("list_price_saved_usd")
-            _lp_s = f"${float(_lp):.2f} (not billed)" if _lp is not None else "n/a"
-            print(
-                f"  kept_off_wire={int(lane['evicted']):,} tok measured"
-                f" (est {int(lane.get('evicted_estimated', 0)):,}"
-                f" ×{float(lane.get('calibration', 1.0)):.2f})"
-                f", headroom={float(lane.get('headroom_pct', 0.0)):.1f}%"
-                f" (peak {int(lane.get('peak_prompt', 0)):,} vs counterfactual"
-                f" {int(lane.get('counterfactual_peak', 0)):,})"
-                f", list-price value={_lp_s}"
-                f", requests={int(lane['requests'])}, waves={int(lane['waves'])}"
-                f" ({int(lane.get('waves_measured', 0))} measured),"
-                f" sessions={int(lane['sessions'])}, unattributed_rows={int(lane['unattributed'])}"
-                f", replays={int(lane.get('replays', 0))}"
-                f" ({int(lane.get('replay_tokens', 0)):,} tok never reached the provider)"
-            )
-            print(f"  agents: {lane_agents} | models: {lane_models}")
-            try:
-                from toolrecall.telemetry.lane_savings import lane_savings
+        claude = anthropic_lane(1.0, measured_only=True)
+    except Exception:  # noqa: BLE001 — a status line must not die on log data
+        claude = {}
+    try:
+        from toolrecall.telemetry.lane_savings import lane_savings
 
-                paid = lane_savings(1.0, include_claude=False).get("hermes") or {}
-            except Exception:
-                paid = {}
-            if paid.get("requests") and paid.get("avoided_usd") is not None:
-                print("  ── Paid lane (24h) ──")
-                print(
-                    f"  avoided=${float(paid['avoided_usd']):.4f}"
-                    f" ({float(paid.get('share_pct') or 0.0):.1f}% of its bill),"
-                    f" eq-work={int(paid.get('equal') or 0):,} tok,"
-                    f" rate={paid.get('rate_source')},"
-                    f" requests={int(paid['requests'])}, sent={int(paid.get('sent') or 0):,} tok"
-                    + (f", over_window={int(paid['capacity'])}" if paid.get("capacity") else "")
-                )
-        else:
-            print("  ── Anthropic lane (24h): no traffic through the proxy ──")
-    except Exception:
-        pass
+        paid = lane_savings(1.0, include_claude=False).get("hermes") or {}
+    except Exception:  # noqa: BLE001
+        paid = {}
 
-    # Recent activity
-    recent = stats.get("recent", [])
-    if recent:
-        print()
-        print("  ── Last 20 accesses ──")
-        print(f"  {'ago':>8} {'type':<12} {'tokens':>8} {'cached_at':<26} {'path'}")
-        print(f"  {'─' * 8} {'─' * 12} {'─' * 8} {'─' * 26} {'─' * 40}")
-        for r in recent:
-            icon = "✅" if r["hit"] else "⬇️"
-            p = r.get("path", r["category"])
-            if len(p) > 40:
-                p = "..." + p[-37:]
-            tokens_str = f"{r['tokens']:,}" if r.get("tokens", 0) else "-"
-            ca = r.get("cached_at", "")[11:19]  # HH:MM:SS from ISO
-            print(f"  {r['since_status']:>8} {icon} {tokens_str:>8} {ca:<26} {p}")
-
-    # ─── Terminal cache info ─────────────────
-    print()
-    print("  Terminal cache (read-only commands):")
-    print("    System: hostname(3600s), whoami(3600s), pwd(3600s), uptime(300s), uname(3600s)")
-    print("    Files:  ls(60s), cat(30s), head(30s), tail(30s), wc(30s)")
-    print("    Search: grep(60s), rg(60s), find(60s), fd(60s)")
-    print("    Git:    status(30s), diff(30s), log(30s), branch(300s), stash(300s)")
-    print("    Env:    which(3600s), python3 --version(3600s), pip list(600s)")
-    print()
-    print("  ⚠️  Only read-only commands are cached. Dangerous")
-    print("     commands (rm, sudo, git push, kill) are NEVER cached.")
-    print()
+    for line in summary_lines(stats, claude, paid, _daemon_running()):
+        print(line)
+    if "--details" in sys.argv[2:]:
+        _print_details(stats)
+    else:
+        print("  More: toolrecall status --details · toolrecall top")
 
 
 def _context_flow_snapshot() -> dict:

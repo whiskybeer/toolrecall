@@ -134,6 +134,7 @@ def anthropic_lane(
     *,
     usage_csv: str | None = None,
     decisions_path: str | os.PathLike | None = None,
+    measured_only: bool = False,
 ) -> dict:
     """Tokens actually sent to Anthropic vs tokens ToolRecall kept off the wire.
 
@@ -157,6 +158,12 @@ def anthropic_lane(
     drop. The decision log's ``saved_tokens`` is chars/4 (~1.8x low on code), so it
     is kept separately as ``evicted_estimated`` and only used, scaled by the
     measured ``calibration`` ratio, for waves whose neighbours have aged out.
+
+    ``measured_only=True`` drops that fallback: a wave the provider never measured
+    counts as 0 in ``evicted``, ``headroom_*``, ``counterfactual_peak`` and
+    ``list_price_saved_usd``. User-facing summaries (``status``, ``top``) use it so
+    no chars/4 figure reaches a headline; ``evicted_estimated``/``calibration``
+    are still reported for diagnostics.
     """
     usage_csv = usage_csv or default_usage_csv()
     decisions_path = decisions_path or default_decisions_path()
@@ -345,13 +352,13 @@ def anthropic_lane(
         est_measured += w["saved"]
     calibration = (measured / est_measured) if est_measured > 0 else 1.0
     out["calibration"] = round(calibration, 2)
+    # Scale applied to an unmeasured wave's chars/4 estimate (0 = ignore it).
+    fill = 0.0 if measured_only else calibration
     out["waves"] = sum(1 for w in wave_recs if w["window"])
     out["waves_measured"] = sum(1 for w in wave_recs if w["measured"])
     out["evicted_estimated"] = sum(w["saved"] for w in wave_recs if w["window"])
-    out["evicted"] = int(
-        sum(w["measured"] or w["saved"] * calibration for w in wave_recs if w["window"])
-    )
-    out["headroom_tokens"] = int(sum(w["measured"] or w["saved"] * calibration for w in wave_recs))
+    out["evicted"] = int(sum(w["measured"] or w["saved"] * fill for w in wave_recs if w["window"]))
+    out["headroom_tokens"] = int(sum(w["measured"] or w["saved"] * fill for w in wave_recs))
     denom = int(out["sent"]) + int(out["evicted"])
     out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
     # Time-aware counterfactual. Adding every wave to the global peak double counts
@@ -367,12 +374,12 @@ def anthropic_lane(
         ordered = sorted(wave_recs, key=lambda w: w["ts"])
         for ts_row, prompt in pts:
             while wi < len(ordered) and ordered[wi]["ts"] <= ts_row:
-                cum += ordered[wi]["measured"] or ordered[wi]["saved"] * calibration
+                cum += ordered[wi]["measured"] or ordered[wi]["saved"] * fill
                 wi += 1
             cf_peak = max(cf_peak, prompt + int(cum))
     out["counterfactual_peak"] = int(cf_peak)
     out["headroom_pct"] = round(100.0 * (1.0 - peak / cf_peak), 1) if cf_peak > peak else 0.0
-    usd, priced_turns = _list_price_savings(meta, wave_recs, calibration)
+    usd, priced_turns = _list_price_savings(meta, wave_recs, fill)
     out["list_price_saved_usd"] = round(usd, 2) if usd is not None else None
     out["priced_turns"] = priced_turns
     out["sessions"] = len(out["sessions"])

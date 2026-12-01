@@ -134,7 +134,7 @@ class TestSessionReplay(unittest.TestCase):
         self._seed_csv([])  # header only
         self.assertIsNone(tui_top.session_replay_today(usage_csv=self.csv, db=self.db))
 
-    def test_render_plain_shows_replay_tier(self):
+    def test_render_plain_omits_estimated_replay_tier(self):
         orig_money = tui_top.money_today
         try:
             tui_top.money_today = lambda usage_csv=None: None  # no billed block
@@ -166,13 +166,11 @@ class TestSessionReplay(unittest.TestCase):
                 },
             }
             out = tui_top.render_plain(snap)
-            # Headline is the not-sent number; the comparison follows.
-            self.assertIn("SAVED TO LLM TODAY:  225.0K tok", out)
-            # peak_naive (210K) > peak_actual (30K) → biggest-message line.
-            self.assertIn("Biggest single message:  30.0K tok", out)
-            self.assertIn("without ToolRecall 210.0K tok", out)
-            self.assertIn("same removed content piled up again", out)
-            self.assertIn("5 of 4 messages would not have fit at all", out)
+            # 2026-12-01: the replay tier is built from chars/4 estimates and
+            # is no longer rendered — the summary shows measured numbers only.
+            self.assertNotIn("225.0K", out)
+            self.assertNotIn("Biggest single message", out)
+            self.assertNotIn("would not have fit", out)
         finally:
             tui_top.money_today = orig_money
 

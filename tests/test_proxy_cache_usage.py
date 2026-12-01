@@ -151,15 +151,12 @@ class TestProviderCacheRender(unittest.TestCase):
         # Leak guard (2026-09-19 full-suite interference): ALWAYS restore.
         self._tui.money_today = self._orig_money
 
-    def test_render_plain_shows_provider_prefix_cache(self):
+    def test_render_plain_does_not_credit_provider_prefix_cache(self):
+        # The provider's prefix cache is Anthropic's saving, not ToolRecall's:
+        # the summary must not present it (2026-12-01 summary rewrite).
         out = self._tui.render_plain(self._snap)
-        self.assertIn("provider prefix-cache: 90.0K tok re-served by provider", out)
-        self.assertIn("90.0% of sent", out)
-        self.assertIn("discount $0.1234 (provider-reported)", out)
-        # Bill-side effect stays out of the not-sent headline; the cache
-        # line lives in Details.
-        self.assertIn("SAVED TO LLM TODAY:  0 tok", out)
-        self.assertIn("provider prefix-cache: 90.0K tok re-served by provider", out)
+        self.assertNotIn("prefix-cache", out)
+        self.assertNotIn("SAVED TO LLM TODAY", out)
 
     def test_render_plain_hides_line_when_no_cache(self):
         self.money.update({"cache_read_tokens": 0, "cache_discount_usd": 0.0})

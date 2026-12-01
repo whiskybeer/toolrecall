@@ -8,7 +8,7 @@ below is read-only unless stated otherwise. Full flags:
 | Question | Command |
 |---|---|
 | Is the daemon healthy? | `toolrecall healthcheck` (exit 0 running, 1 down, 2 error; `--json`) |
-| What are the hit rates? | `toolrecall status` (table), `toolrecall stats` (JSON) |
+| What did it do for me? | `toolrecall status` (`--details` for hit rates), `toolrecall stats` (JSON) |
 | Is it getting better or worse, and where does it miss? | `toolrecall trend` |
 | What did it save today, live? | `toolrecall top` |
 | Which agent used the cache? | `toolrecall agent ls`, `toolrecall agent show <id>`, `toolrecall stats --by-agent` |
@@ -28,11 +28,14 @@ times out is reported as `unknown`, never `inactive`.
 
 ## Hit rates — `status` and `stats`
 
-`toolrecall status` prints hits, misses, hit rate and tokens served per cache
-layer (file, terminal, MCP, API, skill, recall, …). `toolrecall stats` returns
-the same as JSON plus `context_flow`, `shim_timeouts`, `prefix_busts` and
-`non_replayable`. Both also show the **Anthropic lane** (24h): prompt tokens
-sent to Anthropic against tokens a Working Set wave kept off the wire.
+`toolrecall status` answers "what did ToolRecall do for me in the last 24h?"
+in a few plain lines: tokens removed from Claude Code prompts (measured by
+Anthropic), the deepest prompt with and without ToolRecall, that removal at API
+list prices, the bill of pay-per-token agents, and file reads served from
+cache. It shows measured numbers only. `toolrecall status --details` adds the
+per-cache and per-agent counters. `toolrecall stats` returns everything as
+JSON, including `context_flow`, `shim_timeouts`, `prefix_busts`,
+`non_replayable` and the chars/4 estimates the summary leaves out.
 
 Counters are cumulative since install. `toolrecall reset-stats` starts a new
 window; the old counts move into banked lifetime totals instead of being
@@ -102,9 +105,8 @@ file_ttls = { "~/.hermes/webui/sessions/*" = 0 }
 
 A curses TUI (stdlib only). Views, switched with `1`–`5` or `Tab`:
 
-1. **saved** — tokens kept away from the model today (stubbed re-reads plus
-   deduped blocks) against billed prompt tokens, replays, provider prefix-cache
-   reuse and the Anthropic lane.
+1. **saved** — the same 24h summary as `toolrecall status`, then files that
+   changed on disk since the agent read them.
 2. **log** — the access log, scrollable.
 3. **trend** — the same daily hit rate and worst path classes as
    `toolrecall trend`.

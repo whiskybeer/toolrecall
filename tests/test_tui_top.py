@@ -144,47 +144,24 @@ def _stub_money(monkeypatch, prompt=100_000, dedup=50_000, requests=3):
     monkeypatch.setattr(tui_top, "money_today", lambda usage_csv=None: dict(money))
 
 
-def test_render_plain_umbrella_headline(seeded_db, monkeypatch):
-    from datetime import datetime, timezone
-
-    con = sqlite3.connect(seeded_db)
-    day_start = (
-        datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    )
-    con.execute(
-        "INSERT INTO access_log (category, path, hit, tokens, cached_at)"
-        " VALUES ('mcp_dedup', '/tmp/f', 0, 7000, ?)",
-        (day_start + 120,),
-    )
-    con.commit()
-    con.close()
+def test_render_plain_never_shows_estimates(seeded_db, monkeypatch):
+    """No chars/4 figure reaches the summary (2026-12-01): the stub/dedup
+    not-sent tier and the session replay were estimates and are gone."""
     _stub_daemon(monkeypatch, enabled=False)
     _stub_money(monkeypatch, prompt=100_000, dedup=50_000)
     monkeypatch.setattr(tui_top, "DEFAULT_PATH", seeded_db + ".nonexistent")
-    snap = tui_top.snapshot_factory(seeded_db)
-    out = tui_top.render_plain(snap)
-    # Headline: not sent. This test seeds one stub event (7K today)
-    # + dedup 50K → 57K not sent; without ToolRecall = 100K + 57K = 157K.
-    assert "SAVED TO LLM TODAY:  57.0K tok" in out
-    assert "0.57x everything that was sent" in out
-    assert "Sent to the model:   100.0K tok" in out
-    assert "Without ToolRecall:  157.0K tok" in out
-    assert "1.57x more for the model to read" in out
-    # Old mislabeled forms must be gone.
-    assert "not sent (dedup)" not in out
-    assert "% of billed" not in out
-    assert "held back:" not in out
-    assert "not sent (measured)" not in out
-    assert "tokens never sent to the LLM" not in out
-
-
-def test_render_plain_zero_notsent_has_reason(seeded_db, monkeypatch):
-    _stub_daemon(monkeypatch, enabled=False)
-    _stub_money(monkeypatch, prompt=80_000, dedup=0)
-    monkeypatch.setattr(tui_top, "DEFAULT_PATH", seeded_db + ".nonexistent")
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "SAVED TO LLM TODAY:  0 tok" in out
-    assert "Nothing was held back today" in out
+    assert "WHAT TOOLRECALL DID FOR YOU (last 24h)" in out
+    for gone in (
+        "SAVED TO LLM TODAY",
+        "context windows",
+        "Without ToolRecall:",
+        "Biggest single message",
+        "log estimate",
+        "eq-work",
+        "IO saved",
+    ):
+        assert gone not in out
 
 
 def test_render_plain_contains_tables_and_tail(seeded_db, monkeypatch):
@@ -193,9 +170,10 @@ def test_render_plain_contains_tables_and_tail(seeded_db, monkeypatch):
     snap["log"] = tui_top.access_rows(seeded_db, limit=10)
     out = tui_top.render_plain(snap)
     assert "toolrecall top" in out
-    assert "file_cache" in out and "80" in out and "6.3B" not in out
-    assert "123.5M" in out  # 123456789 tokens
-    assert "/tmp/x.py" in out and "HIT" in out
+    assert "file_cache" in out and "80" in out
+    assert "123.5M" not in out  # served-from-cache tokens are chars/4 — not shown
+    assert "80 of 100 answered from cache (80%)" in out
+    assert "/tmp/x.py" in out and "hit" in out
 
 
 def test_daemon_path_flagged_live(seeded_db, monkeypatch):
@@ -313,20 +291,30 @@ def test_render_plain_shows_what_the_lane_saved(seeded_db, monkeypatch):
         counterfactual_peak=464_003,
         headroom_pct=13.8,
         list_price_saved_usd=12.84,
-        replays=1,
-        replay_tokens=19_277,
     )
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "WHAT YOU SAVED (24h)" in out
-    assert "64.0K tok measured (log estimate 36.0K ×1.78)" in out
-    assert "headroom          13.8% — peak 400.0K vs 464.0K without ToolRecall" in out
-    assert "$12.84" in out and "not billed on this plan" in out
-    assert "tok deduped · 1 replays" in out and "19.3K tok never sent" in out
-    assert "claude-sonnet-4-5=12" in out
-    assert "1 waves (1 measured)" in out
+    assert "Claude Code — subscription, billed in quota, not dollars" in out
+    assert "Removed from prompts   64.0K tokens, measured by Anthropic (1 clean-up)" in out
+    assert "Deepest prompt         400.0K — would have been 464.0K without ToolRecall" in out
+    assert "(14% smaller)" in out
+    assert "$12.84 — what the removed tokens would cost on an API key" in out
+    assert "12 requests in 1 sessions" in out
+    # diagnostics stay out of the summary
+    assert "36.0K" not in out and "1.78" not in out and "12.3K" not in out
 
 
-def test_render_plain_shows_paid_lane_savings(seeded_db, monkeypatch):
+def test_status_and_top_share_the_summary(seeded_db, monkeypatch):
+    """One implementation: top prints exactly the lines summary_lines builds."""
+    from toolrecall.telemetry.summary import summary_lines
+
+    lane = _lane(monkeypatch, waves_measured=1, peak_prompt=400_000, counterfactual_peak=464_003)
+    snap = tui_top.snapshot_factory(seeded_db)
+    out = tui_top.render_plain(snap)
+    want = summary_lines(snap["stats"], lane, {}, tui_top.daemon_running())
+    assert "\n".join(want) in out
+
+
+def test_render_plain_paid_lane_shows_bill_not_estimated_saving(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
     monkeypatch.setattr(
         tui_top,
@@ -334,6 +322,7 @@ def test_render_plain_shows_paid_lane_savings(seeded_db, monkeypatch):
         lambda: {
             "requests": 12,
             "sent": 900_000,
+            "billed": 0.8512,
             "equal": 2_000_000,
             "avoided_usd": 0.3124,
             "share_pct": 27.7,
@@ -342,23 +331,23 @@ def test_render_plain_shows_paid_lane_savings(seeded_db, monkeypatch):
         },
     )
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "paid lane (hermes): avoided $0.3124 today (27.7% of its bill)" in out
-    assert "eq-work 2.0M tok · rate blended" in out
-    assert "2 requests over the 1M window" in out
+    assert "Billed by provider     $0.85 for 12 requests" in out
+    assert "0.3124" not in out and "27.7%" not in out  # avoided $ is a chars/4 model
 
 
-def test_render_plain_quota_lane_without_a_wave_says_n_a(seeded_db, monkeypatch):
+def test_render_plain_lane_without_measured_removal_says_so(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
-    _lane(monkeypatch, list_price_saved_usd=None, headroom_pct=0.0)
+    _lane(monkeypatch, evicted=0, list_price_saved_usd=None, headroom_pct=0.0)
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "list-price value  n/a" in out
+    assert "Removed from prompts   nothing measured yet" in out
+    assert "Value at API prices" not in out
 
 
 def test_render_plain_anthropic_lane_empty_is_honest(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "no Claude traffic through the proxy yet" in out
-    assert "off the wire" not in out
+    assert "Claude Code — no requests through the ToolRecall proxy" in out
+    assert "Removed from prompts" not in out
 
 
 def test_anthropic_lane_snapshot_never_raises(seeded_db, monkeypatch):

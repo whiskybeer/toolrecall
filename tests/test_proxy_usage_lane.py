@@ -255,9 +255,7 @@ def test_list_price_value_uses_model_rates_and_measured_drop(tmp_path, monkeypat
             ' "session": "cc-1"}\n' % (now - 270)
         )
     monkeypatch.setattr(usage, "_USAGE_LOG_PATH", str(tmp_path / "proxy_usage.csv"))
-    monkeypatch.setattr(
-        "toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec
-    )
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
     lane = usage.anthropic_lane(1.0)
     assert lane["evicted"] == 100_000  # measured drop, not the 60,553 estimate
     # one rewrite at Opus $8 + one read at $0.20, minus the 76,938-token bust at $7.80
@@ -396,3 +394,30 @@ def test_openai_prompt_tokens_are_not_double_counted(tmp_path, monkeypatch):
     row = list(csv.DictReader(open(p)))[-1]
     assert row["prompt_tokens"] == "1000"
     assert row["cache_read_tokens"] == "400"
+
+
+def test_measured_only_drops_the_chars4_fallback(tmp_path, monkeypatch):
+    """A wave with no measured prompt drop counts 0 under measured_only.
+
+    The prompt grows across the wave (new turns outweigh the eviction), so the
+    provider never shows a drop: the default path fills in the scaled chars/4
+    estimate, the measured_only path (used by `status`/`top`) reports nothing.
+    """
+    now = time.time()
+    _point_at(tmp_path, monkeypatch, [_row(now - 180, pt=100_000), _row(now - 60, pt=150_000)])
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 40000}\n'
+            % (now - 120)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", str(tmp_path / "proxy_usage.csv"))
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
+    estimated = usage.anthropic_lane(1.0)
+    measured = usage.anthropic_lane(1.0, measured_only=True)
+    assert estimated["evicted"] > 0
+    assert measured["evicted"] == 0
+    assert measured["waves_measured"] == 0
+    assert measured["counterfactual_peak"] == measured["peak_prompt"] == 150_000
+    assert measured["headroom_pct"] == 0.0
+    assert measured["evicted_estimated"] == 40_000  # still reported for diagnostics
