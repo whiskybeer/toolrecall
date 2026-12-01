@@ -13,6 +13,7 @@
   - [4. `@cached_tool` — cache ADK tool results](#4-cached_tool--cache-adk-tool-results)
 - [ADK-Specific Considerations](#adk-specific-considerations)
 - [Measured Impact](#measured-impact)
+- [Measured: Working Set on a real ADK agent](#measured-working-set-on-a-real-adk-agent)
 - [Limitations](#limitations)
 
 ---
@@ -248,18 +249,39 @@ ADK 2.0 has **graph-based workflows** and the **Coordinator-Specialist pattern**
 
 ## Measured Impact
 
-The only ADK numbers measured so far are the two `@cached_tool` benchmarks in
-[section 4](#4-cached_tool--cache-adk-tool-results). The percentage table that used
-to be here was an extrapolation, not a measurement, and was removed. There is no
-measured ADK result yet for the forward proxy or the `open()` shim.
+Measured so far: the two `@cached_tool` benchmarks in
+[section 4](#4-cached_tool--cache-adk-tool-results), and Working Set eviction in the
+forward proxy on a real ADK agent ([below](#measured-working-set-on-a-real-adk-agent)).
+The percentage table that used to be here was an extrapolation, not a measurement, and
+was removed. The `open()` shim has no measured ADK result yet.
 
 | Question | Answer |
 |----------|--------|
 | Does `@cached_tool` reduce LLM tokens? | **No.** The model receives the same tool result whether it came from the cache or the live call (6597 vs 6588 input tokens in the HTTP benchmark). |
 | What does it save? | Tool executions: external API calls, their latency, and rate-limit budget. |
-| Where do LLM-token savings come from? | The forward proxy (byte-identical API requests) and the context tracker (clean file content dropped from context), not tool caching. |
+| Where do LLM-token savings come from? | The forward proxy: Working Set eviction (**−24.6 % billed** on a real ADK agent, see below) and byte-identical replay; and the context tracker. Not tool caching. |
 
 ---
+
+## Measured: Working Set on a real ADK agent
+
+A real ADK `LlmAgent` (terminal, read, write, patch and search tools) solved 4 DeepSWE v1.1 tasks in
+one continuous session, graded by the official verifier. Model `deepseek-v4.1-flash-1017` through
+LiteLLM and the forward proxy; 3 runs per arm, interleaved, same limits for every arm.
+
+| Arm | Billed (mean, Dec 1 rates) | Prompt tokens | Peak context | Solve wall time | Tasks passed (per run) |
+|---|---|---|---|---|---|
+| Working Set off | $0.103 (range $0.091–0.119) | 50.3M | 391k | 50.4 min | 3, 3, 3 |
+| Working Set default `60k/20k/25k` | **$0.078 (−24.6 %)** | 31.6M | 229k | 34.6 min | 2, 4, 4 |
+| Small profile `30k/10k/15k` | **$0.073 (−29.2 %)** | 28.4M | 205k | 32.8 min | 2, 3, 3 |
+
+- Requires the ADK `{"result": "<text>"}` tool-result fix: before it, ADK sessions got no evictions.
+- The time saving is mostly faster model calls on smaller prompts (about 3/4 of it).
+- Uncached input rose 40–50 % (each wave rebuilds the provider cache); output did not rise.
+- Recommended for ADK: the small profile (see [Working Set](WORKING_SET.md)). Not measured: ADK's
+  native Gemini path (unsupported), other models, sessions that stay under the trigger (no effect).
+
+Full write-up: [Benchmarks §12](BENCHMARK.md#12-google-adk-deepswe-v11-3x3-working-set-default-vs-small-profile).
 
 ## Limitations
 

@@ -21,7 +21,7 @@ What it does depends on how your agent manages its context:
 
 | Your agent | What ToolRecall does | Typical result |
 |---|---|---|
-| **Runs its own message loop** — Hermes, Google ADK, LangChain / LangGraph, Aider, custom Python loops | Working Set eviction, Context Tracker, input dedup, file and terminal cache | −31 % billed on a 450-turn bugfix workload; −44.5 % on 4 long DeepSWE tasks (n=1) |
+| **Runs its own message loop** — Hermes, Google ADK (via LiteLLM), LangChain / LangGraph, Aider, custom Python loops | Working Set eviction, Context Tracker, input dedup, file and terminal cache | −31 % billed on a 450-turn bugfix workload; −44.5 % on 4 long DeepSWE tasks (n=1) |
 | **Keeps its own state** — Claude Code, Cursor, Codex CLI, OpenCode, Cline, Antigravity — used interactively | Shared MCP server pool, security gate, hooks and auditors; opt-in context headroom on marathon sessions | ~0 % tokens on short sessions — the value is not token savings |
 | **Runs the same task again** — CI, evals, headless `claude -p` | Forward proxy replays identical LLM calls | identical rerun $0; −72 % cumulative after 4 runs |
 
@@ -102,6 +102,7 @@ scope and caveats for each line: [Results](https://github.com/whiskybeer/toolrec
 |---|---|
 | Claude Code headless reruns, 5 SWE-bench Lite tasks | identical rerun **$0**; **−45 % / −72 %** cumulative after 2 / 4 runs |
 | Hermes + Working Set, 4 DeepSWE tasks (n=1, baseline had timeouts) | **−44.5 %** billed, **−50.4 %** prompt tokens |
+| Google ADK + Working Set, 4 DeepSWE tasks (n=3 per arm) | **−24.6 %** billed, **−37 %** prompt tokens, same pass rate |
 | Hermes + Context Tracker, scripted 450-turn bugfix | **−31 %** billed, **−46 %** prompt tokens |
 | Input dedup, 8-turn SWE-bench Lite script | **−32.3 %** prompt tokens, **−30 %** billed |
 | Claude Code + Working Set (opt-in), 40 issues (n=1) | **−30.1 %** peak context, but **+4.5 %** CLI cost |

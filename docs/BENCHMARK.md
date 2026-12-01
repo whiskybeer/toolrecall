@@ -654,6 +654,60 @@ Run on 2026-11-29 on Hermes (`deepseek/deepseek-v4.1-flash-1017`, `/tmp/tr-swe15
 
 
 
+#### 12. Google ADK, DeepSWE v1.1, 3x3: Working Set default vs. small profile
+
+Run on 2026-12-01. A real Google ADK `LlmAgent` (tools: `terminal`, `read_file`, `write_file`,
+`patch`, `search_files`) solved the same 4 DeepSWE tasks as §10 as consecutive turns of one
+session, through LiteLLM and an isolated forward proxy (own daemon, port and DB per arm). Model
+`deepseek/deepseek-v4.1-flash-1017` via OpenRouter. Task loading, checkouts, network guards and
+grading reuse `bench/ab_deepswe.py`; grading is the unmodified official verifier. The runner
+itself lives outside the repository.
+
+- **Arms:** `baseline` (Working Set off), `working_set` (shipped `60k/20k/25k`), `ws_small`
+  (`30k/10k/15k` via `working_set.json`). 3 runs per arm, interleaved, order rotated per run.
+- **Limits, identical for every arm:** 60 model calls and 1500 s per task, terminal tool
+  300 s (cap 600 s), proxy upstream timeout 180 s. Every result row records its limits and the
+  code it ran on (`main@4d9ea06` plus the ADK `{"result": "<text>"}` fix).
+- **Cost** is the provider-billed `usage.cost`. OpenRouter cut this model's price between the
+  pilot (2026-11-30) and this run, so dollars are also shown re-priced from exact token counts.
+
+| Arm | Billed (Dec 1) | Range | Prompt tok | Uncached in | Output | Peak ctx | Solve wall | Total time | Passed |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|
+| `baseline` | `$0.1033` | `$0.0911–0.1186` | `50.3M` | `399k` | `227k` | `391k` | `50.4` min | `52.8` min | 3, 3, 3 |
+| `working_set` | **`$0.0779` (−24.6 %)** | `$0.0754–0.0792` | `31.6M` | `555k` | `179k` | `229k` | **`34.6`** min | `36.8` min | 2, 4, 4 |
+| `ws_small` | **`$0.0731` (−29.2 %)** | `$0.0716–0.0755` | `28.4M` | `595k` | `167k` | `205k` | **`32.8`** min | `34.8` min | 2, 3, 3 |
+
+Same tokens re-priced: Nov 30 OpenRouter rates −33.1 % / −38.9 %; Gemini 4 Hydrogen list prices
+−25.6 % / −30.0 % (projection, no Gemini run). Waves per run: 4 (default), 6–11 (small); 0
+page-ins logged.
+
+**Findings**
+1. **Cost and size:** every Working Set run was cheaper and smaller than every baseline run. With
+   3 vs 3 runs the exact two-sided permutation test cannot go below p=0.10; cost, prompt tokens,
+   peak context, solve time and output all reached it.
+2. **Quality:** no difference detectable. Tasks passed 9/12, 10/12, 8/12 (p=1.0); every arm
+   passed 99.4–99.9 % of required tests; misses were 1–5 tests and moved between tasks and runs.
+   Three runs cannot rule out a small effect.
+3. **Time:** about 3/4 of the saving is model wait. Per-call latency grows with prompt size
+   (mean 5.7 s at 50–100k, 11.5 s above 300k tokens, all runs pooled); the baseline sent 131–133
+   of 240 calls above 200k tokens, Working Set 11–47. At the same prompt size calls were about
+   equally fast in every arm.
+4. **Output tokens:** a controlled replay sent 9 real captured baseline contexts, unchanged and
+   after each eviction profile, 6 times each to the same model. Mean output 900 / 1048 / 941
+   tokens (default Δ +148, 95 % CI −432..+785; small Δ +41, CI −520..+639): no measurable effect.
+   The first action re-read an evicted file in 4/54 (default) and 3/54 (small) samples vs 0/54;
+   no stub imitation.
+5. **Before the fix** ADK got no evictions at all (`no clean file bodies in the request` on every
+   request): ADK through LiteLLM wraps a `str` tool return as `{"result": "<text>"}`.
+
+**Pilot, kept for the record (2026-11-30, 2 runs per arm, default profile only):** −4.9 % billed
+at that day's rates, +9.9 % at the Dec 1 rates. Its 600 s task limit cut runs short (timeouts in
+both arms) and its contexts stayed smaller, so it is not comparable. It is the reason the main
+run fixed the limits and re-prices dollars from tokens.
+
+**Not covered:** ADK's native Gemini path (Working Set does not read `contents` requests), other
+models or providers, Hermes with `30k/10k/15k`, and sessions that stay under the trigger.
+
 ## Part 4 — Commit0 Long-Horizon Crossover (`tinydb` + `simpy`)
 
 **Runner:** `bench/ab_commit0_crossover.py`  

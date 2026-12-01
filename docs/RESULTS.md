@@ -52,6 +52,7 @@ Sources: [Agent Compatibility](AGENT_COMPATIBILITY.md#claude-code),
 |---|---|---|
 | Hermes / OpenRouter (default ON) | **−44.5 %** billed (`$0.3858` vs `$0.6946`), **−50.4 %** prompt tokens, **−50.8 %** peak context, **−30.8 %** wall time | 4 continuous DeepSWE tasks, `deepseek-v4.1-flash-1017`, n=1 per arm. The baseline hit 3 task timeouts (vs 0) and passed 3/4 vs 2/4, so part of the gap comes from the timeouts. |
 | Hermes / OpenRouter | **−42.6 %** per-turn cost after a wave, 1-turn payback (`82.8k → 42.7k` active prompt) | 8 SWE-bench issues |
+| Google ADK (via LiteLLM) / OpenRouter (default ON) | **−24.6 %** billed (`$0.078` vs `$0.103`), **−37 %** prompt tokens, **−41 %** peak context, **−31 %** solve wall time (`34.6` vs `50.4` min); tasks passed 10/12 vs 9/12 | 4 continuous DeepSWE tasks, `deepseek-v4.1-flash-1017`, **n=3 per arm**, same 1500 s / 60-call limits for every arm. Every Working Set run cheaper than every baseline run (exact 3-vs-3 test p=0.10, the minimum possible). Small profile `30k/10k/15k`: **−29.2 %** billed, 8/12 passed. |
 | Claude Code, `30k` trigger (opt-in) | **−30.1 %** peak context (`131.4k` vs `188.0k`), **−21.3 %** prompt tokens; cost **−7.6 %** (5m) / **−4.1 %** (1h) at API list rates, **+4.5 %** in Claude CLI `cost_usd` (+16 turns); pass 36/40 vs 35/40 | one 40-issue Sonnet session, n=1 per arm |
 | Claude Code, shipped `60k` `ttl: "1h"` default (opt-in) | **−21.4 %** prompt tokens; cost **+8 % to +13 %** on every pricing basis | 4 DeepSWE tasks, n=1 |
 
@@ -60,6 +61,12 @@ Claude CLI accounting), which is why eviction buys headroom there, not a lower
 bill. Whether it postpones Claude Code's own auto-compaction has not been
 measured. Details: [Working Set Eviction](WORKING_SET.md),
 [Benchmarks Part 3](BENCHMARK.md#part-3--swe-bench-lite-sprints-hermes-antigravity-claude-code).
+
+ADK numbers are billed at the Dec 1 2026 OpenRouter rates. The same token counts priced at the
+Nov 30 rates give −33.1 % (default) / −38.9 % (small), at Gemini 4 Hydrogen list prices
+−25.6 % / −30.0 % (a projection from tokens, not a Gemini run). Uncached input rose 40–50 %
+because every wave rebuilds the provider cache. Before the `{"result": "<text>"}` fix ADK got no
+evictions at all. Details: [Benchmarks §12](BENCHMARK.md#12-google-adk-deepswe-v11-3x3-working-set-default-vs-small-profile).
 
 ## Context Tracker
 

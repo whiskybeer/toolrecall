@@ -430,7 +430,7 @@ mechanisms apply:
 | Context management | **Stateless** — every `run_async()` sends the full history fresh; no app-side context manager | **Stateful** — Antigravity manages its own context (compaction, artifact memory) |
 | File cache / Python shim | ✅ Applies — `open()`/`subprocess` inside ADK tools are cached transparently (`.pth` shim) | ❌ Do not pitch — stateful edit-heavy harness, same measured 2.4× trap as Claude Code |
 | `@cached_tool` decorator | ✅ (`toolrecall.adapters.google_adk`) | ✅ (`toolrecall.adapters.antigravity`, plus `freshness=True`) |
-| Forward proxy / LLM API caching | ✅ ADK respects `GEMINI_BASE_URL` → point it at `toolrecall serve` — **billed-token savings are measurable here** | ❌ Interactive N/A (no endpoint override); ✅ Headless/eval only via `X-ToolRecall-Canonicalize: antigravity` |
+| Forward proxy / LLM API caching | ✅ ADK respects `GEMINI_BASE_URL` → point it at `toolrecall serve` for replay caching; Working Set eviction needs ADK through LiteLLM (OpenAI format), where it measured **−24.6 % billed** ([Results](RESULTS.md#working-set-eviction)) | ❌ Interactive N/A (no endpoint override); ✅ Headless/eval only via `X-ToolRecall-Canonicalize: antigravity` |
 | MCP bridge value | Limited: ADK brings its own MCP client, the bridge can't intercept it | ✅ Full: Antigravity consumes `mcp_config.json` externally → bridge, multiplex, replay, `docs_search`, `fetch_revalidate` |
 | Value story | Token savings (proxy + file cache) | External-call avoidance + replay + freshness |
 
