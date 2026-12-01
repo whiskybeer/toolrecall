@@ -109,6 +109,11 @@ def anthropic_lane(
     returns zeros when the lane is empty. Attribution is best-effort: agent comes
     from the header/env, model from the request body, session from the run id or
     ``metadata.user_id`` (empty on clients that declare none).
+
+    ``peak_prompt``/``headroom_pct`` answer the subscription question — "how much
+    more context does the same session get?" — as ``evicted / (peak + evicted)``:
+    the deepest prompt actually seen versus the depth it would have reached with
+    those tokens still resident.
     """
     usage_csv = usage_csv or default_usage_csv()
     decisions_path = decisions_path or default_decisions_path()
@@ -130,6 +135,9 @@ def anthropic_lane(
         "unattributed": 0,
         "replays": 0,
         "replay_tokens": 0,
+        "peak_prompt": 0,
+        "headroom_pct": 0.0,
+        "headroom_tokens": 0,
     }
     try:
         for r in iter_usage_rows_tail(usage_csv, days):
@@ -174,6 +182,13 @@ def anthropic_lane(
             model = (r.get("model") or "").strip() or "(unknown)"
             out["agents"][agent] = out["agents"].get(agent, 0) + 1
             out["models"][model] = out["models"].get(model, 0) + 1
+            if not _hit:
+                try:
+                    _p = int(float(r.get("prompt_tokens") or 0))
+                except (TypeError, ValueError):
+                    _p = 0
+                if _p > out["peak_prompt"]:
+                    out["peak_prompt"] = _p
             sess = (r.get("session") or "").strip()
             if sess:
                 out["sessions"].add(sess)
@@ -188,15 +203,31 @@ def anthropic_lane(
                     o = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if float(o.get("ts") or 0) < cut or not o.get("allowed"):
+                if not o.get("allowed"):
                     continue
                 if (o.get("provider") or "") != "anthropic":
                     continue
-                out["waves"] = int(out["waves"]) + 1
-                out["evicted"] = int(out["evicted"]) + int(o.get("saved_tokens") or 0)
+                saved = int(o.get("saved_tokens") or 0)
+                in_window = float(o.get("ts") or 0) >= cut
+                if in_window:
+                    out["waves"] = int(out["waves"]) + 1
+                    out["evicted"] = int(out["evicted"]) + saved
+                # Headroom is per SESSION, not per window: an early wave keeps the
+                # later prompt small even after the wave itself ages out of the
+                # 24h window, so count every wave belonging to a session still
+                # active in this window. Without this the headline shrinks as the
+                # window rolls, which is a measurement artifact, not physics.
+                if in_window or (o.get("session") or "") in out["sessions"]:
+                    out["headroom_tokens"] = int(out["headroom_tokens"]) + saved
     except OSError:
         pass
     denom = int(out["sent"]) + int(out["evicted"])
     out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
+    # Headroom is the headline on a flat-fee plan: evicted tokens would still be
+    # resident, so the deepest prompt was this much smaller than it would have
+    # been without the waves. Both terms are this window's own measurements.
+    peak = int(out["peak_prompt"])
+    room = peak + int(out["headroom_tokens"])
+    out["headroom_pct"] = round(100.0 * int(out["headroom_tokens"]) / room, 1) if room else 0.0
     out["sessions"] = len(out["sessions"])
     return out

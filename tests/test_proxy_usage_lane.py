@@ -172,6 +172,10 @@ def test_share_pct_is_evicted_over_sent_plus_evicted(tmp_path, monkeypatch):
     lane = usage.anthropic_lane(1.0)
     assert lane["waves"] == 1 and lane["evicted"] == 100_000
     assert lane["share_pct"] == 10.0  # 100k / (900k + 100k)
+    # Headroom: the deepest prompt was 900k with the wave in effect; without it
+    # the same session would have reached 1M, i.e. 10% more context.
+    assert lane["peak_prompt"] == 900_000
+    assert lane["headroom_pct"] == 10.0
 
 
 # ─── regressions found live on 2026-11-30 ────────────────────
@@ -192,6 +196,27 @@ def test_lane_counts_replays_separately_from_sent(tmp_path, monkeypatch):
     assert lane["requests"] == 2
     assert lane["sent"] == 1000  # only the live request
     assert lane["replays"] == 1 and lane["replay_tokens"] == 5000
+
+
+def test_headroom_counts_prior_waves_of_the_same_session(tmp_path, monkeypatch):
+    """A wave keeps later prompts small even after it ages out of the 24h window."""
+    now = time.time()
+    p = _point_at(tmp_path, monkeypatch, [_row(now - 60, pt=900_000, session="s-1")])
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 100000,'
+            ' "session": "s-1"}\n' % (now - 3 * 86400)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", p)
+    monkeypatch.setattr(
+        "toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec
+    )
+    lane = usage.anthropic_lane(1.0)
+    assert lane["waves"] == 0 and lane["evicted"] == 0  # outside the money window
+    assert lane["headroom_tokens"] == 100_000  # but it shaped this session
+    assert lane["peak_prompt"] == 900_000
+    assert lane["headroom_pct"] == 10.0
 
 
 def test_tail_reader_works_when_header_is_outside_the_chunk(tmp_path, monkeypatch):

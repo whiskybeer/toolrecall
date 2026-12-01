@@ -149,6 +149,9 @@ def cmd_status():
             )
             print(
                 f"  kept_off_wire={int(lane['evicted']):,} tok ({float(lane['share_pct']):.1f}% of context)"
+                f", headroom={float(lane.get('headroom_pct', 0.0)):.1f}%"
+                f" ({int(lane.get('headroom_tokens', 0)):,} tok off a"
+                f" {int(lane.get('peak_prompt', 0)):,}-tok peak prompt)"
                 f", requests={int(lane['requests'])}, waves={int(lane['waves'])},"
                 f" sessions={int(lane['sessions'])}, unattributed_rows={int(lane['unattributed'])}"
                 f", replays={int(lane.get('replays', 0))}"
