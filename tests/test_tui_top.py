@@ -295,21 +295,43 @@ def _lane(monkeypatch, **over):
     return lane
 
 
-def test_render_plain_shows_anthropic_lane(seeded_db, monkeypatch):
+def test_render_plain_shows_what_the_lane_saved(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
-    _lane(monkeypatch)
+    _lane(
+        monkeypatch,
+        evicted_estimated=36_000,
+        calibration=1.78,
+        waves_measured=1,
+        dedup=12_345,
+        peak_prompt=400_000,
+        counterfactual_peak=464_003,
+        headroom_pct=13.8,
+        list_price_saved_usd=12.84,
+        replays=1,
+        replay_tokens=19_277,
+    )
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "ANTHROPIC LANE (24h)" in out
-    assert "sent 1.2M tok" in out
-    assert "kept off wire 64.0K tok measured" in out
-    assert "claude-code=12" in out and "claude-sonnet-4-5=12" in out
+    assert "WHAT YOU SAVED (24h)" in out
+    assert "64.0K tok measured (log estimate 36.0K ×1.78)" in out
+    assert "headroom          13.8% — peak 400.0K vs 464.0K without ToolRecall" in out
+    assert "$12.84" in out and "not billed on this plan" in out
+    assert "tok deduped · 1 replays" in out and "19.3K tok never sent" in out
+    assert "claude-sonnet-4-5=12" in out
+    assert "1 waves (1 measured)" in out
+
+
+def test_render_plain_quota_lane_without_a_wave_says_n_a(seeded_db, monkeypatch):
+    _stub_money(monkeypatch)
+    _lane(monkeypatch, list_price_saved_usd=None, headroom_pct=0.0)
+    out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
+    assert "list-price value  n/a" in out
 
 
 def test_render_plain_anthropic_lane_empty_is_honest(seeded_db, monkeypatch):
     _stub_money(monkeypatch)
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
-    assert "no traffic through the proxy yet" in out
-    assert "kept off wire" not in out
+    assert "no Claude traffic through the proxy yet" in out
+    assert "off the wire" not in out
 
 
 def test_anthropic_lane_snapshot_never_raises(seeded_db, monkeypatch):

@@ -236,6 +236,35 @@ def test_headroom_ignores_a_wave_that_fired_after_the_last_request(tmp_path, mon
     assert lane["headroom_pct"] == 0.0
 
 
+def test_list_price_value_uses_model_rates_and_measured_drop(tmp_path, monkeypatch):
+    """List-price value prices reads at the cache-read rate and rewrites as writes."""
+    now = time.time()
+    _point_at(
+        tmp_path,
+        monkeypatch,
+        [
+            _row(now - 300, pt=200_000, model="claude-opus-5-5"),
+            _row(now - 240, pt=100_000, crt=0, cwt=76_938, model="claude-opus-5-5"),
+            _row(now - 180, pt=120_000, crt=120_000, cwt=0, model="claude-opus-5-5"),
+        ],
+    )
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 60553,'
+            ' "session": "cc-1"}\n' % (now - 270)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", str(tmp_path / "proxy_usage.csv"))
+    monkeypatch.setattr(
+        "toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec
+    )
+    lane = usage.anthropic_lane(1.0)
+    assert lane["evicted"] == 100_000  # measured drop, not the 60,553 estimate
+    # one rewrite at Opus $8 + one read at $0.20, minus the 76,938-token bust at $7.80
+    assert lane["list_price_saved_usd"] == 0.22
+    assert lane["priced_turns"] == 2
+
+
 def test_share_pct_is_evicted_over_sent_plus_evicted(tmp_path, monkeypatch):
     now = time.time()
     p = _point_at(tmp_path, monkeypatch, [_row(now - 60, pt=900_000)])

@@ -147,6 +147,8 @@ def cmd_status():
                 f" (cache_read={int(lane['cache_read']):,}, cache_write={int(lane['cache_write']):,},"
                 f" completion={int(lane['completion']):,})"
             )
+            _lp = lane.get("list_price_saved_usd")
+            _lp_s = f"${float(_lp):.2f} (not billed)" if _lp is not None else "n/a"
             print(
                 f"  kept_off_wire={int(lane['evicted']):,} tok measured"
                 f" (est {int(lane.get('evicted_estimated', 0)):,}"
@@ -154,6 +156,7 @@ def cmd_status():
                 f", headroom={float(lane.get('headroom_pct', 0.0)):.1f}%"
                 f" (peak {int(lane.get('peak_prompt', 0)):,} vs counterfactual"
                 f" {int(lane.get('counterfactual_peak', 0)):,})"
+                f", list-price value={_lp_s}"
                 f", requests={int(lane['requests'])}, waves={int(lane['waves'])}"
                 f" ({int(lane.get('waves_measured', 0))} measured),"
                 f" sessions={int(lane['sessions'])}, unattributed_rows={int(lane['unattributed'])}"

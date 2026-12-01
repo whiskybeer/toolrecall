@@ -703,6 +703,11 @@ def anthropic_lane_snapshot() -> dict:
         "counterfactual_peak": int(lane.get("counterfactual_peak") or 0),
         "headroom_pct": float(lane.get("headroom_pct") or 0.0),
         "headroom_tokens": int(lane.get("headroom_tokens") or 0),
+        "evicted_estimated": int(lane.get("evicted_estimated") or 0),
+        "calibration": float(lane.get("calibration") or 1.0),
+        "waves_measured": int(lane.get("waves_measured") or 0),
+        "dedup": int(lane.get("dedup") or 0),
+        "list_price_saved_usd": lane.get("list_price_saved_usd"),
     }
 
 
@@ -866,11 +871,11 @@ def render_plain(snapshot: dict) -> str:
     lane = snapshot.get("anthropic_lane") or anthropic_lane_snapshot()
     lines.append("")
     if lane.get("requests") or lane.get("waves"):
+        usd = lane.get("list_price_saved_usd")
+        lines.append("WHAT YOU SAVED (24h) — claude lane, subscription (quota, not dollars)")
         lines.append(
-            "ANTHROPIC LANE (24h):  sent %s tok  ·  kept off wire %s tok measured"
-            " (est %s ×%.2f)"
+            "    off the wire      %s tok measured (log estimate %s ×%.2f)"
             % (
-                human_tokens(lane["sent"]),
                 human_tokens(lane["evicted"]),
                 human_tokens(lane.get("evicted_estimated", lane["evicted"])),
                 float(lane.get("calibration", 1.0)),
@@ -878,33 +883,42 @@ def render_plain(snapshot: dict) -> str:
         )
         if lane.get("headroom_pct"):
             lines.append(
-                "    headroom: %.1f%% (peak %s vs counterfactual %s)"
+                "    headroom          %.1f%% — peak %s vs %s without ToolRecall"
                 % (
                     lane["headroom_pct"],
                     human_tokens(lane.get("peak_prompt", 0)),
                     human_tokens(lane.get("counterfactual_peak", 0)),
                 )
             )
-        _tail = "    cache_read %s · cache_write %s · requests %d · waves %d · sessions %d" % (
-            human_tokens(lane["cache_read"]),
-            human_tokens(lane["cache_write"]),
+        if usd is None:
+            lines.append("    list-price value  n/a (no measured wave in this window)")
+        else:
+            lines.append(
+                "    list-price value  $%.2f — what these tokens would cost on an API key;"
+                " not billed on this plan" % float(usd)
+            )
+        _one = "    one-shots         %s tok deduped · %d replays" % (
+            human_tokens(lane.get("dedup", 0)),
+            int(lane.get("replays", 0)),
+        )
+        if lane.get("replay_tokens"):
+            _one += " (%s tok never sent)" % human_tokens(lane.get("replay_tokens", 0))
+        lines.append(_one)
+        _tail = "    traffic           %s prompt tok · %d requests · %d waves" % (
+            human_tokens(lane["sent"]),
             lane["requests"],
             lane["waves"],
-            lane["sessions"],
         )
-        if lane.get("replays"):
-            _tail += " · replayed %d reqs (%s tok)" % (
-                lane["replays"],
-                human_tokens(lane.get("replay_tokens", 0)),
-            )
+        if lane.get("waves_measured"):
+            _tail += " (%d measured)" % int(lane["waves_measured"])
+        _tail += " · sessions %d" % lane["sessions"]
         if lane.get("unattributed"):
             _tail += " · unattributed rows %d" % lane["unattributed"]
         lines.append(_tail)
-        _agents = ", ".join("%s=%d" % (a, n) for a, n in sorted(lane["agents"].items())[:3]) or "-"
         _models = ", ".join("%s=%d" % (m, n) for m, n in sorted(lane["models"].items())[:3]) or "-"
-        lines.append("    agents: %s | models: %s" % (_agents, _models))
+        lines.append("    models            %s" % _models)
     else:
-        lines.append("ANTHROPIC LANE (24h):  no traffic through the proxy yet")
+        lines.append("WHAT YOU SAVED (24h):  no Claude traffic through the proxy yet")
     ctx = context_via_daemon()
     if ctx:
         lines.append("")
@@ -1113,11 +1127,16 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float) -> int:
             if lane.get("requests") or lane.get("waves"):
                 y = put(
                     y,
-                    " ANTHROPIC LANE (24h):  sent %s tok  ·  kept off wire %s tok (%.1f%%)"
+                    " WHAT YOU SAVED (24h):  %s tok off the wire measured · headroom %.1f%%"
+                    " · list-price value %s"
                     % (
-                        human_tokens(lane.get("sent", 0)),
                         human_tokens(lane.get("evicted", 0)),
-                        lane.get("share_pct", 0.0),
+                        float(lane.get("headroom_pct", 0.0)),
+                        (
+                            "$%.2f" % float(lane["list_price_saved_usd"])
+                            if lane.get("list_price_saved_usd") is not None
+                            else "n/a"
+                        ),
                     ),
                     A_HIT,
                 )

@@ -21,6 +21,8 @@ import os
 import time
 from pathlib import Path
 
+from toolrecall.telemetry.pricing import rates_for
+
 #: CSV schema of ``proxy_usage.csv``. ``toolrecall.proxy.usage`` writes this
 #: header; rows written before a column existed read back as ``None``.
 USAGE_LOG_HEADER = (
@@ -93,6 +95,40 @@ def iter_usage_rows_tail(usage_csv: str, days: float, chunk: int = 1 << 20) -> l
         want = min(size, want * 2)
 
 
+def _list_price_savings(
+    meta: list[dict], waves: list[dict], calib: float
+) -> tuple[float | None, int]:
+    """Dollar value of the waves at list prices, from measured tokens.
+
+    This is a *counterfactual* price for a flat-fee lane: what the same traffic
+    would have cost on an API key. The bill never charges it, so callers must
+    label it "at list prices", never "saved $X" without that qualifier.
+    """
+    total = 0.0
+    priced = 0
+    for w in waves:
+        if not w["window"]:
+            continue  # no request rows in the window to price against
+        evicted = w["measured"] or int(w.get("saved", 0) * calib)
+        if not evicted:
+            continue
+        turns = [m for m in meta if m["ts"] > w["ts"] and m["p"] >= 10_000]
+        for m in turns:
+            rates = rates_for(m["model"])
+            if rates is None:
+                continue
+            per_tok = rates["write_1h"] if m["cr"] == 0 else rates["read"]
+            total += evicted * per_tok / 1e6
+            priced += 1
+        tail = int(w.get("tail") or 0) or int(w.get("saved_tail", 0) * calib)
+        if tail:
+            model = next((m["model"] for m in turns if m["cr"] == 0), w.get("model", ""))
+            rates = rates_for(model)
+            if rates is not None:
+                total -= tail * (rates["write_1h"] - rates["read"]) / 1e6
+    return (total if priced else None), priced
+
+
 def anthropic_lane(
     days: float = 1.0,
     *,
@@ -149,8 +185,11 @@ def anthropic_lane(
         "calibration": 1.0,
         "waves_measured": 0,
         "counterfactual_peak": 0,
+        "list_price_saved_usd": None,
+        "priced_turns": 0,
     }
     pts: list[tuple[float, int]] = []
+    meta: list[dict] = []
     try:
         for r in iter_usage_rows_tail(usage_csv, days):
             try:
@@ -202,7 +241,17 @@ def anthropic_lane(
                 if _p > out["peak_prompt"]:
                     out["peak_prompt"] = _p
                 if _p:
-                    pts.append((float(r.get("timestamp") or 0), _p))
+                    _t = float(r.get("timestamp") or 0)
+                    pts.append((_t, _p))
+                    meta.append(
+                        {
+                            "ts": _t,
+                            "p": _p,
+                            "model": (r.get("model") or ""),
+                            "cr": int(float(r.get("cache_read_tokens") or 0) or 0),
+                            "cw": int(float(r.get("cache_write_tokens") or 0) or 0),
+                        }
+                    )
             sess = (r.get("session") or "").strip()
             if sess:
                 out["sessions"].add(sess)
@@ -242,6 +291,9 @@ def anthropic_lane(
                             "window": in_window,
                             "measured": 0,
                             "session": (o.get("session") or ""),
+                            "saved_tail": int(o.get("tail_tokens") or 0),
+                            "tail": 0,
+                            "model": (o.get("model") or ""),
                         }
                     )
     except OSError:
@@ -272,6 +324,7 @@ def anthropic_lane(
         )
         if hit is not None:
             w["measured"] = int(hit["measured_drop"])
+            w["tail"] = int(hit.get("measured_tail") or 0)
             measured += w["measured"]
             est_measured += w["saved"]
             continue
@@ -287,6 +340,7 @@ def anthropic_lane(
         if drop <= 0:
             continue
         w["measured"] = drop
+        w["tail"] = int(meta[i].get("cw") or 0)
         measured += drop
         est_measured += w["saved"]
     calibration = (measured / est_measured) if est_measured > 0 else 1.0
@@ -318,5 +372,8 @@ def anthropic_lane(
             cf_peak = max(cf_peak, prompt + int(cum))
     out["counterfactual_peak"] = int(cf_peak)
     out["headroom_pct"] = round(100.0 * (1.0 - peak / cf_peak), 1) if cf_peak > peak else 0.0
+    usd, priced_turns = _list_price_savings(meta, wave_recs, calibration)
+    out["list_price_saved_usd"] = round(usd, 2) if usd is not None else None
+    out["priced_turns"] = priced_turns
     out["sessions"] = len(out["sessions"])
     return out
