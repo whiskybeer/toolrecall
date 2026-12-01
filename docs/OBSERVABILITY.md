@@ -29,8 +29,8 @@ times out is reported as `unknown`, never `inactive`.
 ## Hit rates — `status` and `stats`
 
 `toolrecall status` answers "what did ToolRecall do for me in the last 24h?"
-as one short block per agent (Claude Code, Hermes, Antigravity, Codex, …) and
-provider: requests and provider-reported cost, tokens removed from prompts
+as one short block per *active* agent (Claude Code, Hermes, Antigravity, Codex, …;
+idle ones are omitted) and provider: requests and provider-reported cost, tokens removed from prompts
 (measured by the provider), the deepest prompt with and without ToolRecall, that
 removal at API list prices, and tool reads served from cache. It shows measured
 numbers only, and says "not measurable" or "no cost reported" where a provider

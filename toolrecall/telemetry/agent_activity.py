@@ -10,6 +10,10 @@ fixed "Claude" / "Hermes" lane. Each agent gets only what is *measured* for it:
 * tool-read cache hits/misses — any agent that reads through ToolRecall's MCP
   bridge or shim, even when it has no proxy traffic at all.
 
+Only **active** agents are listed: those with proxy requests in the window, or
+tool reads whose counters changed in the window. Idle agents drop out by
+themselves — nothing to configure, and they return as soon as they do work.
+
 Nothing here uses the chars/4 estimator. Reads only the local log files and
 ``cache.db``; never the network.
 """
@@ -37,15 +41,29 @@ def _hosts_for(provider: str) -> tuple[str, ...]:
     return tuple(h for h, p in usage_lane.PROVIDER_OF_HOST.items() if p == provider)
 
 
-def _cache_by_agent(agent_stats: list[dict]) -> dict[str, dict]:
-    out: dict[str, dict] = defaultdict(lambda: {"hits": 0, "misses": 0})
+def _cache_by_agent(agent_stats: list[dict], cut: float) -> dict[str, dict]:
+    """agent -> tool-read hits/misses, only for agents whose read counters changed
+    inside the window.
+
+    The counters are cumulative since the last stats reset, so they are shown
+    only when ``updated_at`` proves the agent read something recently; an agent
+    whose last read was a month ago is not "active" and must not appear with
+    month-old numbers under a "last 24h" heading.
+    """
+    out: dict[str, dict] = {}
     for r in agent_stats or []:
         if r.get("category") not in READ_CATEGORIES:
             continue
+        try:
+            recent = float(r.get("updated_at") or 0) >= cut
+        except (TypeError, ValueError):
+            recent = False
         key = usage_lane.agent_key(r.get("agent_id"))
-        out[key]["hits"] += int(r.get("hits") or 0)
-        out[key]["misses"] += int(r.get("misses") or 0)
-    return dict(out)
+        slot = out.setdefault(key, {"hits": 0, "misses": 0, "recent": False})
+        slot["hits"] += int(r.get("hits") or 0)
+        slot["misses"] += int(r.get("misses") or 0)
+        slot["recent"] = slot["recent"] or recent
+    return {k: {"hits": v["hits"], "misses": v["misses"]} for k, v in out.items() if v["recent"]}
 
 
 def _traffic_by_agent(rows: list[dict], cut: float) -> dict[str, dict]:
@@ -83,7 +101,7 @@ def collect(
     decisions_path: str | None = None,
     agent_stats: list[dict] | None = None,
 ) -> list[dict]:
-    """One entry per agent active in the window, busiest first.
+    """One entry per agent active in the window (idle ones omitted), busiest first.
 
     ``agent_stats`` is :func:`toolrecall.telemetry.stats.get_agent_stats` output
     (injected so tests and the daemon-down path decide where it comes from).
@@ -105,7 +123,7 @@ def collect(
     except OSError:
         rows = []
     traffic = _traffic_by_agent(rows, cut)
-    reads = _cache_by_agent(agent_stats or [])
+    reads = _cache_by_agent(agent_stats or [], cut)
 
     entries: list[dict] = []
     for agent in set(traffic) | set(reads):

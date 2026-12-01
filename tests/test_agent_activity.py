@@ -133,24 +133,62 @@ def test_removal_is_attributed_per_agent_and_provider(logs):
     assert got["codex"]["providers"][0]["removed"] == 0
 
 
+def _stat(agent, category, hits, misses, age_h=1.0):
+    return {
+        "agent_id": agent,
+        "category": category,
+        "hits": hits,
+        "misses": misses,
+        "updated_at": time.time() - age_h * 3600,
+    }
+
+
 def test_cache_reads_exclude_llm_passthrough_and_cover_agents_without_traffic(logs):
     stats = [
-        {
-            "agent_id": "antigravity:swarm_worker",
-            "category": "file_cache",
-            "hits": 600,
-            "misses": 1200,
-        },
-        {"agent_id": "antigravity", "category": "file_cache", "hits": 10, "misses": 0},
-        {"agent_id": "antigravity", "category": "llm_passthrough", "hits": 0, "misses": 9999},
-        {"agent_id": "hermes-agent", "category": "mcp_dedup", "hits": 3, "misses": 0},
-        {"agent_id": "toolrecall-probe", "category": "file_cache", "hits": 0, "misses": 2},
+        _stat("antigravity:swarm_worker", "file_cache", 600, 1200),
+        _stat("antigravity", "file_cache", 10, 0),
+        _stat("antigravity", "llm_passthrough", 0, 9999),
+        _stat("hermes-agent", "mcp_dedup", 3, 0),
+        _stat("toolrecall-probe", "file_cache", 0, 2),
     ]
     got = _collect(logs, [], agent_stats=stats)
     assert got["antigravity"]["reads"] == {"hits": 610, "misses": 1200}
     assert got["antigravity"]["providers"] == []
     assert got["hermes"]["reads"] == {"hits": 3, "misses": 0}
     assert "toolrecall-probe" not in got  # internal caller, not an agent
+
+
+def test_idle_agents_are_omitted_automatically(logs):
+    """Only agents with proxy requests or tool reads inside the window appear."""
+    now = time.time()
+    rows = [
+        _row(now - 100, "api.anthropic.com", "claude-code"),
+        _row(now - 3 * 86400, "api.anthropic.com", "old-proxy-agent"),
+    ]
+    stats = [
+        _stat("antigravity", "file_cache", 668, 1235, age_h=283),  # last read 12 days ago
+        _stat("codex", "file_cache", 4, 1, age_h=2),  # read 2 hours ago
+        {"agent_id": "no-timestamp", "category": "file_cache", "hits": 1, "misses": 0},
+    ]
+    got = _collect(logs, rows, agent_stats=stats)
+    assert set(got) == {"claude-code", "codex"}
+
+
+def test_stale_read_counters_are_not_shown_for_an_active_agent(logs):
+    """claude-code is active via the proxy, but its tool-read counters are a month
+    old: the block must not present them under a "last 24h" heading."""
+    now = time.time()
+    rows = [_row(now - 100, "api.anthropic.com", "claude-code")]
+    got = _collect(logs, rows, agent_stats=[_stat("claude-code", "file_cache", 10, 0, age_h=617)])
+    assert got["claude-code"]["reads"] is None
+    assert got["claude-code"]["providers"][0]["requests"] == 1
+
+
+def test_an_idle_agent_returns_when_it_works_again(logs):
+    idle = _collect(logs, [], agent_stats=[_stat("agy", "file_cache", 5, 5, age_h=100)])
+    assert "agy" not in idle
+    busy = _collect(logs, [], agent_stats=[_stat("agy", "file_cache", 6, 5, age_h=0.01)])
+    assert busy["agy"]["reads"] == {"hits": 6, "misses": 5}
 
 
 def test_busiest_agent_first_and_old_rows_ignored(logs):

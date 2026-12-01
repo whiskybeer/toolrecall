@@ -92,6 +92,11 @@ Most commands accept `--help` / `-h` for per-command usage and options
   - tool reads (file/terminal/MCP/skill) answered from cache, **since the last
     stats reset** — also for agents with no proxy traffic.
 
+  **Only active agents are listed** — those with proxy requests, or tool reads
+  whose counters changed, in the last 24h. Idle agents drop out by themselves and
+  return when they work again; nothing to configure. Cumulative read counters are
+  shown only for agents that read recently.
+
   Agents are grouped by product: `antigravity:swarm_worker` → `antigravity`,
   `hermes-agent` → `hermes`; traffic with no agent id is `unattributed`.
   **Measured numbers only** — nothing from the chars/4 estimator; those stay in
