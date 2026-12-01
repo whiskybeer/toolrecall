@@ -153,6 +153,34 @@ def test_tail_reader_matches_full_parse(tmp_path, monkeypatch):
     assert {r["timestamp"] for r in recent_tail} == {r["timestamp"] for r in allrows}
 
 
+def test_wave_drop_is_measured_from_the_provider_not_the_estimate(tmp_path, monkeypatch):
+    """The provider's prompt delta wins: saved_tokens is chars/4 and ~1.8x low."""
+    now = time.time()
+    _point_at(
+        tmp_path,
+        monkeypatch,
+        [
+            _row(now - 120, pt=225_627),
+            _row(now - 60, pt=120_404, crt=0, cwt=76_938),
+        ],
+    )
+    dec = str(tmp_path / "working_set_decisions.jsonl")
+    with open(dec, "w") as f:
+        f.write(
+            '{"ts": %f, "allowed": true, "provider": "anthropic", "saved_tokens": 60553}\n'
+            % (now - 90)
+        )
+    monkeypatch.setattr(usage, "_USAGE_LOG_PATH", str(tmp_path / "proxy_usage.csv"))
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
+    lane = usage.anthropic_lane(1.0)
+    assert lane["evicted_estimated"] == 60_553
+    assert lane["evicted"] == 105_223
+    assert lane["calibration"] == 1.74
+    assert lane["waves_measured"] == 1
+    assert lane["peak_prompt"] == 225_627
+    assert lane["headroom_pct"] == 31.8  # 105,223 / (225,627 + 105,223)
+
+
 def test_share_pct_is_evicted_over_sent_plus_evicted(tmp_path, monkeypatch):
     now = time.time()
     p = _point_at(tmp_path, monkeypatch, [_row(now - 60, pt=900_000)])
@@ -209,9 +237,7 @@ def test_headroom_counts_prior_waves_of_the_same_session(tmp_path, monkeypatch):
             ' "session": "s-1"}\n' % (now - 3 * 86400)
         )
     monkeypatch.setattr(usage, "_USAGE_LOG_PATH", p)
-    monkeypatch.setattr(
-        "toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec
-    )
+    monkeypatch.setattr("toolrecall.proxy.working_set_policy._resolve_decisions_path", lambda: dec)
     lane = usage.anthropic_lane(1.0)
     assert lane["waves"] == 0 and lane["evicted"] == 0  # outside the money window
     assert lane["headroom_tokens"] == 100_000  # but it shaped this session

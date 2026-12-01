@@ -866,8 +866,14 @@ def render_plain(snapshot: dict) -> str:
     lines.append("")
     if lane.get("requests") or lane.get("waves"):
         lines.append(
-            "ANTHROPIC LANE (24h):  sent %s tok  ·  kept off wire %s tok (%.1f%%)"
-            % (human_tokens(lane["sent"]), human_tokens(lane["evicted"]), lane["share_pct"])
+            "ANTHROPIC LANE (24h):  sent %s tok  ·  kept off wire %s tok measured"
+            " (est %s ×%.2f)"
+            % (
+                human_tokens(lane["sent"]),
+                human_tokens(lane["evicted"]),
+                human_tokens(lane.get("evicted_estimated", lane["evicted"])),
+                float(lane.get("calibration", 1.0)),
+            )
         )
         if lane.get("headroom_pct"):
             lines.append(

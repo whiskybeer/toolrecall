@@ -301,7 +301,7 @@ def test_render_plain_shows_anthropic_lane(seeded_db, monkeypatch):
     out = tui_top.render_plain(tui_top.snapshot_factory(seeded_db))
     assert "ANTHROPIC LANE (24h)" in out
     assert "sent 1.2M tok" in out
-    assert "kept off wire 64.0K tok (5.0%)" in out
+    assert "kept off wire 64.0K tok measured" in out
     assert "claude-code=12" in out and "claude-sonnet-4-5=12" in out
 
 

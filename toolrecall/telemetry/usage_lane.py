@@ -15,6 +15,7 @@ never an exception, when a log is missing or malformed.
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import time
@@ -114,6 +115,12 @@ def anthropic_lane(
     more context does the same session get?" — as ``evicted / (peak + evicted)``:
     the deepest prompt actually seen versus the depth it would have reached with
     those tokens still resident.
+
+    ``evicted`` and ``headroom_tokens`` are **measured**: for every wave inside the
+    window the provider's own ``prompt_tokens`` either side of it give the real
+    drop. The decision log's ``saved_tokens`` is chars/4 (~1.8x low on code), so it
+    is kept separately as ``evicted_estimated`` and only used, scaled by the
+    measured ``calibration`` ratio, for waves whose neighbours have aged out.
     """
     usage_csv = usage_csv or default_usage_csv()
     decisions_path = decisions_path or default_decisions_path()
@@ -138,7 +145,11 @@ def anthropic_lane(
         "peak_prompt": 0,
         "headroom_pct": 0.0,
         "headroom_tokens": 0,
+        "evicted_estimated": 0,
+        "calibration": 1.0,
+        "waves_measured": 0,
     }
+    pts: list[tuple[float, int]] = []
     try:
         for r in iter_usage_rows_tail(usage_csv, days):
             try:
@@ -189,6 +200,8 @@ def anthropic_lane(
                     _p = 0
                 if _p > out["peak_prompt"]:
                     out["peak_prompt"] = _p
+                if _p:
+                    pts.append((float(r.get("timestamp") or 0), _p))
             sess = (r.get("session") or "").strip()
             if sess:
                 out["sessions"].add(sess)
@@ -196,6 +209,7 @@ def anthropic_lane(
                 out["unattributed"] = int(out["unattributed"]) + 1
     except OSError:
         pass
+    wave_recs: list[dict] = []
     try:
         with open(decisions_path, encoding="utf-8") as f:
             for line in f:
@@ -208,24 +222,54 @@ def anthropic_lane(
                 if (o.get("provider") or "") != "anthropic":
                     continue
                 saved = int(o.get("saved_tokens") or 0)
-                in_window = float(o.get("ts") or 0) >= cut
-                if in_window:
-                    out["waves"] = int(out["waves"]) + 1
-                    out["evicted"] = int(out["evicted"]) + saved
+                ts = float(o.get("ts") or 0)
+                in_window = ts >= cut
                 # Headroom is per SESSION, not per window: an early wave keeps the
                 # later prompt small even after the wave itself ages out of the
                 # 24h window, so count every wave belonging to a session still
                 # active in this window. Without this the headline shrinks as the
                 # window rolls, which is a measurement artifact, not physics.
                 if in_window or (o.get("session") or "") in out["sessions"]:
-                    out["headroom_tokens"] = int(out["headroom_tokens"]) + saved
+                    wave_recs.append({"ts": ts, "saved": saved, "window": in_window, "measured": 0})
     except OSError:
         pass
+
+    # ── measured drops ────────────────────────────────────────────────────
+    # The decision log's saved_tokens is chars/4 (working_set.estimate_tokens),
+    # which undercounts provider tokens by ~1.8x on code-heavy content. The
+    # provider's own prompt_tokens either side of a wave give the real drop, so
+    # measure it where both neighbours exist and use the measured ratio to correct
+    # waves whose neighbours have aged out of the tail read. Estimates stay in
+    # ``evicted_estimated``; ``evicted``/``headroom_tokens`` are the measured form.
+    pts.sort()
+    p_ts = [p[0] for p in pts]
+    measured = est_measured = 0
+    for w in wave_recs:
+        if not w["window"]:
+            continue  # no request rows that old in the tail read
+        i = bisect.bisect_right(p_ts, w["ts"])
+        if not (0 < i < len(pts)):
+            continue
+        before, after = pts[i - 1], pts[i]
+        if after[0] - w["ts"] > 600 or w["ts"] - before[0] > 3600:
+            continue
+        drop = before[1] - after[1]
+        if drop <= 0:
+            continue
+        w["measured"] = drop
+        measured += drop
+        est_measured += w["saved"]
+    calibration = (measured / est_measured) if est_measured > 0 else 1.0
+    out["calibration"] = round(calibration, 2)
+    out["waves"] = sum(1 for w in wave_recs if w["window"])
+    out["waves_measured"] = sum(1 for w in wave_recs if w["measured"])
+    out["evicted_estimated"] = sum(w["saved"] for w in wave_recs if w["window"])
+    out["evicted"] = int(
+        sum(w["measured"] or w["saved"] * calibration for w in wave_recs if w["window"])
+    )
+    out["headroom_tokens"] = int(sum(w["measured"] or w["saved"] * calibration for w in wave_recs))
     denom = int(out["sent"]) + int(out["evicted"])
     out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
-    # Headroom is the headline on a flat-fee plan: evicted tokens would still be
-    # resident, so the deepest prompt was this much smaller than it would have
-    # been without the waves. Both terms are this window's own measurements.
     peak = int(out["peak_prompt"])
     room = peak + int(out["headroom_tokens"])
     out["headroom_pct"] = round(100.0 * int(out["headroom_tokens"]) / room, 1) if room else 0.0

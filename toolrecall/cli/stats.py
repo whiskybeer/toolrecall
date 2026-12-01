@@ -148,11 +148,14 @@ def cmd_status():
                 f" completion={int(lane['completion']):,})"
             )
             print(
-                f"  kept_off_wire={int(lane['evicted']):,} tok ({float(lane['share_pct']):.1f}% of context)"
+                f"  kept_off_wire={int(lane['evicted']):,} tok measured"
+                f" (est {int(lane.get('evicted_estimated', 0)):,}"
+                f" ×{float(lane.get('calibration', 1.0)):.2f})"
                 f", headroom={float(lane.get('headroom_pct', 0.0)):.1f}%"
                 f" ({int(lane.get('headroom_tokens', 0)):,} tok off a"
                 f" {int(lane.get('peak_prompt', 0)):,}-tok peak prompt)"
-                f", requests={int(lane['requests'])}, waves={int(lane['waves'])},"
+                f", requests={int(lane['requests'])}, waves={int(lane['waves'])}"
+                f" ({int(lane.get('waves_measured', 0))} measured),"
                 f" sessions={int(lane['sessions'])}, unattributed_rows={int(lane['unattributed'])}"
                 f", replays={int(lane.get('replays', 0))}"
                 f" ({int(lane.get('replay_tokens', 0)):,} tok never reached the provider)"
