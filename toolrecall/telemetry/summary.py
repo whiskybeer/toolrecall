@@ -143,12 +143,15 @@ def summary_lines(
     daemon_live: bool,
     period: str = "day",
     since_ts: float | None = None,
+    loading: bool = False,
 ) -> list[str]:
     """The summary for ``period`` (day/week/month/total) as printable lines.
 
     ``agents`` is :func:`toolrecall.telemetry.agent_activity.collect` output for
     that window; ``stats`` is the cache stats dict (``file_cache`` hits/misses);
-    ``since_ts`` is the oldest request in the window (shown for "total").
+    ``since_ts`` is the oldest request in the window (shown for "total"); ``loading``
+    says a long window is still being computed (the dashboard does that in the
+    background), so an empty list means "not yet", not "no activity".
     No trailing blank line.
     """
     out: list[str] = []
@@ -164,6 +167,12 @@ def summary_lines(
         for entry in agents:
             out.append("")
             out.extend(_agent_lines(entry))
+    elif loading:
+        out.append("")
+        out.append(
+            "  Loading %s … the first load of a long window takes a few seconds."
+            % PERIODS[period].label
+        )
     else:
         out.append("")
         if period == "day":

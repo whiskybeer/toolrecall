@@ -128,18 +128,39 @@ def collect(
         rows = usage_lane.iter_usage_rows_tail(usage_csv, days, max_bytes=max_bytes)
     except OSError:
         rows = []
+    # The tail read returns whole 1 MiB chunks, i.e. rows older than the window
+    # too. Drop them once, here: every per-agent pass below (and each
+    # ``anthropic_lane`` call) would otherwise re-parse and re-skip all of them.
+    in_window = []
+    for r in rows:
+        try:
+            if float(r.get("timestamp") or 0) >= cut:
+                in_window.append(r)
+        except (TypeError, ValueError):
+            continue
+    rows = in_window
     if info is not None:
-        stamps = []
-        for r in rows:
-            try:
-                ts = float(r.get("timestamp") or 0)
-            except (TypeError, ValueError):
-                continue
-            if ts >= cut:
-                stamps.append(ts)
-        info["since"] = min(stamps) if stamps else None
+        info["since"] = min(float(r["timestamp"]) for r in rows) if rows else None
     traffic = _traffic_by_agent(rows, cut)
     reads = _cache_by_agent(agent_stats or [], cut)
+    # One pass groups the rows per (agent, provider) and one parse reads the
+    # decision log, so each lane below touches only its own rows. Handing every
+    # lane the whole log made the cost grow with agents x providers x rows
+    # (total view: 5.4 s -> see tests/test_agent_activity.py for the contract).
+    lane_rows: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for r in rows:
+        prov_of_row = usage_lane.PROVIDER_OF_HOST.get((r.get("target_host") or "").lower())
+        if prov_of_row:
+            lane_rows[(usage_lane.agent_key(r.get("agent_id")), prov_of_row)].append(r)
+    decisions = usage_lane.read_decisions(decisions_path)
+    # Prompt removal exists only where an allowed clean-up was logged. A lane with
+    # none (e.g. 60k "unattributed" rows) cannot have any, and nothing but removal
+    # is read from the lane accounting, so skip its per-row pass entirely.
+    lanes_with_waves = {
+        (usage_lane.agent_key(o.get("agent")), o.get("provider") or "")
+        for o in decisions
+        if o.get("allowed") and o.get("type") != "wave_measured"
+    }
 
     entries: list[dict] = []
     for agent in set(traffic) | set(reads):
@@ -176,7 +197,7 @@ def collect(
                 list_price_saved_usd=None,
                 price_basis="list",
             )
-            if prov in usage_lane.PROVIDER_OF_HOST.values():
+            if (agent, prov) in lanes_with_waves:
                 try:
                     lane = usage_lane.anthropic_lane(
                         days,
@@ -186,7 +207,8 @@ def collect(
                         agent=agent,
                         hosts=_hosts_for(prov),
                         provider=prov,
-                        rows=rows,
+                        rows=lane_rows.get((agent, prov), []),
+                        decisions=decisions,
                     )
                 except Exception:  # noqa: BLE001 — a status line must not die on log data
                     lane = {}

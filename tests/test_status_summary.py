@@ -82,7 +82,11 @@ def test_cmd_status_prints_summary_and_details(monkeypatch):
     from toolrecall.cli import stats as cli_stats
 
     monkeypatch.setattr("toolrecall.cache.get_stats", lambda: dict(STATS))
-    monkeypatch.setattr("toolrecall.cache.get_agent_stats", lambda: [])
+    monkeypatch.setattr("toolrecall.telemetry.light_stats.resolve_db", lambda *a: "/nonexistent.db")
+    monkeypatch.setattr("toolrecall.telemetry.light_stats.agent_stats", lambda db: [])
+    monkeypatch.setattr(
+        "toolrecall.telemetry.light_stats.file_cache_totals", lambda db: dict(STATS)
+    )
     monkeypatch.setattr(
         "toolrecall.telemetry.agent_activity.collect", lambda *a, **k: [dict(CLAUDE)]
     )
@@ -134,7 +138,11 @@ def _status(monkeypatch, *args):
         return [dict(CLAUDE)]
 
     monkeypatch.setattr("toolrecall.cache.get_stats", lambda: dict(STATS))
-    monkeypatch.setattr("toolrecall.cache.get_agent_stats", lambda: [])
+    monkeypatch.setattr("toolrecall.telemetry.light_stats.resolve_db", lambda *a: "/nonexistent.db")
+    monkeypatch.setattr("toolrecall.telemetry.light_stats.agent_stats", lambda db: [])
+    monkeypatch.setattr(
+        "toolrecall.telemetry.light_stats.file_cache_totals", lambda db: dict(STATS)
+    )
     monkeypatch.setattr("toolrecall.telemetry.agent_activity.collect", fake_collect)
     monkeypatch.setattr(cli_stats, "_daemon_running", lambda: True)
     monkeypatch.setattr(sys, "argv", ["toolrecall", "status", *args])

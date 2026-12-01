@@ -234,3 +234,142 @@ def test_agent_filter_survives_rows_of_other_agents(logs):
     got = _collect(logs, rows, waves)
     assert got["claude-code"]["providers"][0]["removed"] == 60_000
     assert got["codex"]["providers"][0]["removed"] == 0
+
+
+# ─── Performance contract: same answers, far less work ─────────────────────
+
+
+def test_each_lane_gets_only_its_own_rows_and_one_shared_decision_parse(logs, monkeypatch):
+    now = time.time()
+    rows = [
+        _row(now - 300, "api.anthropic.com", "claude-code", pt=100_000, session="c"),
+        _row(now - 100, "api.anthropic.com", "claude-code", pt=40_000, session="c"),
+        _row(now - 200, "openrouter.ai", "hermes", pt=90_000, session="h"),
+        _row(now - 90, "openrouter.ai", "hermes", pt=30_000, session="h"),
+        *[_row(now - 500 + i, "openrouter.ai", "bulk", session="b") for i in range(50)],
+    ]
+    waves = [
+        {"ts": now - 200, "allowed": True, "provider": "anthropic", "agent": "claude-code",
+         "session": "c", "saved_tokens": 30_000},
+        {"ts": now - 150, "allowed": True, "provider": "openai", "agent": "hermes",
+         "session": "h", "saved_tokens": 20_000},
+    ]  # fmt: skip
+    seen = []
+    parses = []
+    real_lane = usage_lane.anthropic_lane
+    real_read = usage_lane.read_decisions
+
+    def spy_lane(days, **kw):
+        seen.append((kw["agent"], kw["provider"], len(kw["rows"])))
+        return real_lane(days, **kw)
+
+    def spy_read(path=None):
+        parses.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(usage_lane, "anthropic_lane", spy_lane)
+    monkeypatch.setattr(usage_lane, "read_decisions", spy_read)
+    got = _collect(logs, rows, waves)
+    assert sorted(seen) == [("claude-code", "anthropic", 2), ("hermes", "openai", 2)]
+    assert len(parses) == 1  # one parse of the decision log for every lane
+    assert got["claude-code"]["providers"][0]["removed"] == 60_000
+    assert got["hermes"]["providers"][0]["removed"] == 60_000
+    # "bulk" has 50 rows but no clean-up: reported, but its rows were never walked
+    assert got["bulk"]["providers"][0]["requests"] == 50
+    assert got["bulk"]["providers"][0]["removed"] == 0
+
+
+def test_decisions_param_matches_reading_the_file(logs):
+    now = time.time()
+    rows = [
+        _row(now - 300, "api.anthropic.com", "a", pt=100_000, session="s"),
+        _row(now - 100, "api.anthropic.com", "a", pt=40_000, session="s"),
+    ]
+    waves = [{"ts": now - 200, "allowed": True, "provider": "anthropic", "agent": "a",
+              "session": "s", "saved_tokens": 30_000}]  # fmt: skip
+    csv_path, dec = logs(rows, waves)
+    from_file = usage_lane.anthropic_lane(1.0, usage_csv=csv_path, decisions_path=dec)
+    parsed = usage_lane.read_decisions(dec)
+    from_list = usage_lane.anthropic_lane(
+        1.0, usage_csv=csv_path, decisions_path="/nonexistent", decisions=parsed
+    )
+    assert from_file == from_list and from_file["evicted"] == 60_000
+
+
+def test_read_decisions_skips_bad_lines_and_missing_files(tmp_path):
+    f = tmp_path / "d.jsonl"
+    f.write_text('{"a": 1}\nnot json\n[1, 2]\n\n{"b": 2}\n')
+    assert usage_lane.read_decisions(str(f)) == [{"a": 1}, {"b": 2}]
+    assert usage_lane.read_decisions(str(tmp_path / "missing.jsonl")) == []
+
+
+def test_old_rows_in_the_first_chunk_are_not_counted(logs):
+    """The tail read returns whole chunks; rows older than the window must not leak in."""
+    now = time.time()
+    rows = [_row(now - 40 * 86400 + i, "api.anthropic.com", "a") for i in range(20)]
+    rows += [_row(now - 60 + i, "api.anthropic.com", "a") for i in range(3)]
+    got = _collect(logs, rows)
+    assert got["a"]["providers"][0]["requests"] == 3
+
+
+# ─── Usage-log reader: csv.reader must read exactly what DictReader did ─────
+
+
+def _write_raw(path, lines):
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_tail_reader_handles_short_extra_and_quoted_rows(tmp_path):
+    now = time.time()
+    p = tmp_path / "u.csv"
+    full = ",".join(
+        str(x)
+        for x in [
+            now - 10,
+            "STREAM",
+            "api.anthropic.com",
+            "/v1/m",
+            "h",
+            1000,
+            10,
+            400,
+            50,
+            0,
+            0,
+            0,
+            "",
+            0,
+            "agent,with,comma",
+            "m",
+            "s",
+        ]
+    )
+    full = full.replace("agent,with,comma", '"agent,with,comma"')
+    short = "%s,MISS,openrouter.ai,/v1/x,h,500" % (now - 5)  # trailing fields missing
+    extra = full + ",surplus,fields"
+    _write_raw(p, [",".join(usage_lane.USAGE_LOG_COLUMNS), full, short, "", extra])
+    rows = usage_lane.iter_usage_rows_tail(str(p), 1.0)
+    assert len(rows) == 3
+    assert rows[0]["agent_id"] == "agent,with,comma" and rows[0]["session"] == "s"
+    assert rows[1]["prompt_tokens"] == "500" and rows[1].get("agent_id") is None
+    assert rows[2]["session"] == "s"  # surplus fields are ignored, not misfiled
+    assert all(r["timestamp"] != "timestamp" for r in rows)  # header never returned
+
+
+def test_tail_reader_reaches_a_window_larger_than_the_first_chunk(tmp_path):
+    """Chunk-size jumping must still find every row of a long window."""
+    now = time.time()
+    p = tmp_path / "u.csv"
+    lines = [",".join(usage_lane.USAGE_LOG_COLUMNS)]
+    # 12 days of rows, dense recently and sparse long ago (uneven density)
+    for d in range(12, 0, -1):
+        per_day = 400 if d <= 2 else 40
+        for i in range(per_day):
+            lines.append(
+                "%s,STREAM,api.anthropic.com,/v1/m,h,1000,10,0,0,0,0,0,,0,a,m,s"
+                % (now - d * 86400 + i)
+            )
+    _write_raw(p, lines)
+    want = sum(1 for ln in lines[1:] if float(ln.split(",")[0]) >= now - 11 * 86400)
+    rows = usage_lane.iter_usage_rows_tail(str(p), 11.0, chunk=4096, max_bytes=64 << 20)
+    assert sum(1 for r in rows if float(r["timestamp"]) >= now - 11 * 86400) == want

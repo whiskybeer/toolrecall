@@ -121,8 +121,7 @@ def cmd_status():
     lines ``toolrecall top`` shows — measured numbers only. Machine-readable
     output: ``toolrecall stats``.
     """
-    from toolrecall.cache import get_stats
-    from toolrecall.telemetry import periods
+    from toolrecall.telemetry import light_stats, periods
     from toolrecall.telemetry.summary import summary_lines
 
     if "--help" in sys.argv[2:] or "-h" in sys.argv[2:]:
@@ -138,15 +137,22 @@ def cmd_status():
         print("toolrecall status: " + err, file=sys.stderr)
         sys.exit(2)
 
-    stats = get_stats()
+    details = "--details" in sys.argv[2:]
+    db = light_stats.resolve_db()
+    if details:
+        # Full counters (75 queries, ~0.5 s) only when asked for.
+        from toolrecall.cache import get_stats
+
+        stats = get_stats()
+    else:
+        stats = light_stats.file_cache_totals(db)
     info: dict = {}
     try:
-        from toolrecall.cache import get_agent_stats
         from toolrecall.telemetry import agent_activity
 
         agents = agent_activity.collect(
             period.days,
-            agent_stats=get_agent_stats(),
+            agent_stats=light_stats.agent_stats(db),
             max_bytes=period.max_bytes,
             info=info,
         )
@@ -155,7 +161,7 @@ def cmd_status():
 
     for line in summary_lines(stats, agents, _daemon_running(), period.key, info.get("since")):
         print(line)
-    if "--details" in sys.argv[2:]:
+    if details:
         _print_details(stats)
     else:
         more = "  More: toolrecall status --details · toolrecall top"

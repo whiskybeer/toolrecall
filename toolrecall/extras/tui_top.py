@@ -29,9 +29,10 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 
-from toolrecall.telemetry import agent_activity, periods
+from toolrecall.telemetry import agent_activity, light_stats, periods
 from toolrecall.telemetry.summary import summary_lines
 from typing import Any
 
@@ -690,59 +691,85 @@ def summary_for(snapshot: dict) -> list[str]:
         daemon_running(),
         snapshot.get("period") or periods.DEFAULT,
         snapshot.get("since"),
+        bool(snapshot.get("loading")),
     )
 
 
-def _agent_stats_from_db(db: str) -> list[dict]:
-    """Per-agent cache counters straight from ``db`` (read-only; [] on any error)."""
-    try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        try:
-            con.row_factory = sqlite3.Row
-            return [dict(r) for r in con.execute("SELECT * FROM agent_cache_stats")]
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return []
-
-
-# Re-computing a week/month/total window parses a large part of the usage log, so
-# those are cached; the 24h window is cheap and always fresh.
+# Week/month/total windows parse a large part of the usage log (up to ~2 s), so the
+# dashboard computes them in a background thread and keeps showing the previous
+# result meanwhile; the 24h window is cheap and always computed inline.
+TREND_TTL = 30.0  # seconds; the trend view's queries cost ~1.4 s
 _AGENTS_TTL = {"day": 0.0, "week": 15.0, "month": 60.0, "total": 60.0}
 _agents_cache: dict[str, tuple[float, tuple[list[dict], float | None]]] = {}
+_agents_threads: dict[str, threading.Thread] = {}
+_agents_lock = threading.Lock()
 
 
-def agents_snapshot(db: str, period: str = periods.DEFAULT) -> tuple[list[dict], float | None]:
+def _compute_agents(db: str, p: periods.Period) -> tuple[list[dict], float | None]:
+    info: dict = {}
+    agents = agent_activity.collect(
+        p.days,
+        agent_stats=light_stats.agent_stats(db),
+        max_bytes=p.max_bytes,
+        info=info,
+    )
+    return agents, info.get("since")
+
+
+def _agents_worker(db: str, p: periods.Period) -> None:
+    try:
+        result = _compute_agents(db, p)
+    except Exception:  # noqa: BLE001 — a dashboard must not die on data
+        result = ([], None)
+    with _agents_lock:
+        _agents_cache[p.key] = (time.time(), result)
+        _agents_threads.pop(p.key, None)
+
+
+def agents_loading(period: str = periods.DEFAULT) -> bool:
+    """True while ``period`` has no result yet and one is being computed."""
+    with _agents_lock:
+        return period in _agents_threads and period not in _agents_cache
+
+
+def agents_snapshot(
+    db: str, period: str = periods.DEFAULT, block: bool = False
+) -> tuple[list[dict], float | None]:
     """``(per-agent activity for the period, oldest request timestamp)``.
 
     Never raises: ``([], None)`` on any error. Same collector ``toolrecall status``
-    uses, so the two cannot disagree.
+    uses, so the two cannot disagree. The 24h window (and ``block=True``, used by
+    ``--once``) computes inline; wider windows return the cached result at once —
+    stale if need be, empty on the very first call — and refresh in the background.
     """
     p = periods.PERIODS.get(period, periods.PERIODS[periods.DEFAULT])
-    hit = _agents_cache.get(p.key)
-    if hit and time.time() - hit[0] < _AGENTS_TTL.get(p.key, 0.0):
-        return hit[1]
-    info: dict = {}
-    try:
-        agents = agent_activity.collect(
-            p.days,
-            agent_stats=_agent_stats_from_db(db),
-            max_bytes=p.max_bytes,
-            info=info,
-        )
-    except Exception:  # noqa: BLE001 — a dashboard must not die on data
-        return [], None
-    result = (agents, info.get("since"))
-    _agents_cache[p.key] = (time.time(), result)
-    return result
+    ttl = _AGENTS_TTL.get(p.key, 0.0)
+    if ttl <= 0 or block:
+        try:
+            result = _compute_agents(db, p)
+        except Exception:  # noqa: BLE001
+            return [], None
+        if ttl > 0:
+            with _agents_lock:
+                _agents_cache[p.key] = (time.time(), result)
+        return result
+    with _agents_lock:
+        hit = _agents_cache.get(p.key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+        if p.key not in _agents_threads:
+            t = threading.Thread(target=_agents_worker, args=(db, p), daemon=True)
+            _agents_threads[p.key] = t
+            t.start()
+    return hit[1] if hit else ([], None)
 
 
-def snapshot_factory(db: str, period: str = periods.DEFAULT) -> dict:
+def snapshot_factory(db: str, period: str = periods.DEFAULT, block: bool = False) -> dict:
     """One stats snapshot for ``period``: daemon stats w/ sqlite fallback."""
     stats = stats_via_daemon()
     if stats is None:
         stats = stats_via_sqlite(db)
-    agents, since = agents_snapshot(db, period)
+    agents, since = agents_snapshot(db, period, block)
     return {
         "stats": stats,
         "db": db,
@@ -750,6 +777,7 @@ def snapshot_factory(db: str, period: str = periods.DEFAULT) -> dict:
         "period": period,
         "since": since,
         "agents": agents,
+        "loading": (not block) and agents_loading(period),
     }
 
 
@@ -825,6 +853,57 @@ def render_plain(snapshot: dict) -> str:
 VIEW_NAMES = ["context", "log", "trend", "stats", "help"]
 
 
+def refresh_view_data(
+    state: dict, snapshot_fn, log_fn, interval: float, force: bool = False
+) -> None:
+    """Fetch only what the visible view shows (the dashboard's refresh step).
+
+    Every pass used to recompute everything (trend, log, context, money: ~2.3 s)
+    whichever view was open, so each key waited for a full refresh. Now the saved
+    view loads the summary + context tracker, stats the cache counters and the
+    billed-money block, log the access tail, and trend (the slowest: ~1.4 s) is
+    cached for ``TREND_TTL`` seconds. A view switch sets ``state["last"] = 0`` so
+    the new view's data loads on the next pass. The timer restarts when the work
+    ends. Runs on the dashboard's background thread (``run_curses``): daemon IPC
+    alone can take ~0.5 s per call on a busy machine, which must never block keys.
+    """
+    now = time.time()
+    if not force and now - state["last"] < interval:
+        return
+    view, period = state["view"], state["period"]
+    if view in ("context", "stats"):
+        state["snap"] = snapshot_fn(period)
+        state["stats"] = state["snap"].get("stats") if isinstance(state["snap"], dict) else None
+    if view == "context":
+        state["ctx"] = context_via_daemon()
+        state["blocked"] = blocked_reads_today()
+    elif view == "stats":
+        try:  # billed-truth block shown only in this view (usage CSV read)
+            state["money"] = money_today()
+        except Exception:  # noqa: BLE001 — money block must never break the TUI
+            state["money"] = None
+    elif view == "log":
+        state["log"] = log_fn()
+    elif view == "trend" and (force or now - state["trend_ts"] >= TREND_TTL):
+        try:
+            from toolrecall.trend import coverage, daily_trend, miss_classes, savings_trend
+
+            state["trend"] = {
+                "days": daily_trend(7),
+                "mcp": daily_trend(7, "mcp_cache"),
+                "classes": miss_classes(min_reads=10),
+                "coverage": coverage(),
+                "savings": savings_trend(7),
+            }
+        except Exception:  # noqa: BLE001 — trend must never break the dashboard
+            state["trend"] = None
+        state["trend_ts"] = time.time()
+    # Restart the timer only if the user is still looking at what was just loaded;
+    # a view/period switch made meanwhile keeps ``last == 0`` and loads next pass.
+    if (state["view"], state["period"]) == (view, period):
+        state["last"] = time.time()
+
+
 def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.DEFAULT) -> int:
     """Interactive loop. ``snapshot_fn(period)`` builds a snapshot. Returns exit code."""
     curses.curs_set(0)
@@ -857,39 +936,33 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
         "toast": "",
         "toast_ts": 0.0,
         "last": 0.0,
+        "trend_ts": 0.0,
+        "blocked": [],
+        "force": False,
     }
 
     def toast(msg: str) -> None:
         state["toast"] = msg
         state["toast_ts"] = time.time()
 
-    def refresh_data(force: bool = False) -> None:
-        now = time.time()
-        if not force and now - state["last"] < interval:
-            return
-        state["last"] = now
-        state["snap"] = snapshot_fn(state["period"])
-        state["log"] = log_fn()
-        state["ctx"] = context_via_daemon()
-        state["stats"] = state["snap"].get("stats") if isinstance(state["snap"], dict) else None
-        # billed-truth aggregation (usage CSV) — cheap file read, once/interval
-        try:
-            state["money"] = money_today()
-        except Exception:  # noqa: BLE001 — money block must never break the TUI
-            state["money"] = None
-        # trend reads the db directly (like log_fn); cheap + daemon-independent
-        try:
-            from toolrecall.trend import coverage, daily_trend, miss_classes, savings_trend
+    wake = threading.Event()
+    stop = threading.Event()
 
-            state["trend"] = {
-                "days": daily_trend(7),
-                "mcp": daily_trend(7, "mcp_cache"),
-                "classes": miss_classes(min_reads=10),
-                "coverage": coverage(),
-                "savings": savings_trend(7),
-            }
-        except Exception:  # noqa: BLE001 — trend must never break the dashboard
-            state["trend"] = None
+    def refresher() -> None:
+        """Background data loader: the UI thread only draws and reads keys."""
+        while not stop.is_set():
+            forced, state["force"] = bool(state["force"]), False
+            try:
+                refresh_view_data(state, snapshot_fn, log_fn, interval, force=forced)
+            except Exception:  # noqa: BLE001 — a failed refresh must not kill the loader
+                state["last"] = time.time()
+            wake.wait(0.2)
+            wake.clear()
+
+    def request_refresh(force: bool = False) -> None:
+        state["last"] = 0.0
+        state["force"] = state["force"] or force
+        wake.set()
 
     def put(y: int, s: str, attr=0) -> int:
         max_y, max_x = scr.getmaxyx()
@@ -956,14 +1029,23 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
         elif view == "context":
             # ── VIEW 1: SAVED — the shared 24h summary (same lines as
             # `toolrecall status`; measured numbers only) ──
-            for _i, _line in enumerate(summary_for(snap)):
+            _have = state["snap"]
+            if _have is None or _have.get("period") != state["period"]:
+                # data for this window is still loading in the background
+                _have = {
+                    "period": state["period"],
+                    "stats": (_have or {}).get("stats"),
+                    "agents": [],
+                    "loading": True,
+                }
+            for _i, _line in enumerate(summary_for(_have)):
                 _attr = A_BOLD if (_line and not _line.startswith(" ")) else 0
                 if _i == 0:
                     _attr = A_BOLD if daemon_running() else A_MISS
                 y = put(y, " " + _line, _attr)
             # Blocked reads: security-gate refusals — also wire-verified
             # never-sent (content never reached the LLM).
-            blocked = blocked_reads_today()
+            blocked = state.get("blocked") or []
             if blocked:
                 n_blocked = sum(b["count"] for b in blocked)
                 y = put(y + 1, "", 0)  # section gap
@@ -1194,7 +1276,9 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
         elif view == "trend":
             t = state.get("trend")
             y = put(y, " daily savings trend (7d, from the usage log):", A_BOLD)
-            if not t:
+            if not t and not state["trend_ts"]:
+                y = put(y + 1, "  Loading … (first load takes a few seconds)", A_DIM)
+            elif not t:
                 y = put(y + 1, "  trend data unavailable (db unreadable?)", A_DIM)
             else:
                 # ── LLM savings (append-only usage CSV: real history) ──
@@ -1308,85 +1392,93 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
         put(max_y - 1, " " + msg, A_DIM)
         scr.refresh()
 
-    while True:
-        refresh_data()
-        draw()
-        try:
-            key = scr.getch()
-        except curses.error:
-            key = -1
-        if key == 27:
-            # ESC starts an escape sequence (arrow keys etc.). Peek: if no
-            # follow-up byte arrives within 40ms, treat lone ESC as quit.
-            scr.timeout(40)
+    loader = threading.Thread(target=refresher, name="top-refresh", daemon=True)
+    loader.start()
+    try:
+        while True:
+            draw()
+
             try:
-                k2 = scr.getch()
+                key = scr.getch()
             except curses.error:
-                k2 = -1
-            scr.nodelay(True)
-            if k2 == -1:
-                return 0  # lone ESC → quit
-            if k2 in (ord("["), ord("O")):
+                key = -1
+            if key == 27:
+                # ESC starts an escape sequence (arrow keys etc.). Peek: if no
+                # follow-up byte arrives within 40ms, treat lone ESC as quit.
+                scr.timeout(40)
                 try:
-                    k3 = scr.getch()  # final byte: A/B/C/D
+                    k2 = scr.getch()
                 except curses.error:
-                    k3 = -1
-                if k3 == ord("A"):
-                    key = curses.KEY_UP
-                elif k3 == ord("B"):
-                    key = curses.KEY_DOWN
-                elif k3 == ord("C"):
-                    key = curses.KEY_RIGHT
-                elif k3 == ord("D"):
-                    key = curses.KEY_LEFT
+                    k2 = -1
+                scr.nodelay(True)
+                if k2 == -1:
+                    return 0  # lone ESC → quit
+                if k2 in (ord("["), ord("O")):
+                    try:
+                        k3 = scr.getch()  # final byte: A/B/C/D
+                    except curses.error:
+                        k3 = -1
+                    if k3 == ord("A"):
+                        key = curses.KEY_UP
+                    elif k3 == ord("B"):
+                        key = curses.KEY_DOWN
+                    elif k3 == ord("C"):
+                        key = curses.KEY_RIGHT
+                    elif k3 == ord("D"):
+                        key = curses.KEY_LEFT
+                    else:
+                        key = -1
                 else:
                     key = -1
-            else:
-                key = -1
-        if key == ord("q"):
-            return 0
-        elif key in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
-            state["view"] = VIEW_NAMES[key - ord("1")]
-            state["sel"] = 0
-            state["scroll"] = 0
-        elif key == 9:  # tab
-            i = VIEW_NAMES.index(state["view"])
-            state["view"] = VIEW_NAMES[(i + 1) % len(VIEW_NAMES)]
-            state["sel"] = 0
-            state["scroll"] = 0
-        elif key in (curses.KEY_DOWN, ord("j")):
-            state["sel"] += 1
-            state["scroll"] += 1 if state["sel"] > state["scroll"] else 0
-        elif key in (curses.KEY_UP, ord("k")):
-            state["sel"] = max(0, state["sel"] - 1)
-            state["scroll"] = max(0, min(state["scroll"], state["sel"]))
-        elif key == curses.KEY_PPAGE:
-            state["scroll"] = max(0, state["scroll"] - 10)
-        elif key == curses.KEY_NPAGE:
-            state["scroll"] += 10
-        elif key == ord("p"):
-            state["period"] = periods.next_period(state["period"])
-            state["scroll"] = 0
-            toast("period: " + periods.PERIODS[state["period"]].label)
-            # Only the summary depends on the window; skip the full refresh (trend,
-            # money, log, context cost ~2 s) so the key feels immediate.
-            state["snap"] = snapshot_fn(state["period"])
-        elif key in (ord("r"), curses.KEY_REFRESH):
-            refresh_data(force=True)
-        elif key == ord("c") and state["view"] == "context":
-            ok, msg = action_set_checkpoint()
-            toast(("OK: " if ok else "ERR: ") + msg)
-        elif key in (10, 13, curses.KEY_ENTER) and state["view"] == "context":
-            ctx = state["ctx"] or {}
-            stale = ctx.get("stale", [])
-            if stale and 0 <= state["sel"] < len(stale):
-                path = stale[state["sel"]]["path"]
-                ok, msg = action_refresh_file(path)
+            if key == ord("q"):
+                return 0
+            elif key in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
+                state["view"] = VIEW_NAMES[key - ord("1")]
+                state["sel"] = 0
+                state["scroll"] = 0
+                request_refresh()  # load the new view's data in the background
+            elif key == 9:  # tab
+                i = VIEW_NAMES.index(state["view"])
+                state["view"] = VIEW_NAMES[(i + 1) % len(VIEW_NAMES)]
+                state["sel"] = 0
+                state["scroll"] = 0
+                request_refresh()
+            elif key in (curses.KEY_DOWN, ord("j")):
+                state["sel"] += 1
+                state["scroll"] += 1 if state["sel"] > state["scroll"] else 0
+            elif key in (curses.KEY_UP, ord("k")):
+                state["sel"] = max(0, state["sel"] - 1)
+                state["scroll"] = max(0, min(state["scroll"], state["sel"]))
+            elif key == curses.KEY_PPAGE:
+                state["scroll"] = max(0, state["scroll"] - 10)
+            elif key == curses.KEY_NPAGE:
+                state["scroll"] += 10
+            elif key == ord("p"):
+                state["period"] = periods.next_period(state["period"])
+                state["scroll"] = 0
+                toast("period: " + periods.PERIODS[state["period"]].label)
+                # The loader thread recomputes the summary; until it lands, the view
+                # shows "Loading ..." for the new window. The key itself is instant.
+                request_refresh()
+            elif key in (ord("r"), curses.KEY_REFRESH):
+                request_refresh(force=True)
+            elif key == ord("c") and state["view"] == "context":
+                ok, msg = action_set_checkpoint()
                 toast(("OK: " if ok else "ERR: ") + msg)
-                refresh_data(force=True)
-            else:
-                toast("no stale file selected")
-        time.sleep(min(0.3, max(0.05, interval / 4)))
+            elif key in (10, 13, curses.KEY_ENTER) and state["view"] == "context":
+                ctx = state["ctx"] or {}
+                stale = ctx.get("stale", [])
+                if stale and 0 <= state["sel"] < len(stale):
+                    path = stale[state["sel"]]["path"]
+                    ok, msg = action_refresh_file(path)
+                    toast(("OK: " if ok else "ERR: ") + msg)
+                    request_refresh(force=True)
+                else:
+                    toast("no stale file selected")
+            time.sleep(0.1)  # drawing is cheap now; keys are read ten times a second
+    finally:
+        stop.set()
+        wake.set()
 
 
 def main(argv: list | None = None) -> int:
@@ -1413,7 +1505,7 @@ def main(argv: list | None = None) -> int:
     log_fn = lambda: access_rows(db)  # noqa: E731
 
     if args.once or not sys.stdout.isatty():
-        snap = snapshot(chosen.key)
+        snap = snapshot_factory(db, chosen.key, block=True)
         snap["db"] = db
         print(render_plain(snap))
         return 0

@@ -663,7 +663,14 @@ Safer options:
 - **Options:** `--interval SECONDS` (default 2.0), `--db PATH` (cache.db
   override), `--once`, `--period day|week|month|total` (or `--week` etc.; the
   same windows as `status`). In the interactive view `p` cycles
-  24h → 7 days → 30 days → all history; the wider windows are cached for 15–60 s.
+  24h → 7 days → 30 days → all history.
+- **Responsiveness:** the screen is drawn and keys are read on one thread; a second
+  thread loads data, and only for the visible view (summary + context tracker;
+  cache counters + billed block; access log; trend, cached 30 s). The daemon is a
+  single process shared by every agent and can take ~0.5 s per request, so
+  nothing the UI waits on may call it. Week/month/total are computed in the
+  background and the last result stays on screen until the new one lands (the
+  first time, the view says "Loading …"). A key never waits for data.
 
 ## Key Source Files Referenced
 

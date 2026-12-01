@@ -112,8 +112,14 @@ def iter_usage_rows_tail(
         text = blob.decode("utf-8", "replace")
         if want < size:
             text = text.split("\n", 1)[-1]  # drop the partial leading line
-        reader = _csv.DictReader(text.splitlines(), fieldnames=USAGE_LOG_COLUMNS)
-        rows = [r for r in reader if (r.get("timestamp") or "").strip() not in ("", "timestamp")]
+        # csv.reader + zip: ~2x faster than DictReader on a 60k-row log, and the
+        # consumers only use ``.get`` (a short row simply lacks the trailing keys).
+        cols = USAGE_LOG_COLUMNS
+        rows = [
+            dict(zip(cols, rec))
+            for rec in _csv.reader(text.splitlines())
+            if rec and rec[0].strip() not in ("", "timestamp")
+        ]
         try:
             oldest = min(float(r["timestamp"]) for r in rows) if rows else cut
         except (TypeError, ValueError):
@@ -122,7 +128,12 @@ def iter_usage_rows_tail(
             return rows
         if want >= min(size, max_bytes):
             return rows  # window bigger than the cap: accept what we have
-        want = min(size, want * 2)
+        # Jump straight to the size the row density predicts instead of doubling
+        # (each doubling re-parsed everything: ~2x the work for a long window).
+        # Older rows may be sparser, so the loop still repeats if it falls short.
+        span = max(1.0, time.time() - oldest)
+        need = (time.time() - cut) / span
+        want = min(size, max_bytes, max(want * 2, int(want * need * 1.15)))
 
 
 def _list_price_savings(
@@ -182,6 +193,27 @@ def _list_price_savings(
     return (total if priced else None), priced
 
 
+def read_decisions(path: str | os.PathLike | None = None) -> list[dict]:
+    """Parse ``working_set_decisions.jsonl`` once (bad lines skipped, ``[]`` if unreadable).
+
+    A summary over many agents calls :func:`anthropic_lane` once per agent and
+    provider; they all share this list instead of each re-parsing the file.
+    """
+    out: list[dict] = []
+    try:
+        with open(path or default_decisions_path(), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    o = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(o, dict):
+                    out.append(o)
+    except OSError:
+        pass
+    return out
+
+
 def anthropic_lane(
     days: float = 1.0,
     *,
@@ -192,6 +224,7 @@ def anthropic_lane(
     hosts: tuple[str, ...] = ANTHROPIC_HOSTS,
     provider: str = "anthropic",
     rows: list[dict] | None = None,
+    decisions: list[dict] | None = None,
 ) -> dict:
     """Tokens actually sent to Anthropic vs tokens ToolRecall kept off the wire.
 
@@ -226,7 +259,8 @@ def anthropic_lane(
     same accounting to one agent on one provider — the defaults keep the original
     all-agents Anthropic lane. ``provider`` is the tag the wave decisions carry
     (see ``PROVIDER_OF_HOST``). ``rows`` lets a caller that already parsed the
-    usage log (one pass for many agents) skip re-reading it.
+    usage log (one pass for many agents) skip re-reading it; ``decisions`` does the
+    same for the working-set decision log (see :func:`read_decisions`).
     """
     usage_csv = usage_csv or default_usage_csv()
     decisions_path = decisions_path or default_decisions_path()
@@ -336,45 +370,37 @@ def anthropic_lane(
         pass
     wave_recs: list[dict] = []
     meas: list[dict] = []
-    try:
-        with open(decisions_path, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    o = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if o.get("type") == "wave_measured":
-                    meas.append(o)
-                    continue
-                if not o.get("allowed"):
-                    continue
-                if (o.get("provider") or "") != provider:
-                    continue
-                if agent is not None and agent_key(o.get("agent")) != agent:
-                    continue
-                saved = int(o.get("saved_tokens") or 0)
-                ts = float(o.get("ts") or 0)
-                in_window = ts >= cut
-                # Headroom is per SESSION, not per window: an early wave keeps the
-                # later prompt small even after the wave itself ages out of the
-                # 24h window, so count every wave belonging to a session still
-                # active in this window. Without this the headline shrinks as the
-                # window rolls, which is a measurement artifact, not physics.
-                if in_window or (o.get("session") or "") in out["sessions"]:
-                    wave_recs.append(
-                        {
-                            "ts": ts,
-                            "saved": saved,
-                            "window": in_window,
-                            "measured": 0,
-                            "session": (o.get("session") or ""),
-                            "saved_tail": int(o.get("tail_tokens") or 0),
-                            "tail": 0,
-                            "model": (o.get("model") or ""),
-                        }
-                    )
-    except OSError:
-        pass
+    for o in decisions if decisions is not None else read_decisions(decisions_path):
+        if o.get("type") == "wave_measured":
+            meas.append(o)
+            continue
+        if not o.get("allowed"):
+            continue
+        if (o.get("provider") or "") != provider:
+            continue
+        if agent is not None and agent_key(o.get("agent")) != agent:
+            continue
+        saved = int(o.get("saved_tokens") or 0)
+        ts = float(o.get("ts") or 0)
+        in_window = ts >= cut
+        # Headroom is per SESSION, not per window: an early wave keeps the
+        # later prompt small even after the wave itself ages out of the
+        # 24h window, so count every wave belonging to a session still
+        # active in this window. Without this the headline shrinks as the
+        # window rolls, which is a measurement artifact, not physics.
+        if in_window or (o.get("session") or "") in out["sessions"]:
+            wave_recs.append(
+                {
+                    "ts": ts,
+                    "saved": saved,
+                    "window": in_window,
+                    "measured": 0,
+                    "session": (o.get("session") or ""),
+                    "saved_tail": int(o.get("tail_tokens") or 0),
+                    "tail": 0,
+                    "model": (o.get("model") or ""),
+                }
+            )
 
     # ── measured drops ────────────────────────────────────────────────────
     # The decision log's saved_tokens is chars/4 (working_set.estimate_tokens),

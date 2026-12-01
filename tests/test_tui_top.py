@@ -47,7 +47,9 @@ def seeded_db(tmp_path, monkeypatch):
     monkeypatch.setattr(tui_top, "DEFAULT_PATH", str(tmp_path / "no-sock.sock"))
     # Dashboard tests must not read the prod usage logs or cache.db; tests that
     # need agent activity re-patch this with fixture entries.
-    monkeypatch.setattr(tui_top, "agents_snapshot", lambda db, period="day": ([], None))
+    monkeypatch.setattr(
+        tui_top, "agents_snapshot", lambda db, period="day", block=False: ([], None)
+    )
     return db
 
 
@@ -259,7 +261,9 @@ def _prov(**over):
 
 def _agents(monkeypatch, *entries):
     monkeypatch.setattr(
-        tui_top, "agents_snapshot", lambda db, period="day": ([dict(e) for e in entries], None)
+        tui_top,
+        "agents_snapshot",
+        lambda db, period="day", block=False: ([dict(e) for e in entries], None),
     )
 
 
@@ -361,7 +365,7 @@ def test_agents_snapshot_never_raises(seeded_db, monkeypatch):
 def test_period_flows_into_the_summary_and_snapshot(seeded_db, monkeypatch):
     seen = {}
 
-    def fake(db, period="day"):
+    def fake(db, period="day", block=False):
         seen["period"] = period
         return [{"agent": "codex", "providers": [_prov()], "reads": None}], 1_784_469_056.0
 
@@ -375,7 +379,7 @@ def test_period_flows_into_the_summary_and_snapshot(seeded_db, monkeypatch):
 def test_main_once_accepts_period_flags(seeded_db, monkeypatch, capsys):
     got = []
 
-    def fake_snapshot(db, period="day"):
+    def fake_snapshot(db, period="day", block=False):
         got.append(period)
         return {"stats": {}, "agents": [], "period": period, "since": None}
 
@@ -393,7 +397,17 @@ def test_main_once_accepts_period_flags(seeded_db, monkeypatch, capsys):
         tui_top.main(["--once", "--db", seeded_db, "--period", "fortnight"])
 
 
-def test_wider_windows_are_cached_but_the_day_view_is_not(seeded_db, monkeypatch):
+def _join_agent_threads():
+    for t in list(tui_top._agents_threads.values()):
+        t.join(5)
+
+
+def _fresh_cache(monkeypatch):
+    monkeypatch.setattr(tui_top, "_agents_cache", {})
+    monkeypatch.setattr(tui_top, "_agents_threads", {})
+
+
+def test_day_view_is_inline_and_always_fresh(seeded_db, monkeypatch):
     from toolrecall.telemetry import agent_activity
 
     calls = []
@@ -401,13 +415,199 @@ def test_wider_windows_are_cached_but_the_day_view_is_not(seeded_db, monkeypatch
     def fake_collect(days, **kw):
         calls.append(days)
         kw["info"]["since"] = 1.0
-        return []
+        return [{"agent": "a", "providers": [], "reads": None}]
 
     monkeypatch.setattr(agent_activity, "collect", fake_collect)
-    monkeypatch.setattr(tui_top, "_agents_cache", {})
+    _fresh_cache(monkeypatch)
     for _ in range(3):
-        _REAL_AGENTS_SNAPSHOT(seeded_db, "week")
-    assert calls == [7.0]  # cached within the TTL
-    for _ in range(3):
-        _REAL_AGENTS_SNAPSHOT(seeded_db, "day")
-    assert calls == [7.0, 1.0, 1.0, 1.0]  # the cheap 24h view is always fresh
+        agents, _since = _REAL_AGENTS_SNAPSHOT(seeded_db, "day")
+    assert calls == [1.0, 1.0, 1.0] and agents[0]["agent"] == "a"
+    assert not tui_top._agents_threads  # no background work for the cheap window
+
+
+def test_wider_windows_compute_in_the_background_and_never_block(seeded_db, monkeypatch):
+    import threading
+
+    from toolrecall.telemetry import agent_activity
+
+    gate = threading.Event()
+    calls = []
+
+    def slow_collect(days, **kw):
+        calls.append(days)
+        gate.wait(5)
+        kw["info"]["since"] = 1.0
+        return [{"agent": "codex", "providers": [], "reads": None}]
+
+    monkeypatch.setattr(agent_activity, "collect", slow_collect)
+    _fresh_cache(monkeypatch)
+    t0 = time.time()
+    # first call returns at once with nothing, and says it is loading
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db, "week") == ([], None)
+    assert time.time() - t0 < 1.0
+    assert tui_top.agents_loading("week") is True
+    snap = tui_top.snapshot_factory(seeded_db, "week")
+    assert snap["agents"] == [] and snap["loading"] is True
+    assert "Loading last 7 days" in tui_top.render_plain(snap)
+    # repeated calls while it runs do not start more work
+    _REAL_AGENTS_SNAPSHOT(seeded_db, "week")
+    gate.set()
+    _join_agent_threads()
+    assert calls == [7.0]
+    # now the result is served from the cache (within the TTL: no recompute)
+    agents, since = _REAL_AGENTS_SNAPSHOT(seeded_db, "week")
+    assert agents[0]["agent"] == "codex" and since == 1.0
+    assert tui_top.agents_loading("week") is False
+    assert calls == [7.0]
+
+
+def test_stale_window_is_served_while_it_refreshes(seeded_db, monkeypatch):
+    from toolrecall.telemetry import agent_activity
+
+    results = iter([["old"], ["new"]])
+
+    def fake_collect(days, **kw):
+        kw["info"]["since"] = 2.0
+        return next(results)
+
+    monkeypatch.setattr(agent_activity, "collect", fake_collect)
+    _fresh_cache(monkeypatch)
+    _REAL_AGENTS_SNAPSHOT(seeded_db, "month")
+    _join_agent_threads()
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db, "month")[0] == ["old"]
+    # age the entry past the TTL: the stale value is returned immediately
+    ts, val = tui_top._agents_cache["month"]
+    tui_top._agents_cache["month"] = (ts - 10_000, val)
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db, "month")[0] == ["old"]
+    _join_agent_threads()
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db, "month")[0] == ["new"]
+
+
+def test_block_true_computes_inline_for_once_mode(seeded_db, monkeypatch):
+    from toolrecall.telemetry import agent_activity
+
+    def fake_collect(days, **kw):
+        kw["info"]["since"] = 3.0
+        return [{"agent": "x", "providers": [], "reads": None}]
+
+    monkeypatch.setattr(agent_activity, "collect", fake_collect)
+    _fresh_cache(monkeypatch)
+    agents, since = _REAL_AGENTS_SNAPSHOT(seeded_db, "total", block=True)
+    assert agents[0]["agent"] == "x" and since == 3.0
+    assert not tui_top._agents_threads
+    assert tui_top.snapshot_factory(seeded_db, "total", block=True)["loading"] is False
+
+
+def test_a_failing_background_collect_is_not_fatal(seeded_db, monkeypatch):
+    from toolrecall.telemetry import agent_activity
+
+    def boom(days, **kw):
+        raise RuntimeError("log unreadable")
+
+    monkeypatch.setattr(agent_activity, "collect", boom)
+    _fresh_cache(monkeypatch)
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db, "week") == ([], None)
+    _join_agent_threads()
+    assert _REAL_AGENTS_SNAPSHOT(seeded_db, "week") == ([], None)
+    assert tui_top.agents_loading("week") is False
+
+
+# ─── Lazy per-view refresh ────────────────────────────────────
+
+
+def _state(view="context", **over):
+    st = {
+        "view": view,
+        "period": "day",
+        "last": 0.0,
+        "trend_ts": 0.0,
+        "snap": None,
+        "stats": None,
+        "ctx": None,
+        "log": [],
+        "trend": None,
+    }
+    st.update(over)
+    return st
+
+
+@pytest.fixture
+def probes(monkeypatch):
+    """Count which data sources a refresh touches (nothing real is read)."""
+    hits = {"snap": 0, "log": 0, "ctx": 0, "money": 0, "trend": 0}
+    monkeypatch.setattr(
+        tui_top, "context_via_daemon", lambda: hits.__setitem__("ctx", hits["ctx"] + 1)
+    )
+    monkeypatch.setattr(
+        tui_top, "money_today", lambda usage_csv=None: hits.__setitem__("money", hits["money"] + 1)
+    )
+    import toolrecall.trend as trend
+
+    def _t(*a, **k):
+        hits["trend"] += 1
+        return []
+
+    for name in ("daily_trend", "miss_classes", "coverage", "savings_trend"):
+        monkeypatch.setattr(trend, name, _t)
+
+    def snap(period):
+        hits["snap"] += 1
+        return {"stats": {"file_cache": {}}, "period": period}
+
+    def log():
+        hits["log"] += 1
+        return []
+
+    return hits, snap, log
+
+
+def test_each_view_loads_only_its_own_data(probes):
+    hits, snap, log = probes
+    for view, want in (
+        ("context", {"snap": 1, "ctx": 1}),
+        ("stats", {"snap": 1, "money": 1}),
+        ("log", {"log": 1}),
+        ("help", {}),
+    ):
+        for k in hits:
+            hits[k] = 0
+        tui_top.refresh_view_data(_state(view), snap, log, 2.0)
+        assert {k: v for k, v in hits.items() if v} == want, view
+
+
+def test_trend_is_cached_and_only_loaded_in_its_view(probes):
+    hits, snap, log = probes
+    st = _state("trend")
+    tui_top.refresh_view_data(st, snap, log, 2.0)
+    first = hits["trend"]
+    assert first > 0 and hits["snap"] == 0 and hits["log"] == 0
+    st["last"] = 0.0  # next pass is due, but the trend data is still fresh
+    tui_top.refresh_view_data(st, snap, log, 2.0)
+    assert hits["trend"] == first
+    st["trend_ts"] -= tui_top.TREND_TTL + 1
+    st["last"] = 0.0
+    tui_top.refresh_view_data(st, snap, log, 2.0)
+    assert hits["trend"] == 2 * first
+    st["last"] = 0.0
+    tui_top.refresh_view_data(st, snap, log, 2.0, force=True)  # `r` always reloads
+    assert hits["trend"] == 3 * first
+
+
+def test_refresh_is_throttled_from_the_end_of_the_work(probes):
+    hits, snap, log = probes
+    st = _state("log")
+    tui_top.refresh_view_data(st, snap, log, 2.0)
+    assert hits["log"] == 1 and st["last"] > 0
+    tui_top.refresh_view_data(st, snap, log, 2.0)  # too soon
+    assert hits["log"] == 1
+    st["last"] = 0.0  # what a view switch does
+    tui_top.refresh_view_data(st, snap, log, 2.0)
+    assert hits["log"] == 2
+
+
+def test_refresh_passes_the_current_period(probes):
+    hits, snap, log = probes
+    seen = []
+    st = _state("context", period="month")
+    tui_top.refresh_view_data(st, lambda p: seen.append(p) or {"stats": {}}, log, 2.0)
+    assert seen == ["month"]
