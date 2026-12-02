@@ -123,14 +123,16 @@ sync:
 #   lock:      pytest is single-threaded, so two gate runs in two checkouts do
 #              not go twice as fast; they share 2 vCPUs and each stretches
 #              (same 264-test slice: 106 s at load ~7 vs 34-41 s at load ~5).
-#              One box-wide lock covers runs the merge flock never saw.
+#              tests/conftest.py takes a machine-wide flock for every pytest
+#              run, so hand-runs and other checkouts queue too — a queued gate
+#              prints the holder's pid, checkout and age on stderr.
 #   tmpfs:     per-test DBs, sockets and file trees land on the network-backed
 #              cloud disk otherwise (~20% slower, and the flaky end of it:
 #              disk 36-55 s vs tmpfs 34-39 s on the same slice).
 #   basetemp:  short path — deep /tmp/pytest-of-*/popen-gw0 dirs exceed the
 #              108-byte AF_UNIX limit as soon as -n is used.
 #   examples:  Hypothesis authored counts by default, a quarter in the gate.
-GATE_LOCK_CMD         := scripts/with-gate-lock.sh
+GATE_LOCK_FILE        ?= $(if $(TOOLRECALL_GATE_LOCK),$(TOOLRECALL_GATE_LOCK),/tmp/toolrecall-gate.lock)
 TEST_TMPDIR           ?= $(shell scripts/test-scratch-dir.sh)
 TEST_BASETEMP         ?= $(TEST_TMPDIR)/trpt
 HYPOTHESIS_SCALE      ?= 1
@@ -139,10 +141,12 @@ GATE_HYPOTHESIS_SCALE ?= 0.25
 TEST_ENV     = env TMPDIR=$(TEST_TMPDIR) TOOLRECALL_HYPOTHESIS_SCALE=$(HYPOTHESIS_SCALE)
 GATE_ENV     = env TMPDIR=$(TEST_TMPDIR) TOOLRECALL_HYPOTHESIS_SCALE=$(GATE_HYPOTHESIS_SCALE)
 GATE_SCRATCH = --basetemp=$(TEST_BASETEMP)
+# Ad-hoc runs are not gates: they must not queue behind a 20-minute one.
+ADHOC_ENV    = env TOOLRECALL_NO_GATE_LOCK=1 TMPDIR=$(TEST_TMPDIR) TOOLRECALL_HYPOTHESIS_SCALE=$(HYPOTHESIS_SCALE)
 
 .PHONY: test
 test: test-dedup
-	$(GATE_LOCK_CMD) $(TEST_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short --no-header $(GATE_SCRATCH)
+	$(TEST_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short --no-header $(GATE_SCRATCH)
 
 # Selection mirrors the release gate (scripts/release.sh stage 6). Single
 # source of truth for what ships — used by both `make validate` and the release.
@@ -152,35 +156,39 @@ test: test-dedup
 # see commit 48d0ea1). Zero-deps: CPython stdlib faulthandler, no pytest-timeout.
 XDIST_FLAGS ?=
 
+.PHONY: gate-status
+gate-status:
+	@$(PY_RUN) scripts/gate-status.py
+
 .PHONY: test-unit
 test-unit:
-	@echo "gate: scratch=$(TEST_TMPDIR) hypothesis x$(GATE_HYPOTHESIS_SCALE) serialized=$(GATE_LOCK_CMD)"
-	$(GATE_LOCK_CMD) $(GATE_ENV) $(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) $(GATE_SCRATCH) -k "not e2e and not adk"
+	@echo "gate: scratch=$(TEST_TMPDIR) hypothesis x$(GATE_HYPOTHESIS_SCALE) lock=$(GATE_LOCK_FILE)"
+	$(GATE_ENV) $(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) $(GATE_SCRATCH) -k "not e2e and not adk"
 
 # Same selection, full Hypothesis budgets: the nightly / pre-release run.
 .PHONY: test-unit-full
 test-unit-full:
-	$(GATE_LOCK_CMD) $(TEST_ENV) $(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) $(GATE_SCRATCH) -k "not e2e and not adk"
+	$(TEST_ENV) $(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) $(GATE_SCRATCH) -k "not e2e and not adk"
 
 .PHONY: test-unit-fast
 test-unit-fast:
-	@echo "gate: scratch=$(TEST_TMPDIR) hypothesis x$(GATE_HYPOTHESIS_SCALE) serialized=$(GATE_LOCK_CMD)"
-	$(GATE_LOCK_CMD) $(GATE_ENV) $(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) $(GATE_SCRATCH) -k "not e2e and not adk and not slow"
+	@echo "gate: scratch=$(TEST_TMPDIR) hypothesis x$(GATE_HYPOTHESIS_SCALE) lock=$(GATE_LOCK_FILE)"
+	$(GATE_ENV) $(PY_RUN) -m pytest tests/ -q --tb=short --capture=sys -o faulthandler_timeout=120 $(XDIST_FLAGS) $(GATE_SCRATCH) -k "not e2e and not adk and not slow"
 
 .PHONY: test-fast
 test-fast: test-dedup
-	$(GATE_LOCK_CMD) $(GATE_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short --no-header $(GATE_SCRATCH) -k "not e2e"
+	$(GATE_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short --no-header $(GATE_SCRATCH) -k "not e2e"
 
 .PHONY: test-e2e
 test-e2e:
-	$(GATE_LOCK_CMD) $(TEST_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short --no-header $(GATE_SCRATCH) -k "e2e"
+	$(TEST_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short --no-header $(GATE_SCRATCH) -k "e2e"
 
 # Ad-hoc targets stay unlocked and keep pytest's own basetemp: a single file
 # must never block behind a 20-minute gate, and must never share (and get
 # wiped by) the gate's basetemp.
 .PHONY: test-file
 test-file:
-	$(TEST_ENV) $(PY_RUN) -m pytest $(FILE) -v --tb=short
+	$(ADHOC_ENV) $(PY_RUN) -m pytest $(FILE) -v --tb=short
 
 .PHONY: test-dedup
 test-dedup:
@@ -188,7 +196,7 @@ test-dedup:
 
 .PHONY: test-kw
 test-kw:
-	$(TEST_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short -k "$(KW)"
+	$(ADHOC_ENV) $(PY_RUN) -m pytest tests/ -v --tb=short -k "$(KW)"
 
 # ─── Lint & Format ────────────────────────────────────────────
 

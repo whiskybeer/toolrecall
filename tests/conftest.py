@@ -176,6 +176,36 @@ def pytest_configure(config):
         "markers",
         "allow_prod_paths: test deliberately references production paths/ports",
     )
+    _acquire_gate_lock(config)
+
+
+def _acquire_gate_lock(config):
+    """Hold the machine-wide gate lock for the whole run (see tests/gate_lock.py).
+
+    Two gates on one box do not go twice as fast — they share the cores and both
+    stretch (measured: 106 s vs 34-41 s for the same slice at load ~7 vs ~5). The
+    lock lives here rather than in the Makefile so a hand-run pytest, another
+    checkout and an agent session all queue behind the same lock file. A running
+    gate is announced on stderr with pid, checkout and age, and the wait is
+    bounded by TOOLRECALL_GATE_LOCK_WAIT.
+    """
+    try:
+        import gate_lock
+    except Exception as exc:  # the lock must never be able to fail a test run
+        sys.stderr.write(f"gate-lock: unavailable ({exc}) — running UNLOCKED\n")
+        return
+    lock = gate_lock.GateLock()
+    try:
+        lock.acquire()
+    except gate_lock.GateLockTimeout as exc:
+        raise pytest.UsageError(f"gate-lock: {exc}") from None
+    config._toolrecall_gate_lock = lock
+
+
+def pytest_unconfigure(config):
+    lock = getattr(config, "_toolrecall_gate_lock", None)
+    if lock is not None:
+        lock.release()
 
 
 _LIVE_LLM_MARKERS = ("adk_llm", "live_llm")

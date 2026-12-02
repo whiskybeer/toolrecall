@@ -68,16 +68,43 @@ wired into the Makefile:
 
 | Lever | What it does | Measured on a 264-test slice |
 |---|---|---|
-| `scripts/with-gate-lock.sh` | one box-wide `flock` around every suite target | 106 s at load ~7 vs 34–41 s at load ~5 |
+| one gate at a time (`tests/gate_lock.py`, taken from `tests/conftest.py`) | machine-wide `flock`; a second gate queues and prints who holds it | 106 s at load ~7 vs 34–41 s at load ~5 |
 | tmpfs scratch (`scripts/test-scratch-dir.sh`) | per-test DBs, sockets and file trees on `/dev/shm` instead of the network-backed cloud disk | 40.7 s → 34.1 s median; the 36–55 s spread collapses to 34–39 s |
 | `--basetemp=<tmpfs>/trpt` | short base path for the run | deep `/tmp/pytest-of-*/popen-gw0` paths exceed the 108-byte `AF_UNIX` limit as soon as `-n` is used |
 | Hypothesis budget | gate runs at 0.25× the authored `max_examples` | `test_keys.py` + `test_properties.py`, interleaved A/B, 2 rounds: median 206 s → 89 s (per-round ratios 2.0× and 2.5×) |
 
 Gate targets (`test`, `test-unit`, `test-unit-fast`, `test-fast`, `test-e2e`)
-take the lock, the tmpfs scratch dir and the short basetemp. Ad-hoc targets
-(`test-file`, `test-kw`) deliberately take neither: a single file must not block
-behind a 20-minute gate, and must never share the gate's basetemp — pytest
-wipes its basetemp at session start.
+take the tmpfs scratch dir and the short basetemp. Ad-hoc targets (`test-file`,
+`test-kw`) keep pytest's own basetemp and set `TOOLRECALL_NO_GATE_LOCK=1`: a
+single file must not queue behind a 20-minute gate, and must never share the
+gate's basetemp — pytest wipes its basetemp at session start.
+
+### One gate at a time
+
+The lock lives in `tests/conftest.py`, not in the Makefile, so it covers **every**
+pytest run on the machine: `make test-unit`, a hand-run `pytest tests/`, another
+checkout, an agent session. A second gate waits and says so:
+
+```
+gate-lock: ANOTHER GATE IS RUNNING — waiting for it to finish
+  holder: pid 3350177 in /home/hermes/toolrecall, running 56s
+  command: .venv/bin/python -m pytest tests/ -q ... -k "not e2e and not adk"
+  lock: /tmp/toolrecall-gate.lock
+  waiting: 0s of 7200s (TOOLRECALL_GATE_LOCK_WAIT to change, TOOLRECALL_NO_GATE_LOCK=1 to skip)
+```
+
+When the holder finishes, the queued run announces `previous gate finished after
+Ns — starting` and proceeds. Ask any time:
+
+```bash
+make gate-status     # gate: idle ... | gate: RUNNING + holder pid/checkout/age/command
+```
+
+It is an `flock`, not a PID file: `kill -9` or a crash releases the lock in the
+kernel, so the machine never wedges on a stale lock (verified: freed within
+0.00 s of `SIGKILL`, next gate acquired immediately). The holder's pid, checkout,
+age and command live in the lock file purely as metadata for the warning and for
+`gate-status`.
 
 Overrides:
 
@@ -86,12 +113,14 @@ TEST_TMPDIR=/tmp make test-unit                       # scratch back on disk
 HYPOTHESIS_SCALE=1 make test-unit                     # full Hypothesis budgets
 make test-unit-full                                   # same, as a named target
 TOOLRECALL_GATE_LOCK=/tmp/other.lock make test-unit   # different lock file
-TOOLRECALL_GATE_LOCK_WAIT=60 make test-unit           # stop waiting after 60 s
+TOOLRECALL_GATE_LOCK_WAIT=900 make test-unit          # give up after 15 min
+TOOLRECALL_GATE_LOCK_WAIT=0 pytest tests/             # never queue, fail fast
+TOOLRECALL_NO_GATE_LOCK=1 pytest tests/test_foo.py    # ad-hoc: skip the lock
 ```
 
 `make test-unit-full` runs the gate selection with the authored example counts —
 use it nightly or before a release. The gate echoes its scratch dir, its example
-multiplier and its lock script, so a quarter budget is never silent. Lower
+multiplier and its lock file, so a quarter budget is never silent. Lower
 budgets still catch regressions, but a property failure that only appears at full
 `max_examples` is a real signal: reproduce it with `HYPOTHESIS_SCALE=1` before
 concluding a red gate is flaky.
@@ -101,10 +130,11 @@ against one that passed. Hypothesis spends its budget shrinking a counterexample
 so a red run looks far slower than the same run green (193 s red vs 80 s green on
 the same two files). Interleave the arms and compare medians of green runs.
 
-**The lock only covers Makefile runs.** `python -m pytest tests/` by hand, or a
-gate in another checkout of this machine, takes no lock. Check
-`pgrep -af pytest` before starting a full run; the wall time stretches by
-roughly the load already present.
+**Nested runs inherit the lock.** The holder exports
+`TOOLRECALL_GATE_LOCK_HELD=<pid>` and opens the lock fd `O_CLOEXEC`, so a pytest
+started from inside a locked gate (a test spawning one, a nested harness) skips
+the check instead of deadlocking against its own parent. Do not set that variable
+by hand — it is how a gate tells its own children apart from a stranger's gate.
 
 **tmpfs scratch interacts with the shim exclude list.** `/dev/shm` sits under
 `/dev/`, one of the shim's default `exclude_prefixes`, so a test that derives a

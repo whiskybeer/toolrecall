@@ -38,6 +38,7 @@ def _non_python_vars() -> set[str]:
         ROOT / "Dockerfile",
         ROOT / "docker-compose.yml",
         ROOT / "tests" / "conftest.py",  # test-suite switches, documented in TESTING.md
+        ROOT / "tests" / "gate_lock.py",  # ditto — the gate lock's switches
     ]
     return set(_TOKEN.findall(_read(files)))
 
