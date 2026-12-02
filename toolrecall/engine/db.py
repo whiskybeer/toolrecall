@@ -16,6 +16,8 @@ from toolrecall import _db as _db_mod
 from toolrecall._db import (  # noqa: F401 — re-exported via toolrecall.engine.db
     _hash as _hash,
     _is_sensitive_path as _is_sensitive_path,
+    db_lock_stats as db_lock_stats,
+    reset_db_lock_stats as reset_db_lock_stats,
 )
 from toolrecall.config import load_config
 
@@ -436,6 +438,33 @@ CREATE TABLE IF NOT EXISTS agent_cache_stats (
     PRIMARY KEY (agent_id, category)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_stats_agent ON agent_cache_stats(agent_id);
+CREATE TABLE IF NOT EXISTS security_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    rule TEXT NOT NULL,
+    action TEXT NOT NULL DEFAULT 'block',
+    agent_id TEXT DEFAULT '',
+    surface TEXT DEFAULT '',
+    target TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_security_events_ts ON security_events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_security_events_rule ON security_events(rule);
+CREATE TABLE IF NOT EXISTS mcp_server_metrics (
+    server TEXT NOT NULL,
+    tool TEXT NOT NULL DEFAULT '',
+    calls INTEGER NOT NULL DEFAULT 0,
+    errors INTEGER NOT NULL DEFAULT 0,
+    timeouts INTEGER NOT NULL DEFAULT 0,
+    cold_starts INTEGER NOT NULL DEFAULT 0,
+    warm_reuses INTEGER NOT NULL DEFAULT 0,
+    restarts INTEGER NOT NULL DEFAULT 0,
+    start_errors INTEGER NOT NULL DEFAULT 0,
+    total_ms REAL NOT NULL DEFAULT 0,
+    max_ms REAL NOT NULL DEFAULT 0,
+    total_start_ms REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (server, tool)
+);
 """
 
 _init()  # Initialize DB on import using SCHEMA

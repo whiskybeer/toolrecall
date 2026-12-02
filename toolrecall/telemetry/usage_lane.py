@@ -31,7 +31,8 @@ USAGE_LOG_HEADER = (
     "timestamp,cache_status,target_host,target_path,request_hash,"
     "prompt_tokens,completion_tokens,cache_read_tokens,cache_write_tokens,cost_usd,"
     "dedup_tokens,cache_discount_usd,prefix_hash,cache_bust_tokens,"
-    "agent_id,model,session\n"
+    "agent_id,model,session,"
+    "duration_ms,upstream_ms,ttft_ms,overhead_ms,status_code,retries\n"
 )
 USAGE_LOG_COLUMNS = USAGE_LOG_HEADER.rstrip("\n").split(",")
 

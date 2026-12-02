@@ -38,6 +38,7 @@ from toolrecall.caching.work_ledger import (
     work_store as _work_store,
 )
 from toolrecall.engine.gc import invalidate_all
+from toolrecall.telemetry.local_metrics import cache_internals_snapshot
 from toolrecall.telemetry.stats import record_stub_decline as _record_stub_decline
 from toolrecall.telemetry.stats import (
     _record as _cache_record,
@@ -272,6 +273,9 @@ class CacheHandlersMixin:
     def _handle_status(self, req: dict) -> dict:
         stats = get_stats()
         return {"result": stats}
+
+    def _handle_cache_internals(self, req: dict) -> dict:
+        return {"result": cache_internals_snapshot()}
 
     def _handle_dedup_tokens(self, req: dict) -> dict:
         """Count MEASURED not-sent tokens from bridge dedup stubs.

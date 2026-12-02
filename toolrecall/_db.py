@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import hashlib
+import time
 import warnings
 from threading import RLock
 from contextlib import contextmanager
@@ -274,6 +275,10 @@ def _open_db(cfg):
 # ─── Singleton SQLite Connection (thread-safe, context-managed) ────
 
 _db_lock = RLock()
+_db_lock_acquires: int = 0
+_db_lock_contended: int = 0
+_db_lock_wait_total_ms: float = 0.0
+_db_lock_wait_max_ms: float = 0.0
 _db_real: sqlite3.Connection | None = None
 _db_refcount: int = 0  # Reentrancy counter: commit only at outermost exit
 _db_path_cached: str | None = None  # Track DB path to detect env var changes
@@ -283,6 +288,27 @@ _last_env_db: str | None = (
 # the first _db() call doesn't count the import-time env as a "change"
 # (that would rebuild the config and discard test-time cfg mutations like
 # IsolatedDB/_point_db — the 2026-09-13 TestFailSoft breakage).
+
+
+def db_lock_stats() -> dict:
+    """Return SQLite singleton lock acquisition and contention counters."""
+    with _db_lock:
+        return {
+            "acquires": int(_db_lock_acquires),
+            "contended": int(_db_lock_contended),
+            "total_wait_ms": round(_db_lock_wait_total_ms, 2),
+            "max_wait_ms": round(_db_lock_wait_max_ms, 2),
+        }
+
+
+def reset_db_lock_stats() -> None:
+    """Zero SQLite singleton lock acquisition and contention counters."""
+    global _db_lock_acquires, _db_lock_contended, _db_lock_wait_total_ms, _db_lock_wait_max_ms
+    with _db_lock:
+        _db_lock_acquires = 0
+        _db_lock_contended = 0
+        _db_lock_wait_total_ms = 0.0
+        _db_lock_wait_max_ms = 0.0
 
 
 @contextmanager
@@ -312,9 +338,18 @@ def _db():
     On exception: rollback + release (no lock leak).
     """
     global _db_real, _db_refcount, _db_path_cached, _last_env_db, _cached_config
+    global _db_lock_acquires, _db_lock_contended, _db_lock_wait_total_ms, _db_lock_wait_max_ms
+    t0 = time.perf_counter()
     _db_lock.acquire()
+    wait_ms = (time.perf_counter() - t0) * 1000.0
     _should_commit = False  # Initialize before try — always in scope
     try:
+        if _db_refcount == 0:
+            _db_lock_acquires += 1
+            if wait_ms >= 1.0:
+                _db_lock_contended += 1
+                _db_lock_wait_total_ms += wait_ms
+                _db_lock_wait_max_ms = max(_db_lock_wait_max_ms, wait_ms)
         cfg = _get_cached_config()
         db_path = _active_db_path(cfg)
         # Env-var change detection (2026-09-13, tr-mcp-keys wipe forensics):
@@ -621,6 +656,42 @@ def _init(schema: str = ""):
             # Migration: add agent_id and source columns to access_log (nullable, backward compat)
             _add_column(conn, "access_log", "agent_id TEXT DEFAULT NULL")
             _add_column(conn, "access_log", "source TEXT DEFAULT NULL")
+            # Migration: security_events & mcp_server_metrics tables (local operational metrics)
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS security_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    rule TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT 'block',
+                    agent_id TEXT DEFAULT '',
+                    surface TEXT DEFAULT '',
+                    target TEXT DEFAULT ''
+                )"""
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_security_events_ts ON security_events(ts DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_security_events_rule ON security_events(rule)"
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS mcp_server_metrics (
+                    server TEXT NOT NULL,
+                    tool TEXT NOT NULL DEFAULT '',
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    timeouts INTEGER NOT NULL DEFAULT 0,
+                    cold_starts INTEGER NOT NULL DEFAULT 0,
+                    warm_reuses INTEGER NOT NULL DEFAULT 0,
+                    restarts INTEGER NOT NULL DEFAULT 0,
+                    start_errors INTEGER NOT NULL DEFAULT 0,
+                    total_ms REAL NOT NULL DEFAULT 0,
+                    max_ms REAL NOT NULL DEFAULT 0,
+                    total_start_ms REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (server, tool)
+                )"""
+            )
             conn.commit()
         finally:
             conn.execute(f"PRAGMA synchronous = {_prev_sync}")

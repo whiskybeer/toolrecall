@@ -5,8 +5,44 @@ Layer-1 storage pipeline primitives shared across domain caching facades
 on Layer-2 caching or telemetry modules.
 """
 
+from threading import Lock
+
 from toolrecall import ttl_policy
 from toolrecall.engine import ttl as _engine_ttl
+
+_swr_lock = Lock()
+_swr_counts: dict[str, int] = {"fresh": 0, "serve_stale": 0, "expired": 0}
+_swr_by_table: dict[str, dict[str, int]] = {}
+
+
+def _record_swr(table: str, bucket: str) -> None:
+    with _swr_lock:
+        _swr_counts[bucket] += 1
+        tbl = _swr_by_table.get(table)
+        if tbl is None:
+            tbl = {"fresh": 0, "serve_stale": 0, "expired": 0}
+            _swr_by_table[table] = tbl
+        tbl[bucket] += 1
+
+
+def swr_stats() -> dict:
+    """Return thread-safe SWR classification counts globally and per table."""
+    with _swr_lock:
+        return {
+            "fresh": int(_swr_counts["fresh"]),
+            "serve_stale": int(_swr_counts["serve_stale"]),
+            "expired": int(_swr_counts["expired"]),
+            "by_table": {t: dict(c) for t, c in _swr_by_table.items()},
+        }
+
+
+def reset_swr_stats() -> None:
+    """Zero global and per-table SWR classification counters."""
+    with _swr_lock:
+        _swr_counts["fresh"] = 0
+        _swr_counts["serve_stale"] = 0
+        _swr_counts["expired"] = 0
+        _swr_by_table.clear()
 
 # Literal SQL statements keyed by allowlisted (table, key_col) tuples so no
 # caller-provided string is ever interpolated into SQL.
@@ -84,11 +120,14 @@ def classify_and_touch_row(
     tier = ttl_policy.classify_expiry(expires_at, now, _engine_ttl._swr_window())
     if tier == ttl_policy.SWR_FRESH:
         conn.execute(_FRESH_TOUCH_SQL[spec], (key_val,))
+        _record_swr(table, "fresh")
         return ttl_policy.SWR_FRESH
     if tier == ttl_policy.SWR_SERVE_STALE:
         if bump_hits_on_stale:
             conn.execute(_STALE_TOUCH_SQL[spec], (key_val,))
+        _record_swr(table, "serve_stale")
         return ttl_policy.SWR_SERVE_STALE
+    _record_swr(table, "expired")
     return ttl_policy.SWR_EXPIRED
 
 

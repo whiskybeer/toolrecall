@@ -26,6 +26,8 @@ from toolrecall.engine.db import (  # noqa: F401
     _recover_database,
     _run_integrity_check,
     config,
+    db_lock_stats,
+    reset_db_lock_stats,
 )
 from toolrecall.engine.gc import (  # noqa: F401
     _VACUUM_MIN_FREE_MB,
@@ -45,7 +47,9 @@ from toolrecall.engine.lru import (  # noqa: F401
 from toolrecall.engine.pipeline import (  # noqa: F401
     check_body_size_cap,
     classify_and_touch_row,
+    reset_swr_stats,
     resolve_adaptive_ttl,
+    swr_stats,
 )
 from toolrecall.engine.ttl import (  # noqa: F401
     BROWSER_CACHE_TTL,
@@ -65,7 +69,11 @@ __all__ = [
     "check_body_size_cap",
     "classify_and_touch_row",
     "config",
+    "db_lock_stats",
     "garbage_collect",
     "invalidate_all",
+    "reset_db_lock_stats",
+    "reset_swr_stats",
     "resolve_adaptive_ttl",
+    "swr_stats",
 ]

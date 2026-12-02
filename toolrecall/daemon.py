@@ -1195,6 +1195,7 @@ class DaemonServer(  # noqa: E302 — placed immediately before its section
         "docs_search": "_handle_docs_search",
         "docs_get_page": "_handle_docs_get_page",
         "cache_status": "_handle_status",
+        "cache_internals": "_handle_cache_internals",
         "cache_invalidate": "_handle_invalidate",
         "dedup_tokens": "_handle_dedup_tokens",
         "stub_declined": "_handle_stub_declined",

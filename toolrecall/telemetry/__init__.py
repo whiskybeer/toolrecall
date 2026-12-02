@@ -9,6 +9,15 @@ Depends only on Layer 1 (``toolrecall.engine``); never on caching, proxy,
 MCP or the daemon.
 """
 
+from toolrecall.telemetry.local_metrics import (  # noqa: F401
+    cache_internals_snapshot,
+    mcp_health_summary,
+    proxy_metrics_summary,
+    record_mcp_call,
+    record_mcp_lifecycle,
+    record_security_event,
+    security_events_summary,
+)
 from toolrecall.telemetry.stats import (  # noqa: F401
     TOOL_USAGE_TRACKED,
     _ACCESS_LOG_KEEP,
@@ -36,10 +45,17 @@ from toolrecall.telemetry.stats import (  # noqa: F401
 
 __all__ = [
     "TOOL_USAGE_TRACKED",
+    "cache_internals_snapshot",
     "get_agent_stats",
     "get_stats",
+    "mcp_health_summary",
+    "proxy_metrics_summary",
     "record_local_hits",
+    "record_mcp_call",
+    "record_mcp_lifecycle",
+    "record_security_event",
     "record_tool_call",
     "reset_stats",
+    "security_events_summary",
     "tool_usage_counts",
 ]

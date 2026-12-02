@@ -830,6 +830,31 @@ def get_stats() -> dict:
             "and proxy_usage.csv / Working-Set waves"
         ),
     }
+
+    from toolrecall.telemetry.local_metrics import (
+        _empty_mcp_health,
+        _empty_security_summary,
+        cache_internals_snapshot,
+        mcp_health_summary,
+        security_events_summary,
+    )
+
+    try:
+        stats["cache_internals"] = cache_internals_snapshot()
+    except Exception as e:
+        log.debug("cache_internals_snapshot failed: %s", e)
+        stats["cache_internals"] = {"available": False, "lru": {}, "swr": {}, "db_lock": {}}
+    try:
+        stats["security_events"] = security_events_summary(days=1.0)
+    except Exception as e:
+        log.debug("security_events_summary failed: %s", e)
+        stats["security_events"] = _empty_security_summary(1.0)
+    try:
+        stats["mcp_health"] = mcp_health_summary()
+    except Exception as e:
+        log.debug("mcp_health_summary failed: %s", e)
+        stats["mcp_health"] = _empty_mcp_health()
+
     return stats
 
 

@@ -29,11 +29,17 @@ class LRUCache:
         self._lock = Lock()
         self._current_bytes = 0
         self._max_bytes = max_bytes
+        self._evictions = 0
+        self._evicted_bytes = 0
+        self._hits = 0
+        self._misses = 0
 
     def get(self, key: str):
         with self._lock:
             if key not in self._data:
+                self._misses += 1
                 return None
+            self._hits += 1
             self._data.move_to_end(key)  # LRU: mark as recently used
             return self._data[key]
 
@@ -47,7 +53,10 @@ class LRUCache:
             # Evict until under limit
             while self._current_bytes + size > self._max_bytes and len(self._data) > 0:
                 oldest_key, oldest_val = self._data.popitem(last=False)
-                self._current_bytes -= len(oldest_val.get("content", ""))
+                evicted_len = len(oldest_val.get("content", ""))
+                self._current_bytes -= evicted_len
+                self._evictions += 1
+                self._evicted_bytes += evicted_len
             self._data[key] = value
             self._data.move_to_end(key)
             self._current_bytes += size
@@ -70,6 +79,34 @@ class LRUCache:
     def memory_bytes(self):
         with self._lock:
             return self._current_bytes
+
+    def stats(self) -> dict:
+        """Return LRU occupancy, capacity, hit/miss, and eviction counters."""
+        with self._lock:
+            return {
+                "entries": len(self._data),
+                "memory_bytes": int(self._current_bytes),
+                "memory_mb": round(self._current_bytes / 1048576, 2),
+                "max_bytes": int(self._max_bytes),
+                "max_mb": round(self._max_bytes / 1048576, 2),
+                "utilization_pct": (
+                    round(100.0 * self._current_bytes / self._max_bytes, 1)
+                    if self._max_bytes > 0
+                    else 0.0
+                ),
+                "evictions": int(self._evictions),
+                "evicted_bytes": int(self._evicted_bytes),
+                "ram_hits": int(self._hits),
+                "ram_misses": int(self._misses),
+            }
+
+    def reset_stats(self) -> None:
+        """Zero LRU hit, miss, and eviction counters."""
+        with self._lock:
+            self._evictions = 0
+            self._evicted_bytes = 0
+            self._hits = 0
+            self._misses = 0
 
 
 _file_cache: LRUCache = LRUCache(MAX_MEMORY_BYTES)

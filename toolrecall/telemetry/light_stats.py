@@ -64,3 +64,17 @@ def file_cache_totals(db: str) -> dict:
     if row is None:
         return {}
     return {"file_cache": {"hits": int(row["hits"] or 0), "misses": int(row["misses"] or 0)}}
+
+
+def security_summary(db: str, days: float = 1.0) -> dict:
+    """Read-only security event summary from ``db``."""
+    from toolrecall.telemetry.local_metrics import security_events_summary
+
+    return security_events_summary(days=days, db_path=db)
+
+
+def mcp_health(db: str) -> dict:
+    """Read-only MCP server and tool health summary from ``db``."""
+    from toolrecall.telemetry.local_metrics import mcp_health_summary
+
+    return mcp_health_summary(db_path=db)
