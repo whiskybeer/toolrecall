@@ -177,3 +177,30 @@ ToolRecall.
 One rotating, payload-free, redacted log (`~/.toolrecall/logs/toolrecall.log`,
 7 days). `[log] file` / `level` / `max_days` or the `TOOLRECALL_LOG_*`
 variables change it ([Configuration](CONFIG_REFERENCE.md)).
+
+## Local operational metrics
+
+All operational metrics are stored locally (SQLite + `proxy_usage.csv` +
+in-daemon memory) with zero external dependencies and fail-soft readers:
+
+- **Proxy latency, TTFT, overhead & upstream errors**: request `duration_ms`
+  (miss and cache-replay percentiles), streaming time-to-first-token (`ttft_ms`),
+  proxy `overhead_ms`, HTTP `>= 400` status counts, and upstream `retries` from
+  `proxy_usage.csv`.
+- **Security gate & egress events**: counts by rule, action, agent, and recent
+  sanitized targets from the `security_events` table.
+- **MCP multiplexer health**: per-server and aggregate call counts, warm reuses vs
+  cold starts, restarts, errors/timeouts, and avg/max latencies from
+  `mcp_server_metrics`.
+- **Cache internals**: live daemon in-memory LRU footprint/evictions/RAM hits,
+  SWR classification (`fresh` / `serve_stale` / `expired`), and SQLite lock
+  acquisitions/contention (`cache_internals` over UDS).
+
+Where they appear:
+
+| Surface | What it shows |
+|---|---|
+| `toolrecall status` | Response time, upstream errors, security gate summary, and MCP health line when non-zero |
+| `toolrecall status --details` | Full `proxy latency & errors`, `security & egress`, `mcp multiplexer` table, and `cache internals` |
+| `toolrecall stats` | Machine-readable JSON keys `proxy_metrics`, `security_events`, `mcp_health`, and `cache_internals` |
+| `toolrecall top` / `--once` | View 1 (`saved`) shows security gate summary; View 4 (`stats`) and `--once` show all operational sections |

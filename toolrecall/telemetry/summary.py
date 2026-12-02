@@ -36,6 +36,16 @@ def human_tokens(n: float) -> str:
     return "%d" % n
 
 
+def _fmt_ms(ms: float) -> str:
+    """Format milliseconds compactly: <10ms -> 1 decimal, <1s -> int ms, >=1s -> seconds."""
+    ms = float(ms or 0.0)
+    if ms < 10.0:
+        return f"{ms:.1f}ms"
+    if ms < 1000.0:
+        return f"{ms:.0f}ms"
+    return f"{ms / 1000.0:.1f}s"
+
+
 def _row(label: str, text: str) -> str:
     return "      %-22s %s" % (label, text)
 
@@ -117,6 +127,44 @@ def _provider_lines(p: dict) -> list[str]:
                 "Repeated blocks skipped", "%s LLM tokens (inline dedup)" % human_tokens(dedup_tok)
             )
         )
+
+    p50 = float(p.get("latency_p50_ms") or 0)
+    if p50 > 0:
+        p95_raw = p.get("latency_p95_ms")
+        p95 = float(p95_raw) if p95_raw is not None and float(p95_raw) > 0 else p50
+        parts = [f"median {_fmt_ms(p50)} · p95 {_fmt_ms(p95)}"]
+        ttft = float(p.get("ttft_p50_ms") or 0)
+        if ttft > 0:
+            parts.append(f"first token {_fmt_ms(ttft)}")
+        ovh = float(p.get("overhead_p50_ms") or 0)
+        if ovh > 0:
+            parts.append(f"proxy overhead {_fmt_ms(ovh)}")
+        hit_p50 = float(p.get("hit_p50_ms") or 0)
+        if hit_p50 > 0:
+            parts.append(f"cache replay {_fmt_ms(hit_p50)}")
+        out.append(_row("Response time", " · ".join(parts)))
+
+    errs = int(p.get("upstream_errors") or 0)
+    retries = int(p.get("upstream_retries") or 0)
+    if errs > 0 or retries > 0:
+        by_status = p.get("upstream_errors_by_status") or {}
+        codes = ", ".join(
+            f"{int(cnt)}× {code}"
+            for code, cnt in sorted(
+                by_status.items(), key=lambda kv: (-int(kv[1]), str(kv[0]))
+            )[:3]
+            if int(cnt) > 0
+        )
+        err_bits = []
+        if errs > 0:
+            err_bits.append(f"{errs:,} ({codes})" if codes else f"{errs:,}")
+        if retries > 0:
+            if errs == 0:
+                err_bits.append(f"{retries:,} retried")
+            else:
+                err_bits.append(f"{retries:,} retr{'y' if retries == 1 else 'ies'}")
+        out.append(_row("Upstream errors", " · ".join(err_bits)))
+
     return out
 
 
@@ -151,6 +199,7 @@ def summary_lines(
     period: str = "day",
     since_ts: float | None = None,
     loading: bool = False,
+    health: dict | None = None,
 ) -> list[str]:
     """The summary for ``period`` (day/week/month/total) as printable lines.
 
@@ -193,6 +242,44 @@ def summary_lines(
         if text:
             out.append("")
             out.append("  All agents, file reads (local I/O, since stats reset): " + text)
+
+    if isinstance(health, dict):
+        sec = health.get("security") or {}
+        sec_in_window = int(sec.get("in_window") or 0) if isinstance(sec, dict) else 0
+        mcp = health.get("mcp") or {}
+        mcp_totals = mcp.get("totals") if isinstance(mcp, dict) and isinstance(mcp.get("totals"), dict) else (mcp if isinstance(mcp, dict) else {})
+        mcp_calls = int(mcp_totals.get("calls") or 0)
+        mcp_restarts = int(mcp_totals.get("restarts") or 0)
+        mcp_errors = int(mcp_totals.get("errors") or 0)
+
+        if sec_in_window > 0 or mcp_calls > 0 or mcp_restarts > 0 or mcp_errors > 0:
+            out.append("")
+            if sec_in_window > 0:
+                by_rule = sec.get("by_rule") or {}
+                rules = ", ".join(
+                    f"{rule}: {int(cnt)}"
+                    for rule, cnt in sorted(
+                        by_rule.items(), key=lambda kv: (-int(kv[1]), str(kv[0]))
+                    )[:3]
+                    if int(cnt) > 0
+                )
+                if rules:
+                    out.append(f"  Security gate: {sec_in_window} blocked in window ({rules})")
+                else:
+                    out.append(f"  Security gate: {sec_in_window} blocked in window")
+            if mcp_calls > 0 or mcp_restarts > 0 or mcp_errors > 0:
+                avg_ms = float(mcp_totals.get("avg_ms") or 0.0)
+                warm = int(mcp_totals.get("warm_reuses") or 0)
+                cold = int(mcp_totals.get("cold_starts") or 0)
+                calls_part = (
+                    f"{mcp_calls:,} calls (avg {_fmt_ms(avg_ms)})"
+                    if avg_ms > 0
+                    else f"{mcp_calls:,} calls"
+                )
+                out.append(
+                    f"  MCP servers: {calls_part} · {warm:,} warm / {cold:,} cold"
+                    f" · {mcp_restarts} restarts · {mcp_errors} errors"
+                )
 
     out.append("")
     out.append("  Savings grow with long sessions; short one-off runs can cost slightly more.")

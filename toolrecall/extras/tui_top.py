@@ -32,8 +32,8 @@ import sys
 import threading
 import time
 
-from toolrecall.telemetry import agent_activity, light_stats, periods
-from toolrecall.telemetry.summary import summary_lines
+from toolrecall.telemetry import agent_activity, light_stats, local_metrics, periods
+from toolrecall.telemetry.summary import _fmt_ms, summary_lines
 from toolrecall.trend import SHARE_MIN_CALLS
 from typing import Any
 
@@ -91,6 +91,10 @@ HELP_TEXT = [
     "                         or API key look the same)",
     "  tool reads             file/MCP reads answered from the local cache,",
     "                         counted since the last stats reset",
+    "  security summary       blocked reads / egress refusals enforced locally",
+    "",
+    "STATS VIEW (press 4): per-cache counters plus local operational metrics",
+    "  (proxy latency/errors, security gate, MCP multiplexer, cache internals).",
     "",
     "Data: daemon UDS when up, read-only SQLite fallback when down.",
     "Actions need the daemon; they are safe (no cache-wide invalidation).",
@@ -237,6 +241,14 @@ def stats_via_sqlite(db: str) -> dict | None:
             }
         out = dict(stats)
         out["_daemon"] = False
+        try:
+            out["security_events"] = local_metrics.security_events_summary(days=1.0, db_path=db)
+        except Exception:  # noqa: BLE001 — fail-soft observability
+            pass
+        try:
+            out["mcp_health"] = local_metrics.mcp_health_summary(db_path=db)
+        except Exception:  # noqa: BLE001 — fail-soft observability
+            pass
         return out
     except sqlite3.Error:
         return None
@@ -290,6 +302,13 @@ def money_today(usage_csv: str | None = None) -> dict | None:
     cost = 0.0
     cost_rows = 0
     replay_tokens = 0
+    miss_durations: list[float] = []
+    hit_durations: list[float] = []
+    ttft_values: list[float] = []
+    overhead_values: list[float] = []
+    upstream_errors = 0
+    upstream_retries = 0
+    upstream_errors_by_status: dict[str, int] = {}
     day_start = (
         datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     )
@@ -304,18 +323,40 @@ def money_today(usage_csv: str | None = None) -> dict | None:
                 if ts < day_start:
                     continue
                 requests += 1
+                is_hit = (row.get("cache_status") or "").strip().upper() == "HIT"
+                dur = local_metrics._safe_float(row.get("duration_ms"))
+                ovh = local_metrics._safe_float(row.get("overhead_ms"))
+                if ovh > 0.0:
+                    overhead_values.append(ovh)
                 # A HIT is a call ToolRecall answered from cache — the model
                 # never saw it. Its prompt tokens are NOT sent; counting them
                 # in `prompt` put ToolRecall's single largest saving on the
                 # cost side of the ledger (2026-09-21: 7,289 lifetime HITs,
                 # 39.1M tokens, all mis-signed). Split before summing.
-                if (row.get("cache_status") or "").strip().upper() == "HIT":
+                if is_hit:
+                    if dur > 0.0:
+                        hit_durations.append(dur)
                     replays += 1
                     replay_tokens += p
                     # Cost on a HIT row is the cached body's ORIGINAL price
                     # replayed, not money charged again — the provider was
                     # never called. Skipping it keeps `cost_usd` billed-truth.
                     continue
+                if dur > 0.0:
+                    miss_durations.append(dur)
+                ttft = local_metrics._safe_float(row.get("ttft_ms"))
+                if ttft > 0.0:
+                    ttft_values.append(ttft)
+                sc = local_metrics._safe_int(row.get("status_code"))
+                if sc >= 400:
+                    upstream_errors += 1
+                    sc_key = str(sc)
+                    upstream_errors_by_status[sc_key] = (
+                        upstream_errors_by_status.get(sc_key, 0) + 1
+                    )
+                ret = local_metrics._safe_int(row.get("retries"))
+                if ret > 0:
+                    upstream_retries += ret
                 prompt += p
                 completion += int(row.get("completion_tokens") or 0)
                 if p > 0:
@@ -366,6 +407,14 @@ def money_today(usage_csv: str | None = None) -> dict | None:
         # cost_rows == 0 means the column held no provider cost at all
         # (pre-v2 rows, estimate fallbacks) — report None, not $0.00.
         "cost_usd": cost if cost_rows else None,
+        "miss_p50_ms": round(local_metrics.percentile(miss_durations, 50.0), 2),
+        "miss_p95_ms": round(local_metrics.percentile(miss_durations, 95.0), 2),
+        "hit_p50_ms": round(local_metrics.percentile(hit_durations, 50.0), 2),
+        "ttft_p50_ms": round(local_metrics.percentile(ttft_values, 50.0), 2),
+        "overhead_p50_ms": round(local_metrics.percentile(overhead_values, 50.0), 2),
+        "upstream_errors": upstream_errors,
+        "upstream_retries": upstream_retries,
+        "upstream_errors_by_status": upstream_errors_by_status,
     }
 
 
@@ -686,6 +735,8 @@ def daemon_running() -> bool:
 
 def summary_for(snapshot: dict) -> list[str]:
     """The shared 24h summary for a snapshot (see ``toolrecall.telemetry.summary``)."""
+    health = snapshot.get("health")
+    kwargs = {"health": health} if health else {}
     return summary_lines(
         snapshot.get("stats") or {},
         snapshot.get("agents") or [],
@@ -693,6 +744,7 @@ def summary_for(snapshot: dict) -> list[str]:
         snapshot.get("period") or periods.DEFAULT,
         snapshot.get("since"),
         bool(snapshot.get("loading")),
+        **kwargs,
     )
 
 
@@ -771,7 +823,28 @@ def snapshot_factory(db: str, period: str = periods.DEFAULT, block: bool = False
     if stats is None:
         stats = stats_via_sqlite(db)
     agents, since = agents_snapshot(db, period, block)
-    return {
+    p = periods.PERIODS.get(period, periods.PERIODS[periods.DEFAULT])
+    st_dict = stats if isinstance(stats, dict) else {}
+    sec = st_dict.get("security_events") if p.days == 1.0 and "security_events" in st_dict else None
+    if not isinstance(sec, dict):
+        try:
+            sec = light_stats.security_summary(db, p.days)
+        except Exception:  # noqa: BLE001 — fail-soft
+            sec = {}
+    mcp = st_dict.get("mcp_health") if "mcp_health" in st_dict else None
+    if not isinstance(mcp, dict):
+        try:
+            mcp = light_stats.mcp_health(db)
+        except Exception:  # noqa: BLE001 — fail-soft
+            mcp = {}
+    mcp_totals = mcp.get("totals") or {} if isinstance(mcp, dict) else {}
+    has_health = (
+        int(sec.get("in_window") or 0) > 0
+        or int(mcp_totals.get("calls") or 0) > 0
+        or int(mcp_totals.get("restarts") or 0) > 0
+        or int(mcp_totals.get("errors") or 0) > 0
+    )
+    snap: dict[str, Any] = {
         "stats": stats,
         "db": db,
         "db_path": db,
@@ -780,6 +853,9 @@ def snapshot_factory(db: str, period: str = periods.DEFAULT, block: bool = False
         "agents": agents,
         "loading": (not block) and agents_loading(period),
     }
+    if has_health:
+        snap["health"] = {"security": sec, "mcp": mcp}
+    return snap
 
 
 # ─── Actions (all safe; require daemon) ──────────────────────
@@ -808,6 +884,134 @@ def action_set_checkpoint() -> tuple[bool, str]:
 
 
 # ─── Plain rendering (non-tty) ───────────────────────────────
+
+
+def _operational_blocks(
+    st: dict, money: dict | None
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Build concise operational metric blocks shared by View 4 and plain rendering."""
+    blocks: list[tuple[str, list[tuple[str, str]]]] = []
+
+    if isinstance(money, dict) and (
+        float(money.get("miss_p50_ms") or 0) > 0
+        or float(money.get("hit_p50_ms") or 0) > 0
+        or int(money.get("upstream_errors") or 0) > 0
+        or int(money.get("upstream_retries") or 0) > 0
+    ):
+        items: list[tuple[str, str]] = []
+        lat_bits: list[str] = []
+        miss_p50 = float(money.get("miss_p50_ms") or 0)
+        if miss_p50 > 0:
+            miss_p95 = float(money.get("miss_p95_ms") or miss_p50)
+            lat_bits.append(f"miss {_fmt_ms(miss_p50)}/{_fmt_ms(miss_p95)}")
+        ttft = float(money.get("ttft_p50_ms") or 0)
+        if ttft > 0:
+            lat_bits.append(f"ttft {_fmt_ms(ttft)}")
+        ovh = float(money.get("overhead_p50_ms") or 0)
+        if ovh > 0:
+            lat_bits.append(f"overhead {_fmt_ms(ovh)}")
+        hit_p50 = float(money.get("hit_p50_ms") or 0)
+        if hit_p50 > 0:
+            lat_bits.append(f"hit {_fmt_ms(hit_p50)}")
+        if lat_bits:
+            items.append(("  ".join(lat_bits), ""))
+        err_n = int(money.get("upstream_errors") or 0)
+        ret_n = int(money.get("upstream_retries") or 0)
+        if err_n > 0 or ret_n > 0:
+            by_st = money.get("upstream_errors_by_status") or {}
+            st_str = ", ".join(
+                f"{int(c)}× {k}"
+                for k, c in sorted(by_st.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:3]
+                if int(c) > 0
+            )
+            msg = f"upstream errors {err_n}"
+            if st_str:
+                msg += f" ({st_str})"
+            if ret_n > 0:
+                msg += f"  retries {ret_n}"
+            items.append((msg, "err" if err_n > 0 else ""))
+        if items:
+            blocks.append(("proxy latency & errors [today]:", items))
+
+    sec = st.get("security_events") if isinstance(st, dict) else None
+    if isinstance(sec, dict) and (
+        int(sec.get("in_window") or 0) > 0 or int(sec.get("total") or 0) > 0
+    ):
+        by_rule = sec.get("by_rule") or {}
+        rules = ", ".join(
+            f"{r}: {int(c)}"
+            for r, c in sorted(by_rule.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:4]
+            if int(c) > 0
+        )
+        line = f"{int(sec.get('in_window') or 0)} in window ({int(sec.get('total') or 0)} total)"
+        if rules:
+            line += f"  [{rules}]"
+        blocks.append(("security gate & egress [24h]:", [(line, "")]))
+
+    mcp = st.get("mcp_health") if isinstance(st, dict) else None
+    mcp_tot = (mcp.get("totals") or {}) if isinstance(mcp, dict) else {}
+    mcp_srv = (mcp.get("servers") or {}) if isinstance(mcp, dict) else {}
+    if int(mcp_tot.get("calls") or 0) > 0 or mcp_srv:
+        items = [
+            (
+                "calls %d (avg %s)  warm/cold %d/%d  restarts %d  err %d"
+                % (
+                    int(mcp_tot.get("calls") or 0),
+                    _fmt_ms(float(mcp_tot.get("avg_ms") or 0.0)),
+                    int(mcp_tot.get("warm_reuses") or 0),
+                    int(mcp_tot.get("cold_starts") or 0),
+                    int(mcp_tot.get("restarts") or 0),
+                    int(mcp_tot.get("errors") or 0),
+                ),
+                "",
+            )
+        ]
+        for srv, s in sorted(
+            mcp_srv.items(), key=lambda kv: (-int(kv[1].get("calls") or 0), kv[0])
+        )[:4]:
+            items.append(
+                (
+                    "  %-16s calls=%d  avg=%s  err=%d  restarts=%d"
+                    % (
+                        srv[:16],
+                        int(s.get("calls") or 0),
+                        _fmt_ms(float(s.get("avg_ms") or 0.0)),
+                        int(s.get("errors") or 0),
+                        int(s.get("restarts") or 0),
+                    ),
+                    "dim",
+                )
+            )
+        blocks.append(("mcp multiplexer:", items))
+
+    ci = st.get("cache_internals") if isinstance(st, dict) else None
+    if isinstance(ci, dict) and ci.get("available"):
+        lru = ci.get("lru") or {}
+        swr = ci.get("swr") or {}
+        dbl = ci.get("db_lock") or {}
+        blocks.append(
+            (
+                "cache internals:",
+                [
+                    (
+                        "lru %.2f/%.2f MB (evictions %d)  swr %d fresh/%d stale  lock %d acq/%d cont (max %.1fms)"
+                        % (
+                            float(lru.get("memory_mb") or 0.0),
+                            float(lru.get("max_mb") or 0.0),
+                            int(lru.get("evictions") or 0),
+                            int(swr.get("fresh") or 0),
+                            int(swr.get("serve_stale") or 0),
+                            int(dbl.get("acquires") or 0),
+                            int(dbl.get("contended") or 0),
+                            float(dbl.get("max_wait_ms") or 0.0),
+                        ),
+                        "",
+                    )
+                ],
+            )
+        )
+
+    return blocks
 
 
 def render_plain(snapshot: dict) -> str:
@@ -846,6 +1050,16 @@ def render_plain(snapshot: dict) -> str:
                 "    %6s  %-13s %-4s  %s"
                 % (age_str(ts), cat, "hit" if hit else "miss", (path or "")[-60:])
             )
+
+    try:
+        money = money_today()
+    except Exception:  # noqa: BLE001 — fail-soft plain rendering
+        money = None
+    for header, items in _operational_blocks(st, money):
+        lines.append("")
+        lines.append("  " + header)
+        for text, _kind in items:
+            lines.append("    " + text)
     return "\n".join(lines)
 
 
@@ -1046,8 +1260,44 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
                 y = put(y, " " + _line, _attr)
             # Blocked reads: security-gate refusals — also wire-verified
             # never-sent (content never reached the LLM).
+            sec = st.get("security_events") if isinstance(st, dict) else None
+            sec_in_win = int(sec.get("in_window") or 0) if isinstance(sec, dict) else 0
             blocked = state.get("blocked") or []
-            if blocked:
+            if sec_in_win > 0:
+                by_rule = sec.get("by_rule") or {}
+                rules = ", ".join(
+                    f"{r}: {int(c)}"
+                    for r, c in sorted(by_rule.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[
+                        :4
+                    ]
+                    if int(c) > 0
+                )
+                y = put(y + 1, "", 0)  # section gap
+                hdr = "  security gate (refused, never sent to the model): %d in window" % sec_in_win
+                if rules:
+                    hdr += " (%s)" % rules
+                y = put(y, hdr, A_BOLD)
+                targets = sec.get("recent_targets") or []
+                if targets:
+                    for t in targets[:4]:
+                        y = put(
+                            y,
+                            "    %4dx  [%s] %s"
+                            % (
+                                int(t.get("count") or 1),
+                                str(t.get("rule") or ""),
+                                str(t.get("target") or "")[: max(24, max_x - 24)],
+                            ),
+                            A_DIM,
+                        )
+                elif blocked:
+                    for b in blocked[:4]:
+                        y = put(
+                            y,
+                            "    %4dx  %s" % (b["count"], b["path"][: max(24, max_x - 12)]),
+                            A_DIM,
+                        )
+            elif blocked:
                 n_blocked = sum(b["count"] for b in blocked)
                 y = put(y + 1, "", 0)  # section gap
                 y = put(
@@ -1255,6 +1505,16 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
             else:
                 y = put(y + 1, "", 0)  # section gap
                 y = put(y, " money [billed]: no proxy traffic captured today", A_DIM)
+            for header, items in _operational_blocks(st, money):
+                if max_y - y <= 2:
+                    break
+                y = put(y + 1, "", 0)  # section gap
+                y = put(y, " " + header, A_BOLD)
+                for text, kind in items:
+                    if max_y - y <= 1:
+                        break
+                    item_attr = A_MISS if kind == "err" else (A_DIM if kind == "dim" else 0)
+                    y = put(y, "  " + text, item_attr)
         elif view == "log":
             rows = state["log"]
             body_h = max(1, max_y - y - 2)

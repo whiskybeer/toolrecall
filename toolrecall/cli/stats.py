@@ -43,9 +43,17 @@ def _daemon_running() -> bool:
     return pid.isdigit() and os.path.exists("/proc/" + pid) and os.path.exists(DEFAULT_PATH)
 
 
-def _print_details(stats: dict) -> None:
+def _print_details(
+    stats: dict,
+    proxy_metrics: dict | None = None,
+    security: dict | None = None,
+    mcp: dict | None = None,
+    internals: dict | None = None,
+) -> None:
     """``status --details``: the raw counters behind the summary (no estimates)."""
     from datetime import datetime, timezone
+
+    from toolrecall.telemetry.summary import _fmt_ms
 
     print()
     print("DETAILS (cache hit/miss counters — local I/O except api_cache)")
@@ -113,6 +121,144 @@ def _print_details(stats: dict) -> None:
                 path = "..." + path[-57:]
             print("  %8s  %-4s %4s  %s" % (ago, kind, ("×%d" % n) if n > 1 else "", path))
 
+    pm = proxy_metrics if isinstance(proxy_metrics, dict) else {}
+    pm_err = pm.get("upstream_errors") or {}
+    if (
+        int(pm.get("measured_latency_rows") or 0) > 0
+        or int(pm_err.get("total") or 0) > 0
+        or int(pm_err.get("retries") or 0) > 0
+    ):
+        lat = pm.get("latency_ms") or {}
+        print()
+        print("  proxy latency & errors")
+        for label, k50, k95 in (
+            ("miss", "miss_p50", "miss_p95"),
+            ("hit", "hit_p50", "hit_p95"),
+            ("upstream", "upstream_p50", "upstream_p95"),
+            ("ttft", "ttft_p50", "ttft_p95"),
+            ("overhead", "overhead_p50", "overhead_p95"),
+        ):
+            v50 = float(lat.get(k50) or 0.0)
+            v95 = float(lat.get(k95) or 0.0)
+            if v50 > 0 or v95 > 0:
+                print(f"    {label + ':':<9s} p50 {_fmt_ms(v50)}  p95 {_fmt_ms(v95)}")
+        err_total = int(pm_err.get("total") or 0)
+        err_retries = int(pm_err.get("retries") or 0)
+        if err_total > 0 or err_retries > 0:
+            by_st = pm_err.get("by_status") or {}
+            st_str = ", ".join(
+                f"{int(cnt)}× {code}"
+                for code, cnt in sorted(by_st.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            )
+            line = f"    errors:   {err_total}"
+            if st_str:
+                line += f" ({st_str})"
+            if err_retries > 0:
+                line += f"  retries={err_retries}"
+            print(line)
+
+    sec = security if isinstance(security, dict) else (stats.get("security_events") or {})
+    if isinstance(sec, dict) and (int(sec.get("in_window") or 0) > 0 or int(sec.get("total") or 0) > 0):
+        print()
+        print("  security & egress")
+        print(f"    total={int(sec.get('total') or 0)}  in_window={int(sec.get('in_window') or 0)}")
+        by_rule = sec.get("by_rule") or {}
+        if by_rule:
+            rules = ", ".join(
+                f"{r}: {int(c)}"
+                for r, c in sorted(by_rule.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            )
+            print(f"    by_rule:   {rules}")
+        by_action = sec.get("by_action") or {}
+        if by_action:
+            actions = ", ".join(
+                f"{a}: {int(c)}"
+                for a, c in sorted(by_action.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            )
+            print(f"    by_action: {actions}")
+
+    mcp_data = mcp if isinstance(mcp, dict) else (stats.get("mcp_health") or {})
+    if isinstance(mcp_data, dict):
+        mcp_tot = mcp_data.get("totals") or {}
+        mcp_srv = mcp_data.get("servers") or {}
+        if int(mcp_tot.get("calls") or 0) > 0 or mcp_srv:
+            print()
+            print("  mcp multiplexer")
+            print(
+                "    %-20s %7s %9s %8s %7s %15s"
+                % ("server", "calls", "warm/cold", "restarts", "err/to", "avg/max ms")
+            )
+            for srv, s in sorted(mcp_srv.items()):
+                wc = f"{int(s.get('warm_reuses') or 0)}/{int(s.get('cold_starts') or 0)}"
+                et = f"{int(s.get('errors') or 0)}/{int(s.get('timeouts') or 0)}"
+                am = f"{float(s.get('avg_ms') or 0):.1f}/{float(s.get('max_ms') or 0):.1f}"
+                print(
+                    "    %-20s %7d %9s %8d %7s %15s"
+                    % (srv[:20], int(s.get("calls") or 0), wc, int(s.get("restarts") or 0), et, am)
+                )
+
+    ci = (
+        internals
+        if isinstance(internals, dict) and internals.get("available")
+        else (
+            stats.get("cache_internals")
+            if isinstance(stats.get("cache_internals"), dict)
+            and stats.get("cache_internals", {}).get("available")
+            else None
+        )
+    )
+    if ci:
+        lru = ci.get("lru") or {}
+        swr = ci.get("swr") or {}
+        dbl = ci.get("db_lock") or {}
+        print()
+        print("  cache internals")
+        print(
+            "    lru:     %.2f / %.2f MB (%.1f%%)  evictions=%d  ram_hits=%d  ram_misses=%d"
+            % (
+                float(lru.get("memory_mb") or 0.0),
+                float(lru.get("max_mb") or 0.0),
+                float(lru.get("utilization_pct") or 0.0),
+                int(lru.get("evictions") or 0),
+                int(lru.get("ram_hits") or 0),
+                int(lru.get("ram_misses") or 0),
+            )
+        )
+        print(
+            "    swr:     fresh=%d  stale=%d  expired=%d"
+            % (
+                int(swr.get("fresh") or 0),
+                int(swr.get("serve_stale") or 0),
+                int(swr.get("expired") or 0),
+            )
+        )
+        print(
+            "    db_lock: acquires=%d  contended=%d  max_wait=%.2fms"
+            % (
+                int(dbl.get("acquires") or 0),
+                int(dbl.get("contended") or 0),
+                float(dbl.get("max_wait_ms") or 0.0),
+            )
+        )
+
+
+def _cache_internals_snapshot() -> dict:
+    """Live cache internals (LRU, SWR, DB lock) from the running daemon."""
+    out: dict = {"available": False, "reason": "", "lru": {}, "swr": {}, "db_lock": {}}
+    try:
+        from toolrecall.transport import DEFAULT_PATH, TransportClient
+
+        resp = TransportClient(DEFAULT_PATH).send({"cmd": "cache_internals"}, timeout=2.0)
+        res = resp.get("result") if isinstance(resp, dict) else None
+        if isinstance(res, dict):
+            out.update(res)
+            out["available"] = bool(res.get("available", True))
+            return out
+        out["reason"] = f"unexpected response: {str(resp)[:120]}"
+    except Exception as e:  # noqa: BLE001 — reporter state is best-effort
+        out["reason"] = str(e)[:120]
+    return out
+
 
 def cmd_status():
     """Plain-language 24h summary; ``--details`` adds the raw counters.
@@ -159,10 +305,43 @@ def cmd_status():
     except Exception:  # noqa: BLE001 — a status line must not die on log data
         agents = []
 
-    for line in summary_lines(stats, agents, _daemon_running(), period.key, info.get("since")):
+    try:
+        sec = light_stats.security_summary(db, period.days)
+    except Exception:  # noqa: BLE001 — fail-soft health summary
+        sec = {}
+    try:
+        mcp = light_stats.mcp_health(db)
+    except Exception:  # noqa: BLE001 — fail-soft health summary
+        mcp = {}
+
+    mcp_totals = mcp.get("totals") or {} if isinstance(mcp, dict) else {}
+    has_health = (
+        int(sec.get("in_window") or 0) > 0
+        or int(mcp_totals.get("calls") or 0) > 0
+        or int(mcp_totals.get("restarts") or 0) > 0
+        or int(mcp_totals.get("errors") or 0) > 0
+    )
+    health = {"security": sec, "mcp": mcp} if has_health else None
+
+    for line in summary_lines(
+        stats, agents, _daemon_running(), period.key, info.get("since"), health=health
+    ):
         print(line)
     if details:
-        _print_details(stats)
+        try:
+            from toolrecall.telemetry.local_metrics import proxy_metrics_summary
+
+            proxy_metrics = proxy_metrics_summary(days=period.days)
+        except Exception:  # noqa: BLE001 — fail-soft details
+            proxy_metrics = None
+        internals = _cache_internals_snapshot()
+        _print_details(
+            stats,
+            proxy_metrics=proxy_metrics,
+            security=sec,
+            mcp=mcp,
+            internals=internals,
+        )
     else:
         more = "  More: toolrecall status --details · toolrecall top"
         if period.key == "day":
@@ -263,11 +442,24 @@ def cmd_stats():
     # budget and served from disk instead. The daemon was the unresponsive
     # party, so this counter lives client-side (append log), not in the DB.
     from toolrecall.shim_timeouts import summary as _shim_timeouts_summary
+    from toolrecall.telemetry.local_metrics import (
+        mcp_health_summary,
+        proxy_metrics_summary,
+        security_events_summary,
+    )
     from toolrecall.trend import non_replayable_summary, summarize_prefix_busts
 
     report["shim_timeouts"] = _shim_timeouts_summary()
     report["prefix_busts"] = summarize_prefix_busts()
     report["non_replayable"] = non_replayable_summary()
+    report["proxy_metrics"] = proxy_metrics_summary(days=1.0)
+    report.setdefault("security_events", security_events_summary(days=1.0))
+    report.setdefault("mcp_health", mcp_health_summary())
+    live_internals = _cache_internals_snapshot()
+    if live_internals.get("available"):
+        report["cache_internals"] = live_internals
+    else:
+        report.setdefault("cache_internals", live_internals)
     print(_json.dumps(report, indent=2, default=str))
 
 
