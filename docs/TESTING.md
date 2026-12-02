@@ -152,21 +152,42 @@ TOOLRECALL_DATA_DIR`), which turns 9 failures into 19. The gate echoes the
 chosen dir on its first line; check it first when the failure list looks
 unrelated to your change.
 
-**`-n` (xdist) is not enabled.** `pytest-xdist` is a dev dependency and
-`XDIST_FLAGS` exists, but two blockers remain:
+**`-n` (xdist) is not enabled — and measured, it does not help here.**
+`pytest-xdist` is a dev dependency and `XDIST_FLAGS` exists, so it looks like a
+free win. It is not:
 
-1. `tests/conftest.py` pins shared scratch paths
-   (`$TMPDIR/toolrecall-hermetic-no-daemon.sock`,
-   `$TMPDIR/toolrecall-hermetic-import.db`, `-import-knowledge.db`,
-   plus a fixed `/tmp/toolrecall-epoch-probe.txt`) with no
-   `PYTEST_XDIST_WORKER` suffix, so workers would share one socket and one
-   sqlite file.
-2. A parallel run must be reconciled with the serial count: `-n 2` reported
-   262 passed where serial reported 264.
+| Selection | serial | `-n 2` | verdict |
+|---|---|---|---|
+| heavy subset, 207 tests (4× `test_ab_*`, bridge, canon, session_view, shim) | median **110 s** (113 / 110 / 71) | median **150 s** (142 / 157) | **+36 % slower** |
+| unit-only, 262 tests (bridge, canon, toml, session_view, shim, adapters) | 37.8 s | 34.7 s | 8 % faster |
 
-On a busy box parallelism measured no gain at all (`-n 2`: 41.8 s vs 42.0 s on
-the slice) and `-n 4` was worse (70.8 s, oversubscribed). It only pays once the
-machine has idle cores.
+Two reasons the heavy half loses: the box has 2 vCPU shared with a live daemon
+and other agent sessions, and the benchmark tests are **subprocess-heavy** —
+each spawns python/hermes/claude children, so a second worker competes with
+grandchildren instead of filling idle cores. xdist also pays worker startup and
+a second collection pass per arm.
+
+Parallel runs are also **not correct yet**, independently of speed. In one round
+`-n 2` produced four failures that pass in every serial arm, and another round
+took 24 min instead of ~2.5:
+
+```
+test_ab_deepswe.py::test_load_task_and_local_grader_base_vs_solution
+test_ab_factorial_all.py::test_factorial_dry_run_all_6_arms_and_live_safety_gates
+test_ab_isolation_spill.py::test_dry_run_both_tracks_creates_artifacts_and_arm_configs
+test_ab_isolation_spill.py::test_fixtures_fail_untouched_and_pass_when_solved
+```
+
+Cause is the blocked isolation work: `tests/conftest.py` pins shared scratch
+paths (`$TMPDIR/toolrecall-hermetic-no-daemon.sock`,
+`$TMPDIR/toolrecall-hermetic-import.db`, `-import-knowledge.db`, and a fixed
+`/tmp/toolrecall-epoch-probe.txt`) with no `PYTEST_XDIST_WORKER` suffix, so two
+workers share one socket and one sqlite file. (The earlier suspicion that tests
+vanish under `-n` was wrong: junit-XML comparison of serial vs `-n 2` shows the
+same 262 cases with identical outcomes.)
+
+If someone revives parallelism: worker-isolate those paths first, restrict `-n`
+to unit-only selections, and expect it to pay only on a box with idle cores.
 
 ## Test File Organization
 
