@@ -455,6 +455,12 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         self._request_dedup_tokens = 0
         self._request_dedup_by_tool: dict = {}
         self._run_id: str | None = None
+        self._req_start = time.perf_counter()
+        self._overhead_ms = 0.0
+        self._upstream_ms = 0.0
+        self._ttft_ms = 0.0
+        self._status_code = 0
+        self._retries = 0
 
         target_host, target_path = self._resolve_target()
         target_scheme = "https"
@@ -621,103 +627,112 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             return None
         body_bytes = self.rfile.read(content_length)
 
-        # ── Lossless working-set eviction ([forward_proxy] working_set, default ON for OpenAI/OpenRouter; Anthropic opt-in via working_set_anthropic = true; opt-out via working_set = false or X-ToolRecall-No-Working-Set: 1) ──
-        if (
-            method == "POST"
-            and body_bytes
-            and _is_dedup_path(target_path)
-            and (self.headers.get("X-ToolRecall-No-Working-Set") or "").strip()
-            not in ("1", "true", "yes")
-        ):
-            body_bytes, _ws_stats = _maybe_working_set_body(
-                body_bytes,
-                target_path,
-                agent_id=_resolve_request_agent(self.headers),
-                run_id=_resolve_run_id(self.headers),
-                upstream_host=target_host,
-            )
-            # Arm a measurement: the provider's prompt on this response minus the
-            # previous one is the real size of the eviction (the decision record
-            # only has the chars/4 estimate). Closed by _log_proxy_usage.
-            if _ws_stats and int(_ws_stats.get("saved_tokens") or 0) > 0:
-                note_wave(
-                    str(_ws_stats.get("session") or ""),
-                    int(_ws_stats.get("saved_tokens") or 0),
-                    int(_ws_stats.get("tail_tokens") or 0),
+        _t_ovh = time.perf_counter()
+        try:
+            # ── Lossless working-set eviction ([forward_proxy] working_set, default ON for OpenAI/OpenRouter; Anthropic opt-in via working_set_anthropic = true; opt-out via working_set = false or X-ToolRecall-No-Working-Set: 1) ──
+            if (
+                method == "POST"
+                and body_bytes
+                and _is_dedup_path(target_path)
+                and (self.headers.get("X-ToolRecall-No-Working-Set") or "").strip()
+                not in ("1", "true", "yes")
+            ):
+                body_bytes, _ws_stats = _maybe_working_set_body(
+                    body_bytes,
+                    target_path,
+                    agent_id=_resolve_request_agent(self.headers),
+                    run_id=_resolve_run_id(self.headers),
+                    upstream_host=target_host,
                 )
+                # Arm a measurement: the provider's prompt on this response minus the
+                # previous one is the real size of the eviction (the decision record
+                # only has the chars/4 estimate). Closed by _log_proxy_usage.
+                if _ws_stats and int(_ws_stats.get("saved_tokens") or 0) > 0:
+                    note_wave(
+                        str(_ws_stats.get("session") or ""),
+                        int(_ws_stats.get("saved_tokens") or 0),
+                        int(_ws_stats.get("tail_tokens") or 0),
+                    )
 
-        # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
-        # Rewrites duplicate large text blocks in chat-completions and
-        # messages bodies (keep-first; see _is_dedup_path). Runs BEFORE
-        # streaming detection and the cache key: streaming detection,
-        # canonicalization, hashing, forwarding and the stream tee all see
-        # the same body the provider will receive. Per-request opt-out:
-        # X-ToolRecall-No-Dedup (benchmark baseline arms use this).
-        profile_hint = (
-            self.headers.get("X-ToolRecall-Canonicalize") or ""
-        ).strip().lower() or _canonicalize_default()
-        if (
-            method == "POST"
-            and body_bytes
-            and _is_dedup_path(target_path)
-            and (self.headers.get("X-ToolRecall-No-Dedup") or "").strip()
-            not in ("1", "true", "yes")
-        ):
-            body_bytes, _dedup_stats = _maybe_dedup_body(body_bytes, profile=profile_hint)
-            # Wire-verified not-sent for THIS request (chars//4, same
-            # estimator as the dedup log line). Threaded to the usage
-            # row so every billed request carries its own Y.
-            _dedup_tokens = int(_dedup_stats["chars_saved"]) // 4 if _dedup_stats else 0
-            self._request_dedup_tokens = _dedup_tokens
-            if _dedup_stats and _dedup_tokens:
-                # Defer recording until we know the request is NOT served as an
-                # api_cache HIT, so cached replays never double-count dedup_stats.
-                self._request_dedup_by_tool = dict(_dedup_stats.get("by_tool") or {})
+            # ── Request-body dedup ([forward_proxy] dedup, default OFF) ─────
+            # Rewrites duplicate large text blocks in chat-completions and
+            # messages bodies (keep-first; see _is_dedup_path). Runs BEFORE
+            # streaming detection and the cache key: streaming detection,
+            # canonicalization, hashing, forwarding and the stream tee all see
+            # the same body the provider will receive. Per-request opt-out:
+            # X-ToolRecall-No-Dedup (benchmark baseline arms use this).
+            profile_hint = (
+                self.headers.get("X-ToolRecall-Canonicalize") or ""
+            ).strip().lower() or _canonicalize_default()
+            if (
+                method == "POST"
+                and body_bytes
+                and _is_dedup_path(target_path)
+                and (self.headers.get("X-ToolRecall-No-Dedup") or "").strip()
+                not in ("1", "true", "yes")
+            ):
+                body_bytes, _dedup_stats = _maybe_dedup_body(body_bytes, profile=profile_hint)
+                # Wire-verified not-sent for THIS request (chars//4, same
+                # estimator as the dedup log line). Threaded to the usage
+                # row so every billed request carries its own Y.
+                _dedup_tokens = int(_dedup_stats["chars_saved"]) // 4 if _dedup_stats else 0
+                self._request_dedup_tokens = _dedup_tokens
+                if _dedup_stats and _dedup_tokens:
+                    # Defer recording until we know the request is NOT served as an
+                    # api_cache HIT, so cached replays never double-count dedup_stats.
+                    self._request_dedup_by_tool = dict(_dedup_stats.get("by_tool") or {})
 
-        # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
-        if (
-            method == "POST"
-            and body_bytes
-            and _is_dedup_path(target_path)
-            and _stabilize_prefix_enabled(self.headers)
-        ):
-            body_bytes, _chars_stab = _stabilize_wire_prefix(profile_hint, body_bytes)
 
-        # ── P6 Egress Guard hook ──────────────────────────────────────────
-        if method in ("POST", "PUT", "PATCH") and body_bytes:
-            from toolrecall.egress import egress_mode_from_config, scan_egress
+            # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
+            if (
+                method == "POST"
+                and body_bytes
+                and _is_dedup_path(target_path)
+                and _stabilize_prefix_enabled(self.headers)
+            ):
+                body_bytes, _chars_stab = _stabilize_wire_prefix(profile_hint, body_bytes)
 
-            egress_mode, allow_rules = egress_mode_from_config()
-            if egress_mode != "off":
-                egress_res = scan_egress(body_bytes, mode=egress_mode, allow_rules=allow_rules)
-                matches = egress_res.get("matches", [])
-                allowed = egress_res.get("allowed", True)
-                if matches:
-                    try:
-                        self._client.send(
+            # ── P6 Egress Guard hook ──────────────────────────────────────────
+            if method in ("POST", "PUT", "PATCH") and body_bytes:
+                from toolrecall.egress import egress_mode_from_config, scan_egress
+
+                egress_mode, allow_rules = egress_mode_from_config()
+                if egress_mode != "off":
+                    egress_res = scan_egress(body_bytes, mode=egress_mode, allow_rules=allow_rules)
+                    matches = egress_res.get("matches", [])
+                    allowed = egress_res.get("allowed", True)
+                    if matches:
+                        try:
+                            self._client.send(
+                                {
+                                    "cmd": "egress_event",
+                                    "blocked": not allowed,
+                                    "rules": [m["rule"] for m in matches],
+                                    "mode": egress_mode,
+                                    "agent_id": _resolve_request_agent(self.headers),
+                                }
+                            )
+                        except Exception as e:
+                            log.debug("egress event notify failed: %s", e)
+                    if not allowed:
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        err_payload = json.dumps(
                             {
-                                "cmd": "egress_event",
-                                "blocked": not allowed,
+                                "error": "Blocked by ToolRecall egress guard",
                                 "rules": [m["rule"] for m in matches],
                             }
-                        )
-                    except Exception as e:
-                        log.debug("egress event notify failed: %s", e)
-                if not allowed:
-                    self.send_response(400)
-                    self.send_header("Content-Type", "application/json")
-                    err_payload = json.dumps(
-                        {
-                            "error": "Blocked by ToolRecall egress guard",
-                            "rules": [m["rule"] for m in matches],
-                        }
-                    ).encode("utf-8")
-                    self.send_header("Content-Length", str(len(err_payload)))
-                    self.end_headers()
-                    self.wfile.write(err_payload)
-                    return None
-                if egress_mode == "redact" and matches:
-                    body_bytes = egress_res["redacted_payload"]
+                        ).encode("utf-8")
+                        self.send_header("Content-Length", str(len(err_payload)))
+                        self.end_headers()
+                        self.wfile.write(err_payload)
+                        return None
+                    if egress_mode == "redact" and matches:
+                        body_bytes = egress_res["redacted_payload"]
+        finally:
+            self._overhead_ms = (
+                getattr(self, "_overhead_ms", 0.0) + (time.perf_counter() - _t_ovh) * 1000.0
+            )
         return body_bytes
 
     def _request_policy(
@@ -787,6 +802,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         ).strip().lower() in ("1", "true", "yes") or os.environ.get(
             "TOOLRECALL_IGNORE_GIT_CONTEXT", ""
         ).strip().lower() in ("1", "true", "yes")
+        _t_ovh = time.perf_counter()
         hash_body = body_bytes
         if canonical_profile and body_bytes:
             canonical = _canonicalize_body(canonical_profile, body_bytes, ignore_git=ignore_git)
@@ -797,7 +813,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
 
         # Build cache key: hash(method + host + path + body + auth_scope)
         auth_scope = _auth_scope(self.headers, target_path)
-        return _RequestPolicy(
+        policy = _RequestPolicy(
             no_cache=no_cache,
             sampled=sampled,
             canonical_profile=canonical_profile,
@@ -809,6 +825,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 method, target_host, target_path, hash_body, auth_scope=auth_scope
             ),
         )
+        self._overhead_ms = (
+            getattr(self, "_overhead_ms", 0.0) + (time.perf_counter() - _t_ovh) * 1000.0
+        )
+        return policy
 
     def _flush_dedup_stats(self, agent_id: str) -> None:
         by_tool = getattr(self, "_request_dedup_by_tool", None)
@@ -853,6 +873,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             body_bytes, profile=p.canonical_profile, cache_read_tokens=crt
         )
         body_model, body_session = _extract_model_session(body_bytes)
+        _now = time.perf_counter()
+        _req_start = getattr(self, "_req_start", _now)
         _log_proxy_usage(
             kind,
             target_host,
@@ -861,12 +883,18 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             "" if response_body is None else response_body,
             prompt_tokens_override=prompt_tokens or 0,
             usage=usage or None,
-            dedup_tokens=self._request_dedup_tokens,
+            dedup_tokens=getattr(self, "_request_dedup_tokens", 0),
             prefix_hash=p_hash,
             cache_bust_tokens=bust_tokens,
             agent_id=p.agent_id,
             model=body_model,
             session=p.run_id or body_session,
+            duration_ms=(_now - _req_start) * 1000.0,
+            upstream_ms=float(getattr(self, "_upstream_ms", 0.0)),
+            ttft_ms=float(getattr(self, "_ttft_ms", 0.0)),
+            overhead_ms=float(getattr(self, "_overhead_ms", 0.0)),
+            status_code=int(getattr(self, "_status_code", 0)),
+            retries=int(getattr(self, "_retries", 0)),
         )
         self._maybe_notify_attribution(
             method, target_path, body_bytes, usage=usage, prompt_tokens=prompt_tokens or 0
@@ -887,6 +915,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         n = self._replay_stream_from_cache(cached, target_host, target_path, p.request_hash)
         if n is None:
             return False
+        self._upstream_ms = 0.0
+        self._ttft_ms = 0.0
+        self._retries = 0
+        self._status_code = int(cached.get("status", 200))
         raw_cached_body = cached.get("body", "")
         usage = _try_parse_usage(raw_cached_body) or _parse_sse_usage_tail(raw_cached_body)
         self._record_usage(
@@ -911,7 +943,11 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         # (b) tee MISS streams into a non-stream cache entry.
         if p.canonical_profile:
             check_cmd = self._api_check_cmd(method, target_path, p)
+            _t_ipc = time.perf_counter()
             cached = self._client.send(check_cmd)
+            self._overhead_ms = (
+                getattr(self, "_overhead_ms", 0.0) + (time.perf_counter() - _t_ipc) * 1000.0
+            )
             _key_trace(
                 p.canonical_profile,
                 p.request_hash,
@@ -927,7 +963,11 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             #    race: r2 fired right after r1's stream end);
             #  - genuinely absent → go live.
             if tee_settle.wait_settled(p.request_hash):
+                _t_ipc = time.perf_counter()
                 cached = self._client.send(check_cmd)
+                self._overhead_ms = (
+                    getattr(self, "_overhead_ms", 0.0) + (time.perf_counter() - _t_ipc) * 1000.0
+                )
                 if self._replay_stream_hit(cached, method, target_host, target_path, body_bytes, p):
                     return
             # still a MISS → live streaming, which will tee the response.
@@ -975,6 +1015,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 else "opt-out header"
             ),
         )
+        _t_fwd = time.perf_counter()
         resp_status, resp_headers, resp_body = self._forward(
             method,
             target_host,
@@ -982,6 +1023,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             target_scheme,
             body_bytes,
         )
+        self._upstream_ms = (time.perf_counter() - _t_fwd) * 1000.0
+        self._status_code = int(resp_status or 0)
         resp_usage = _try_parse_usage(
             resp_body.decode("utf-8", "replace") if isinstance(resp_body, bytes) else resp_body
         )
@@ -1014,7 +1057,11 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         p: "_RequestPolicy",
     ) -> bool:
         """Replay a cached 2xx response. True when the HIT was written."""
+        _t_ipc = time.perf_counter()
         cached = self._client.send(self._api_check_cmd(method, target_path, p))
+        self._overhead_ms = (
+            getattr(self, "_overhead_ms", 0.0) + (time.perf_counter() - _t_ipc) * 1000.0
+        )
         if p.canonical_profile:
             _key_trace(
                 p.canonical_profile,
@@ -1036,6 +1083,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 _redact_path_secrets(target_path),
             )
             return False
+        self._upstream_ms = 0.0
+        self._ttft_ms = 0.0
+        self._retries = 0
+        self._status_code = int(cached.get("status", 200))
         log.info(
             "API CACHE HIT: %s %s%s (hash=%s, saved ~%s tokens)",
             method,
@@ -1105,6 +1156,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             target_scheme,
             body_bytes,
         )
+        self._upstream_ms = (time.perf_counter() - _t_fwd) * 1000.0
+        self._status_code = int(resp_status or 0)
         log.info(
             "API FORWARD DONE: %s %s%s status=%d dur=%.0fms bytes=%d",
             method,
@@ -1323,6 +1376,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
 
         last: tuple | None = None
         for n in range(1, max_attempts + 1 if do_retry else 2):
+            self._retries = n - 1
             try:
                 status, headers, resp_body = attempt()
             except Exception:
@@ -1491,10 +1545,33 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 host,
                 e,
             )
+            self._status_code = 502
+            self._upstream_ms = 0.0
+            self._ttft_ms = 0.0
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps({"error": f"HTTPS connection failed: {e}"}).encode())
+            body_model, body_session = _extract_model_session(body or b"")
+            _now = time.perf_counter()
+            _req_start = getattr(self, "_req_start", _now)
+            _log_proxy_usage(
+                "STREAM",
+                host,
+                path,
+                request_hash or "",
+                prompt_tokens_override=max(1, len(body) // 4) if body else 0,
+                dedup_tokens=dedup_tokens,
+                agent_id=_resolve_request_agent(self.headers),
+                model=body_model,
+                session=_resolve_run_id(self.headers) or body_session,
+                duration_ms=(_now - _req_start) * 1000.0,
+                upstream_ms=0.0,
+                ttft_ms=0.0,
+                overhead_ms=float(getattr(self, "_overhead_ms", 0.0)),
+                status_code=502,
+                retries=0,
+            )
             return
 
         # Register the in-flight tee BEFORE forwarding so concurrent r2 waits
@@ -1523,10 +1600,16 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         # always reference it (empty → estimate fallback path).
         usage_head = b""
         usage_tail = b""
+        self._ttft_ms = 0.0
+        self._status_code = 0
+        self._upstream_ms = 0.0
+        first_chunk_seen = False
+        _t_up = time.perf_counter()
 
         try:
             conn.request(method, path, body=body or None, headers=headers)
             resp = conn.getresponse()
+            self._status_code = int(resp.status)
 
             # Relay status line
             self.send_response(resp.status)
@@ -1557,6 +1640,9 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 chunk = resp.read(4096)
                 if not chunk:
                     break
+                if not first_chunk_seen:
+                    self._ttft_ms = (time.perf_counter() - _t_up) * 1000.0
+                    first_chunk_seen = True
                 self.wfile.write(chunk)
                 self.wfile.flush()
                 if canonical_profile:
@@ -1584,11 +1670,14 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 _redact_path_secrets(path),
                 e,
             )
+            if getattr(self, "_status_code", 0) < 400:
+                self._status_code = 599
             try:
                 self.wfile.write(b"\n\n[ToolRecall streaming error]\n")
             except Exception:
                 pass
         finally:
+            self._upstream_ms = (time.perf_counter() - _t_up) * 1000.0
             # Settle on EVERY exit path (stored, discarded-truncated, relay
             # error) — a leaked registration would stall racing duplicates
             # until the 10s stale sweep.
@@ -1618,6 +1707,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             body or b"", profile=canonical_profile or "", cache_read_tokens=crt
         )
         body_model, body_session = _extract_model_session(body or b"")
+        _now = time.perf_counter()
+        _req_start = getattr(self, "_req_start", _now)
         _log_proxy_usage(
             "STREAM",
             host,
@@ -1634,6 +1725,12 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             agent_id=_resolve_request_agent(self.headers),
             model=body_model,
             session=_resolve_run_id(self.headers) or body_session,
+            duration_ms=(_now - _req_start) * 1000.0,
+            upstream_ms=float(getattr(self, "_upstream_ms", 0.0)),
+            ttft_ms=float(getattr(self, "_ttft_ms", 0.0)),
+            overhead_ms=float(getattr(self, "_overhead_ms", 0.0)),
+            status_code=int(getattr(self, "_status_code", 0)),
+            retries=int(getattr(self, "_retries", 0)),
         )
         self._maybe_notify_attribution(
             method, path, body or b"", usage=usage, prompt_tokens=pt_est if not usage else 0

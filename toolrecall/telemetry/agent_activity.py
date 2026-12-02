@@ -24,7 +24,7 @@ import os
 import time
 from collections import defaultdict
 
-from toolrecall.telemetry import usage_lane
+from toolrecall.telemetry import local_metrics, usage_lane
 
 # Tool-read caches. ``llm_passthrough`` rows are proxied LLM calls (a miss by
 # definition) and ``api_cache`` is LLM-response replay — counting either would
@@ -68,7 +68,7 @@ def _cache_by_agent(agent_stats: list[dict], cut: float) -> dict[str, dict]:
 
 
 def _traffic_by_agent(rows: list[dict], cut: float) -> dict[str, dict]:
-    """agent -> host -> {requests, replayed, replay_tokens, dedup, billed, sessions} for window."""
+    """agent -> host -> traffic, replay/dedup, latency lists, and upstream error/retry counts."""
     out: dict[str, dict[str, dict]] = defaultdict(dict)
     for r in rows:
         try:
@@ -88,16 +88,44 @@ def _traffic_by_agent(rows: list[dict], cut: float) -> dict[str, dict]:
                 "dedup": 0,
                 "billed": 0.0,
                 "sessions": set(),
+                "miss_durations": [],
+                "hit_durations": [],
+                "ttft_values": [],
+                "overhead_values": [],
+                "upstream_errors": 0,
+                "upstream_retries": 0,
+                "upstream_errors_by_status": {},
             },
         )
-        if (r.get("cache_status") or "").upper() == "HIT":
+        is_hit = (r.get("cache_status") or "").upper() == "HIT"
+        dur = local_metrics._safe_float(r.get("duration_ms"))
+        ovh = local_metrics._safe_float(r.get("overhead_ms"))
+        if ovh > 0.0:
+            slot["overhead_values"].append(ovh)
+        if is_hit:
             slot["replayed"] += 1  # answered from api_cache: never reached the provider
             try:
                 slot["replay_tokens"] += int(float(r.get("prompt_tokens") or 0))
             except (TypeError, ValueError):
                 pass
+            if dur > 0.0:
+                slot["hit_durations"].append(dur)
             continue
         slot["requests"] += 1
+        if dur > 0.0:
+            slot["miss_durations"].append(dur)
+        ttft = local_metrics._safe_float(r.get("ttft_ms"))
+        if ttft > 0.0:
+            slot["ttft_values"].append(ttft)
+        sc = local_metrics._safe_int(r.get("status_code"))
+        if sc >= 400:
+            slot["upstream_errors"] += 1
+            sc_key = str(sc)
+            errs = slot["upstream_errors_by_status"]
+            errs[sc_key] = errs.get(sc_key, 0) + 1
+        ret = local_metrics._safe_int(r.get("retries"))
+        if ret > 0:
+            slot["upstream_retries"] += ret
         try:
             slot["dedup"] += int(float(r.get("dedup_tokens") or 0))
         except (TypeError, ValueError):
@@ -205,6 +233,13 @@ def collect(
                     "dedup": 0,
                     "billed": 0.0,
                     "sessions": set(),
+                    "_miss_durations": [],
+                    "_hit_durations": [],
+                    "_ttft_values": [],
+                    "_overhead_values": [],
+                    "upstream_errors": 0,
+                    "upstream_retries": 0,
+                    "upstream_errors_by_status": {},
                 },
             )
             p["hosts"].append(host)
@@ -214,8 +249,22 @@ def collect(
             p["dedup"] += t["dedup"]
             p["billed"] += t["billed"]
             p["sessions"] |= t["sessions"]
+            p["_miss_durations"].extend(t["miss_durations"])
+            p["_hit_durations"].extend(t["hit_durations"])
+            p["_ttft_values"].extend(t["ttft_values"])
+            p["_overhead_values"].extend(t["overhead_values"])
+            p["upstream_errors"] += t["upstream_errors"]
+            p["upstream_retries"] += t["upstream_retries"]
+            for sc_key, cnt in t["upstream_errors_by_status"].items():
+                p["upstream_errors_by_status"][sc_key] = (
+                    p["upstream_errors_by_status"].get(sc_key, 0) + cnt
+                )
         plist = []
         for prov, p in sorted(provs.items(), key=lambda kv: -kv[1]["requests"]):
+            miss_durations = p.pop("_miss_durations")
+            hit_durations = p.pop("_hit_durations")
+            ttft_values = p.pop("_ttft_values")
+            overhead_values = p.pop("_overhead_values")
             p["sessions"] = len(p["sessions"])
             p.update(
                 removed=0,
@@ -224,6 +273,11 @@ def collect(
                 counterfactual_peak=0,
                 list_price_saved_usd=None,
                 price_basis="list",
+                latency_p50_ms=round(local_metrics.percentile(miss_durations, 50.0), 2),
+                latency_p95_ms=round(local_metrics.percentile(miss_durations, 95.0), 2),
+                hit_p50_ms=round(local_metrics.percentile(hit_durations, 50.0), 2),
+                ttft_p50_ms=round(local_metrics.percentile(ttft_values, 50.0), 2),
+                overhead_p50_ms=round(local_metrics.percentile(overhead_values, 50.0), 2),
             )
             if (agent, prov) in lanes_with_waves:
                 try:

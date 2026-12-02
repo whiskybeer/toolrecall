@@ -16,6 +16,7 @@ module creates the CSV if missing — readers that must not do that import
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -278,6 +279,21 @@ def _measure_pending_wave(
     )
 
 
+def _safe_float(val: float | int | str | None) -> float:
+    try:
+        parsed = float(val or 0.0)
+        return parsed if math.isfinite(parsed) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _safe_int(val: int | float | str | None) -> int:
+    try:
+        return int(val or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _log_proxy_usage(
     cache_status: str,
     target_host: str,
@@ -293,6 +309,12 @@ def _log_proxy_usage(
     model: str = "",
     session: str = "",
     provider: str = "",
+    duration_ms: float = 0.0,
+    upstream_ms: float = 0.0,
+    ttft_ms: float = 0.0,
+    overhead_ms: float = 0.0,
+    status_code: int = 0,
+    retries: int = 0,
 ) -> None:
     """Append one usage row to the proxy_usage.csv log.
 
@@ -319,6 +341,12 @@ def _log_proxy_usage(
         model: request "model" field as sent upstream.
         session: run/session id (X-ToolRecall-Run-Id, TOOLRECALL_RUN_ID, or
             body metadata.user_id) — the key that makes per-session joins exact.
+        duration_ms: total end-to-end proxy request duration in milliseconds.
+        upstream_ms: time spent waiting on upstream API in milliseconds.
+        ttft_ms: time to first non-empty stream chunk from upstream in ms.
+        overhead_ms: ToolRecall processing overhead (rewrites, hashing, IPC) in ms.
+        status_code: upstream or replayed HTTP status code (599 = aborted stream).
+        retries: number of upstream retry attempts performed (0 on 1st try).
     """
     if usage is None:
         usage = _try_parse_usage(body)
@@ -376,6 +404,12 @@ def _log_proxy_usage(
         cost_usd = 0.0
         cache_discount_usd = 0.0
     safe_path = _redact_path_secrets(target_path)
+    dur_val = _safe_float(duration_ms)
+    up_val = _safe_float(upstream_ms)
+    ttft_val = _safe_float(ttft_ms)
+    ovh_val = _safe_float(overhead_ms)
+    sc_val = _safe_int(status_code)
+    ret_val = _safe_int(retries)
     ts = time.time()
     _measure_pending_wave(
         session,
@@ -416,7 +450,9 @@ def _log_proxy_usage(
                     f",{_csv_escape(safe_path)},{_csv_escape(request_hash[:16])}"
                     f",{pt},{ct},{crt},{cwt},{cost_usd:.6f},{dedup_tokens},"
                     f"{cache_discount_usd:.6f},{_csv_escape(prefix_hash)},{int(cache_bust_tokens)},"
-                    f"{_csv_escape(agent_id)},{_csv_escape(model)},{_csv_escape(session)}\n"
+                    f"{_csv_escape(agent_id)},{_csv_escape(model)},{_csv_escape(session)},"
+                    f"{dur_val:.1f},{up_val:.1f},{ttft_val:.1f},{ovh_val:.1f},"
+                    f"{sc_val},{ret_val}\n"
                 )
         except OSError:
             pass  # best-effort — never break the proxy over a log write
