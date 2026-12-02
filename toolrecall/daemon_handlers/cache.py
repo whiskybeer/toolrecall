@@ -38,7 +38,11 @@ from toolrecall.caching.work_ledger import (
     work_store as _work_store,
 )
 from toolrecall.engine.gc import invalidate_all
-from toolrecall.telemetry.local_metrics import cache_internals_snapshot
+from toolrecall.security import SecurityGate
+from toolrecall.telemetry.local_metrics import (
+    cache_internals_snapshot,
+    record_security_event,
+)
 from toolrecall.telemetry.stats import record_stub_decline as _record_stub_decline
 from toolrecall.telemetry.stats import (
     _record as _cache_record,
@@ -51,6 +55,22 @@ def _record_tool_failure_best_effort(tool: str, args: dict, err: str) -> None:
     from toolrecall.daemon import _record_tool_failure_best_effort as _fn
 
     _fn(tool, args, err)
+
+
+def _record_security_block(req: dict, err: str, surface: str, target: str) -> None:
+    """Record a SecurityGate block event without exposing payloads or command args."""
+    record_security_event(
+        rule=SecurityGate.classify_error(err),
+        action="block",
+        agent_id=str(req.get("agent_id") or req.get("client") or ""),
+        surface=surface,
+        target=target,
+    )
+
+
+def _cmd_executable(cmd: Any) -> str:
+    text = str(cmd or "").strip()
+    return text.split()[0][:64] if text else ""
 
 
 class CacheHandlersMixin:
@@ -73,6 +93,7 @@ class CacheHandlersMixin:
             path, req.get("client"), remote=bool(req.get("_remote"))
         )
         if err:
+            _record_security_block(req, err, "cached_read", path)
             return {"error": err}
         bypass = req.get("bypass_cache", False)
         if bypass:
@@ -151,6 +172,7 @@ class CacheHandlersMixin:
             inner, req.get("client"), remote=bool(req.get("_remote"))
         )
         if err:
+            _record_security_block(req, err, "cached_shell_exec", _cmd_executable(inner))
             return {"error": err}
         from toolrecall.cache import cached_shell_exec
 
@@ -176,6 +198,7 @@ class CacheHandlersMixin:
         client = req.get("client")
         err = self.security.check_terminal_for(command, client, remote=bool(req.get("_remote")))
         if err:
+            _record_security_block(req, err, "cached_terminal", _cmd_executable(command))
             return {"error": err}
         if not command:
             return {"error": "Missing 'command'"}
@@ -221,6 +244,7 @@ class CacheHandlersMixin:
             path, req.get("client"), remote=bool(req.get("_remote"))
         )
         if err:
+            _record_security_block(req, err, "cached_write", path)
             return {"error": err}
         result = _cache_write(path, content, ns=req.get("_ns", ""), client=req.get("client", ""))
         # Track write as dirty for context tracker
@@ -249,6 +273,7 @@ class CacheHandlersMixin:
             path, req.get("client"), remote=bool(req.get("_remote"))
         )
         if err:
+            _record_security_block(req, err, "cached_patch", path)
             return {"error": err}
         result = _cache_patch(
             path,
@@ -398,6 +423,9 @@ class CacheHandlersMixin:
     def _handle_invalidate(self, req: dict) -> dict:
         err = self.security.check_invalidate()
         if err:
+            _record_security_block(
+                req, err, "cache_invalidate", str(req.get("scope", "agent"))
+            )
             return {"error": err}
         scope = req.get("scope", "agent")
         if scope not in ("agent", "api"):

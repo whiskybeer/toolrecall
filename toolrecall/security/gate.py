@@ -86,6 +86,30 @@ class SecurityGate:
         self.remote_policy = getattr(cfg, "network_clients", {})
         self.logger = logging.getLogger(__name__)
 
+    @staticmethod
+    def classify_error(err: str) -> str:
+        """Map a SecurityGate error string to a normalized rule name."""
+        msg = str(err or "")
+        if "matches a sensitive file pattern" in msg:
+            return "sensitive_file"
+        if msg.startswith("Path not allowed:"):
+            return "path_not_allowed"
+        if msg.startswith("cached_terminal is disabled"):
+            return "terminal_disabled"
+        if "Terminal command not allowed by regex allowlist" in msg:
+            return "terminal_allowlist"
+        if msg.startswith("cache_invalidate is disabled"):
+            return "invalidate_disabled"
+        if msg.startswith("MCP multiplexer is disabled") or "not in allowed_servers" in msg:
+            return "mcp_server_denied"
+        if msg.startswith("ToolRecall MCP Access Control:"):
+            return "mcp_tool_keyword"
+        if msg.startswith("Cognitive scan blocked:"):
+            return "cognitive_scan"
+        if msg.startswith("AST injection blocked:"):
+            return "ast_injection"
+        return "security_block"
+
     def effective_policy(self, client: str | None, remote: bool = False) -> dict:
         """Resolve the effective [mcp] policy for one agent request.
 

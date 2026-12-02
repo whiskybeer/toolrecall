@@ -36,6 +36,7 @@ from toolrecall.engine.lru import (
     _skill_cache_lock,
 )
 from toolrecall.engine.ttl import _max_file_bytes
+from toolrecall.telemetry.local_metrics import record_security_event
 from toolrecall.telemetry.stats import (
     _estimate_tokens,
     _record,
@@ -144,6 +145,13 @@ def cached_read(
 
     # Security: reject sensitive paths BEFORE any cache access
     if _is_sensitive_path(path):
+        record_security_event(
+            rule="sensitive_file",
+            action="block",
+            agent_id=str(agent_id or client or ""),
+            surface="cached_read",
+            target=path,
+        )
         return {"error": "Security: path matches sensitive file pattern, refusing to read."}
 
     if not os.path.exists(path):

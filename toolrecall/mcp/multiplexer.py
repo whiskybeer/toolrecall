@@ -17,6 +17,7 @@ import weakref
 
 from toolrecall import __version__
 from toolrecall import mcp_catalog
+from toolrecall.telemetry.local_metrics import record_mcp_call, record_mcp_lifecycle
 
 
 # ─── Live MCP session registry (leak guard) ───────────────────────────────
@@ -474,59 +475,78 @@ class MCPMultiplexer:
 
     def _ensure_server(self, name_lower: str) -> str | None:
         """Start server if needed. Returns error message or None on success."""
+        lifecycle_event: str | None = None
+        start_ms: float = 0.0
+        err_msg: str | None = None
+
         with self._lock:
             if self._closed:
                 return f"{name_lower}: multiplexer is shut down"
+            was_restart = False
             if name_lower in self._sessions:
                 existing = self._sessions[name_lower]
                 if existing.running:
-                    return None  # Already running
-                # Stale session — restart
-                self._sessions.pop(name_lower, None)
+                    lifecycle_event = "warm_reuse"
+                else:
+                    # Stale session — restart
+                    self._sessions.pop(name_lower, None)
+                    was_restart = True
 
-            config = self._configs.get(name_lower)
-            if not config:
-                return f"MCP server '{name_lower}' not configured"
+            if lifecycle_event is None:
+                config = self._configs.get(name_lower)
+                if not config:
+                    return f"MCP server '{name_lower}' not configured"
 
-            session: MCPClientSession | None = None
-            try:
-                session = MCPClientSession(
-                    name=config["name"],
-                    command=config["command"],
-                    args=config["args"],
-                    env=config["env"],
-                    # getattr: a custom/older config object may predate the flag
-                    scoped_env=bool(getattr(self.cfg, "mcp_multiplex_scoped_env", False)),
-                    env_passthrough=config.get("env_passthrough", ()),
-                )
-                init_resp = session.initialize()
-                if "error" in init_resp:
-                    session.shutdown()
-                    return f"{name_lower}: init failed — {init_resp['error'].get('message', 'unknown')}"
-                # Fetch tools for warmup
-                tools = session.list_tools()
-                self._annotations[name_lower] = {
-                    t["name"].lower(): t.get("annotations") or {}
-                    for t in tools
-                    if isinstance(t, dict) and t.get("name")
-                }
-                self._sessions[name_lower] = session
-                # A running server is the only place tool schemas can come
-                # from (the registry carries command lines, not schemas) —
-                # persist them so the gateway can advertise them later
-                # without paying this cold start inside tools/list.
-                mcp_catalog.store(self._catalog_path, config["name"], tools)
-                print(f"  ✓ {name_lower}: {len(tools)} tools started on-demand")
-            except Exception as e:
-                if session is not None:
-                    try:
+                session: MCPClientSession | None = None
+                t0 = time.perf_counter()
+                try:
+                    session = MCPClientSession(
+                        name=config["name"],
+                        command=config["command"],
+                        args=config["args"],
+                        env=config["env"],
+                        # getattr: a custom/older config object may predate the flag
+                        scoped_env=bool(getattr(self.cfg, "mcp_multiplex_scoped_env", False)),
+                        env_passthrough=config.get("env_passthrough", ()),
+                    )
+                    init_resp = session.initialize()
+                    if "error" in init_resp:
                         session.shutdown()
-                    except Exception as shutdown_err:
-                        logging.getLogger("toolrecall.daemon").debug(
-                            "cleanup shutdown failed for %s: %s", name_lower, shutdown_err
-                        )
-                return f"{name_lower}: start failed — {e}"
-        return None
+                        start_ms = (time.perf_counter() - t0) * 1000.0
+                        lifecycle_event = "start_error"
+                        err_msg = f"{name_lower}: init failed — {init_resp['error'].get('message', 'unknown')}"
+                    else:
+                        # Fetch tools for warmup
+                        tools = session.list_tools()
+                        self._annotations[name_lower] = {
+                            t["name"].lower(): t.get("annotations") or {}
+                            for t in tools
+                            if isinstance(t, dict) and t.get("name")
+                        }
+                        self._sessions[name_lower] = session
+                        # A running server is the only place tool schemas can come
+                        # from (the registry carries command lines, not schemas) —
+                        # persist them so the gateway can advertise them later
+                        # without paying this cold start inside tools/list.
+                        mcp_catalog.store(self._catalog_path, config["name"], tools)
+                        print(f"  ✓ {name_lower}: {len(tools)} tools started on-demand")
+                        start_ms = (time.perf_counter() - t0) * 1000.0
+                        lifecycle_event = "restart" if was_restart else "cold_start"
+                except Exception as e:
+                    start_ms = (time.perf_counter() - t0) * 1000.0
+                    lifecycle_event = "start_error"
+                    if session is not None:
+                        try:
+                            session.shutdown()
+                        except Exception as shutdown_err:
+                            logging.getLogger("toolrecall.daemon").debug(
+                                "cleanup shutdown failed for %s: %s", name_lower, shutdown_err
+                            )
+                    err_msg = f"{name_lower}: start failed — {e}"
+
+        if lifecycle_event is not None:
+            record_mcp_lifecycle(name_lower, lifecycle_event, start_ms=start_ms)
+        return err_msg
 
     def tool_annotations(self, server: str, tool: str) -> dict | None:
         """Annotations for a tool from the last tools/list of ``server``.
@@ -754,7 +774,36 @@ class MCPMultiplexer:
                 return {"error": f"MCP server '{server}' not available"}
 
         # Execute outside global multiplexer lock (session has its own lock)
-        resp = session.call_tool(tool, arguments or {})
+        t_call = time.perf_counter()
+        try:
+            resp = session.call_tool(tool, arguments or {})
+        except Exception as exc:
+            duration_ms = (time.perf_counter() - t_call) * 1000.0
+            exc_text = str(exc).lower()
+            is_timeout = "timeout" in exc_text or "timed out" in exc_text
+            record_mcp_call(
+                server_lower,
+                tool,
+                duration_ms=duration_ms,
+                error=True,
+                timeout=is_timeout,
+            )
+            raise
+
+        duration_ms = (time.perf_counter() - t_call) * 1000.0
+        is_err = isinstance(resp, dict) and (
+            "error" in resp
+            or (isinstance(resp.get("result"), dict) and resp["result"].get("isError") is True)
+        )
+        err_text = str(resp.get("error", "")).lower() if is_err else ""
+        is_timeout = is_err and ("timeout" in err_text or "timed out" in err_text)
+        record_mcp_call(
+            server_lower,
+            tool,
+            duration_ms=duration_ms,
+            error=is_err,
+            timeout=is_timeout,
+        )
 
         with self._lock:
             self._last_use[server_lower] = time.time()

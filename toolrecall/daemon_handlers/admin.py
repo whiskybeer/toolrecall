@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from toolrecall.cache import _record as _cache_record
 from toolrecall.docs import docs_get_page as _docs_get_page, docs_search as _docs_search
 from toolrecall.keys import content_digest
+from toolrecall.telemetry.local_metrics import record_security_event
 from toolrecall.transport import PROTOCOL_VERSION
 
 
@@ -329,4 +330,11 @@ class AdminHandlersMixin:
             rule_path = str(rules or "")
         path = rule_path or str(req.get("host", "egress"))
         _cache_record("egress_guard", hit=bool(req.get("blocked", False)), path=path)
+        record_security_event(
+            rule="egress_guard",
+            action=("block" if req.get("blocked") else str(req.get("mode") or "warn")),
+            agent_id=str(req.get("agent_id") or ""),
+            surface="proxy_egress",
+            target=path,
+        )
         return {"ok": True}

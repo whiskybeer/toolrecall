@@ -27,6 +27,8 @@ from toolrecall.caching.mcp import (
     mcp_tool_is_cacheable as _mcp_tool_is_cacheable,
     revalidate_mcp_entry as _revalidate_mcp_entry,
 )
+from toolrecall.security import SecurityGate
+from toolrecall.telemetry.local_metrics import record_security_event
 from toolrecall.telemetry.stats import _record as _cache_record
 
 
@@ -42,6 +44,17 @@ def _record_tool_failure_best_effort(tool: str, args: dict, err: str) -> None:
     _fn(tool, args, err)
 
 
+def _record_mcp_security_block(req: dict, err: str, server: str, tool: str = "") -> None:
+    """Record an MCP SecurityGate block event without storing tool arguments."""
+    record_security_event(
+        rule=SecurityGate.classify_error(err),
+        action="block",
+        agent_id=str(req.get("agent_id") or req.get("client") or ""),
+        surface="mcp_call",
+        target=f"{server}/{tool}" if tool else server,
+    )
+
+
 class McpHandlersMixin:
     """MCP multiplexer and MCP-cache RPC handlers mixed into ``DaemonServer``."""
 
@@ -55,13 +68,14 @@ class McpHandlersMixin:
 
         Request: {"cmd": "mcp_call", "server": "github", "tool": "list_issues", "arguments": {...}}
         """
-        err = self.security.check_mcp_server(req.get("server", ""))
-        if err:
-            return {"error": err}
-
         server = req.get("server", "")
         tool = req.get("tool", "")
         arguments = req.get("arguments", {})
+
+        err = self.security.check_mcp_server(server)
+        if err:
+            _record_mcp_security_block(req, err, server, tool)
+            return {"error": err}
 
         if not server:
             return {"error": "Missing 'server'"}
@@ -71,6 +85,7 @@ class McpHandlersMixin:
         # MCP Keyword Access Control check
         sandbox_err = self.security.check_mcp_tool_access(tool)
         if sandbox_err:
+            _record_mcp_security_block(req, sandbox_err, server, tool)
             return {"error": sandbox_err}
 
         # ═══ Security scan: cognitive + AST injection ═══
@@ -79,10 +94,12 @@ class McpHandlersMixin:
         cog_err = self.security.cognitive_scan_arguments(arguments)
         if cog_err:
             print(f"[ToolRecall] Cognitive scan blocked MCP call: {server}/{tool}")
+            _record_mcp_security_block(req, cog_err, server, tool)
             return {"error": cog_err}
         ast_err = self.security.check_ast_injection(arguments)
         if ast_err:
             print(f"[ToolRecall] AST injection blocked MCP call: {server}/{tool}")
+            _record_mcp_security_block(req, ast_err, server, tool)
             return {"error": ast_err}
 
         from toolrecall.egress import egress_mode_from_config, scan_egress
@@ -101,6 +118,13 @@ class McpHandlersMixin:
                     "egress_guard",
                     hit=not allowed,
                     path=f"{server}/{tool}",
+                )
+                record_security_event(
+                    rule="egress_guard",
+                    action=("block" if not allowed else egress_mode),
+                    agent_id=str(req.get("agent_id") or req.get("client") or ""),
+                    surface="mcp_egress",
+                    target=",".join(m["rule"] for m in matches),
                 )
             if not allowed:
                 rules = [m["rule"] for m in matches]
@@ -275,6 +299,7 @@ class McpHandlersMixin:
         """List available multiplexed MCP servers with their tools."""
         err = self.security.check_mcp_server("_any")
         if err:
+            _record_mcp_security_block(req, err, "_any")
             return {"error": err}
         servers = self.multiplexer.list_servers()
         return {"result": servers}
@@ -288,6 +313,7 @@ class McpHandlersMixin:
         """
         err = self.security.check_mcp_server("_any")
         if err:
+            _record_mcp_security_block(req, err, "_any")
             return {"error": err}
         return {"result": {"servers": self.multiplexer.catalog()}}
 
