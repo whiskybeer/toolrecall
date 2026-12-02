@@ -16,6 +16,8 @@ import json
 import os
 import unittest
 
+from tests._hypothesis_budget import examples
+
 try:
     from hypothesis import HealthCheck, given, settings
     from hypothesis import strategies as st
@@ -165,9 +167,20 @@ if _HAVE_HYPOTHESIS:
     _ARG_DICTS = st.dictionaries(_KEYS, _JSON_VALUES, max_size=6)
 
     class TestToolKeyProperties(unittest.TestCase):
-        """The primitive contract — order invariance, injectivity, binding."""
+        """The primitive contract — order invariance, injectivity, binding.
 
-        @settings(suppress_health_check=[HealthCheck.too_slow], max_examples=150)
+        ``deadline=None`` matches ``test_properties.py``: Hypothesis' default
+        200 ms *wall-clock* deadline measures the machine, not the code. On this
+        project's own dev VM (2 vCPU shared with a live daemon and parallel
+        agent sessions) a 0.28 ms test was observed at 480 ms and failed the gate
+        as ``FlakyFailure``. These are pure functions with golden vectors in
+        ``tests/golden_keys.json`` pinning the bytes, so a wall-clock budget adds
+        no signal here.
+        """
+
+        @settings(
+            suppress_health_check=[HealthCheck.too_slow], max_examples=examples(150), deadline=None
+        )
         @given(arg_dicts=_ARG_DICTS)
         def test_kwarg_insertion_order_invariance(self, arg_dicts):
             """Permuting dict insertion order must not change any key byte."""
@@ -181,7 +194,9 @@ if _HAVE_HYPOTHESIS:
                     _legacy_preimage("t", (), dict(shuffled)),
                 )
 
-        @settings(suppress_health_check=[HealthCheck.too_slow], max_examples=150)
+        @settings(
+            suppress_health_check=[HealthCheck.too_slow], max_examples=examples(150), deadline=None
+        )
         @given(arg_dicts=_ARG_DICTS)
         def test_any_arg_difference_changes_digest(self, arg_dicts):
             """Mutating any value must change the bound digest (collision-free
@@ -194,7 +209,9 @@ if _HAVE_HYPOTHESIS:
             mutated[k] = object()  # non-JSON-safe → str-coerced, differs from any JSON value
             self.assertNotEqual(tool_key("t", (), mutated), base)
 
-        @settings(suppress_health_check=[HealthCheck.too_slow], max_examples=100)
+        @settings(
+            suppress_health_check=[HealthCheck.too_slow], max_examples=examples(100), deadline=None
+        )
         @given(t1=_KEYS, t2=_KEYS, a1=_ARG_DICTS, a2=_ARG_DICTS)
         def test_tool_name_binds_into_digest(self, t1, t2, a1, a2):
             """Digest path binds the tool name: same args, different tool →
@@ -210,7 +227,7 @@ if _HAVE_HYPOTHESIS:
                 tool_key(t2, (), a1, digest=False),
             )
 
-        @settings(max_examples=100)
+        @settings(max_examples=examples(100), deadline=None)
         @given(args=st.lists(st.text(max_size=20), max_size=4))
         def test_positional_args_normalized_as_strings(self, args):
             """Positional args coerce to str under _pos (legacy contract)."""

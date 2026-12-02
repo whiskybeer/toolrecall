@@ -131,7 +131,13 @@ class ShouldSkipTest(_Base):
 
     def test_workspace_reads_still_go_through_the_shim(self):
         self._load()
-        self.assertFalse(shim_mod._should_skip(os.path.join(self._tmp.name, "proj", "main.py")))
+        # Deliberately NOT derived from self._tmp: the default skip list covers
+        # /proc, /sys and /dev, and this suite's gate runs with its scratch on
+        # tmpfs (/dev/shm/...). A temp-derived path would then be skipped by the
+        # /dev rule and this test would be asserting the skip list instead of
+        # the workspace rule. _should_skip() is a plain prefix match, so the
+        # path needs to be outside the control plane, not to exist.
+        self.assertFalse(shim_mod._should_skip("/workspace/proj/main.py"))
 
     def test_opt_out_restores_full_interception(self):
         with mock.patch.object(

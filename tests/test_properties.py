@@ -34,6 +34,8 @@ import tempfile  # noqa: E402
 import tomllib  # noqa: E402
 import unittest  # noqa: E402
 
+from tests._hypothesis_budget import examples
+
 from hypothesis import given, settings, strategies as st  # noqa: E402
 
 from toolrecall.normalizer import normalize_command, normalize_json, normalize_tool_args  # noqa: E402
@@ -81,13 +83,13 @@ safe_basenames = st.text(
 
 class TestNormalizerProperties(unittest.TestCase):
     @given(json_values)
-    @settings(max_examples=200, deadline=None)
+    @settings(max_examples=examples(200), deadline=None)
     def test_deterministic_same_input_same_key(self, v):
         """Same input always normalizes to the same string."""
         assert normalize_json(v) == normalize_json(v)
 
     @given(st.dictionaries(st.text(min_size=1, max_size=16), json_values, max_size=8))
-    @settings(max_examples=200, deadline=None)
+    @settings(max_examples=examples(200), deadline=None)
     def test_key_order_independent(self, d):
         """Insertion order must not affect the normalized key."""
         reordered = dict(reversed(list(d.items())))
@@ -97,7 +99,7 @@ class TestNormalizerProperties(unittest.TestCase):
         st.text(alphabet=string.printable, min_size=0, max_size=30),
         st.lists(st.text(alphabet=string.printable, min_size=0, max_size=10), max_size=5),
     )
-    @settings(max_examples=200, deadline=None)
+    @settings(max_examples=examples(200), deadline=None)
     def test_whitespace_and_list_order_independent(self, s, lst):
         """Stripping whitespace and sorting primitive lists must not change
         the key for semantically-equal inputs."""
@@ -110,7 +112,7 @@ class TestNormalizerProperties(unittest.TestCase):
         ), f"order/whitespace sensitivity: {a!r} vs {b!r}"
 
     @given(tool_args)
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_noise_keys_never_affect_key(self, args):
         """Adding NON_SEMANTIC keys must never change the cache key."""
         noisy = dict(args)
@@ -119,7 +121,7 @@ class TestNormalizerProperties(unittest.TestCase):
         assert normalize_tool_args(args) == normalize_tool_args(noisy)
 
     @given(json_values)
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_output_is_valid_json(self, v):
         """Output must be parseable JSON (it feeds json.loads-based hashing)."""
         import json
@@ -127,14 +129,14 @@ class TestNormalizerProperties(unittest.TestCase):
         json.loads(normalize_json(v))
 
     @given(st.text(min_size=0, max_size=40))
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_normalize_command_idempotent(self, cmd):
         """normalize_command(normalize_command(c)) == normalize_command(c)."""
         once = normalize_command(cmd)
         assert normalize_command(once) == once
 
     @given(st.text(alphabet=string.printable, min_size=1, max_size=30))
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_normalize_command_lowercases_only_first_token(self, cmd):
         parts = cmd.strip().split()
         if parts:
@@ -158,7 +160,7 @@ class TestPathUtilsProperties(unittest.TestCase):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     @given(safe_dirnames, safe_basenames)
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_prefix_boundary_no_sibling_escape(self, root, name):
         """/root-evil must never match /root (prefix-boundary guard)."""
         try:
@@ -180,7 +182,7 @@ class TestPathUtilsProperties(unittest.TestCase):
             shutil.rmtree(sibling, ignore_errors=True)
 
     @given(st.lists(safe_basenames, min_size=1, max_size=4))
-    @settings(max_examples=100, deadline=None)
+    @settings(max_examples=examples(100), deadline=None)
     def test_empty_allowlist_always_denies(self, segments):
         """Fail-closed: no allowed_paths -> everything denied, no matter
         how the path is spelled."""
@@ -189,7 +191,7 @@ class TestPathUtilsProperties(unittest.TestCase):
         assert not check_path_allowed(p, None)
 
     @given(st.sampled_from(["", " ", "  ~  ", ".", "..", "-", "/"]))
-    @settings(max_examples=20, deadline=None)
+    @settings(max_examples=examples(20), deadline=None)
     def test_allowlist_of_nonexistent_root_still_rules(self, allowed):
         """Nonexistent allowlist entries: realpath still yields a canonical
         prefix; a path can only be allowed if it normalizes into it."""
@@ -219,7 +221,7 @@ def json_values_without_containers():
 
 class TestTomlSerializerProperties(unittest.TestCase):
     @given(st.text(max_size=60))
-    @settings(max_examples=200, deadline=None)
+    @settings(max_examples=examples(200), deadline=None)
     def test_string_roundtrip_through_tomllib(self, s):
         """Any string survives a dumps -> tomllib.load round-trip."""
         text = toml_serializer.dumps({"k": s})
@@ -227,7 +229,7 @@ class TestTomlSerializerProperties(unittest.TestCase):
         assert parsed == {"k": s}, f"string mangled: {s!r} -> {text!r}"
 
     @given(st.integers(min_value=-(2**63), max_value=2**63 - 1))
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_int_roundtrip(self, n):
         parsed = tomllib.loads(toml_serializer.dumps({"k": n}))
         assert parsed["k"] == n
@@ -240,7 +242,7 @@ class TestTomlSerializerProperties(unittest.TestCase):
             max_value=1e300,
         )
     )
-    @settings(max_examples=200, deadline=None)
+    @settings(max_examples=examples(200), deadline=None)
     def test_float_roundtrip(self, f):
         parsed = tomllib.loads(toml_serializer.dumps({"k": f}))
         assert parsed["k"] == f
@@ -259,7 +261,7 @@ class TestTomlSerializerProperties(unittest.TestCase):
             max_size=8,
         )
     )
-    @settings(max_examples=150, deadline=None)
+    @settings(max_examples=examples(150), deadline=None)
     def test_simple_list_roundtrip(self, lst):
         """Lists of primitives round-trip through tomllib."""
         text = toml_serializer.dumps({"k": lst})
@@ -273,7 +275,7 @@ class TestTomlSerializerProperties(unittest.TestCase):
             max_size=5,
         )
     )
-    @settings(max_examples=120, deadline=None)
+    @settings(max_examples=examples(120), deadline=None)
     def test_section_roundtrip(self, plain):
         """A flat section [name] with scalar values round-trips.
 
@@ -286,7 +288,7 @@ class TestTomlSerializerProperties(unittest.TestCase):
         assert parsed["sec"] == expected
 
     @given(st.dates())
-    @settings(max_examples=80, deadline=None)
+    @settings(max_examples=examples(80), deadline=None)
     def test_date_roundtrip(self, d):
         parsed = tomllib.loads(toml_serializer.dumps({"k": d}))
         assert parsed["k"] == d

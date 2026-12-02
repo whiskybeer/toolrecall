@@ -7,10 +7,16 @@
 ```bash
 make setup          # one-time: install dev deps
 make test           # full suite
+make test-unit      # the release gate selection (locked, tmpfs scratch)
+make test-unit-full # same selection, full Hypothesis budgets (nightly/release)
 make test-fast      # unit tests only (skip e2e)
 make test-file FILE=tests/test_mcp_fetch.py
 make test-kw KW=registry
 ```
+
+The suite targets self-limit to one run per machine and keep their scratch on
+tmpfs — see [Making the gate faster](#making-the-gate-faster) for the measured
+reasons and the overrides.
 
 Requires `make` (standard on all Linux/macOS, [Windows via Chocolatey](https://community.chocolatey.org/packages/make) or WSL).
 
@@ -49,6 +55,88 @@ interpreter that has it. Without the `libsql` extra, 24 backend tests skip
 (`tests/test_libsql_local.py`, `tests/test_libsql_sync.py`).
 
 **Current count:** it changes every release — `pytest --collect-only -q | tail -1` gives the live number. The `make validate` gate (`make test-unit`) excludes the e2e and ADK selections; those run with `make test-e2e`, and billed-LLM tests only with `TOOLRECALL_RUN_LIVE_LLM=1`.
+
+## Making the gate faster
+
+The suite is ~2900 tests in **one single-threaded pytest process**. On this
+development VM (2 vCPU, live daemon and parallel agent sessions sharing it) the
+gate selection once took **23:24** while three suites ran at the same time, and
+only ~364 s of CPU had been burned at the 20-minute mark. The run is mostly
+*waiting*, so more vCPU does not make a single run faster — a serial pytest
+cannot use a second core at all. Four measured levers do, and all of them are
+wired into the Makefile:
+
+| Lever | What it does | Measured on a 264-test slice |
+|---|---|---|
+| `scripts/with-gate-lock.sh` | one box-wide `flock` around every suite target | 106 s at load ~7 vs 34–41 s at load ~5 |
+| tmpfs scratch (`scripts/test-scratch-dir.sh`) | per-test DBs, sockets and file trees on `/dev/shm` instead of the network-backed cloud disk | 40.7 s → 34.1 s median; the 36–55 s spread collapses to 34–39 s |
+| `--basetemp=<tmpfs>/trpt` | short base path for the run | deep `/tmp/pytest-of-*/popen-gw0` paths exceed the 108-byte `AF_UNIX` limit as soon as `-n` is used |
+| Hypothesis budget | gate runs at 0.25× the authored `max_examples` | `test_keys.py` + `test_properties.py`, interleaved A/B, 2 rounds: median 206 s → 89 s (per-round ratios 2.0× and 2.5×) |
+
+Gate targets (`test`, `test-unit`, `test-unit-fast`, `test-fast`, `test-e2e`)
+take the lock, the tmpfs scratch dir and the short basetemp. Ad-hoc targets
+(`test-file`, `test-kw`) deliberately take neither: a single file must not block
+behind a 20-minute gate, and must never share the gate's basetemp — pytest
+wipes its basetemp at session start.
+
+Overrides:
+
+```bash
+TEST_TMPDIR=/tmp make test-unit                       # scratch back on disk
+HYPOTHESIS_SCALE=1 make test-unit                     # full Hypothesis budgets
+make test-unit-full                                   # same, as a named target
+TOOLRECALL_GATE_LOCK=/tmp/other.lock make test-unit   # different lock file
+TOOLRECALL_GATE_LOCK_WAIT=60 make test-unit           # stop waiting after 60 s
+```
+
+`make test-unit-full` runs the gate selection with the authored example counts —
+use it nightly or before a release. The gate echoes its scratch dir, its example
+multiplier and its lock script, so a quarter budget is never silent. Lower
+budgets still catch regressions, but a property failure that only appears at full
+`max_examples` is a real signal: reproduce it with `HYPOTHESIS_SCALE=1` before
+concluding a red gate is flaky.
+
+One more timing rule, learned the hard way: never compare a run that *failed*
+against one that passed. Hypothesis spends its budget shrinking a counterexample,
+so a red run looks far slower than the same run green (193 s red vs 80 s green on
+the same two files). Interleave the arms and compare medians of green runs.
+
+**The lock only covers Makefile runs.** `python -m pytest tests/` by hand, or a
+gate in another checkout of this machine, takes no lock. Check
+`pgrep -af pytest` before starting a full run; the wall time stretches by
+roughly the load already present.
+
+**tmpfs scratch interacts with the shim exclude list.** `/dev/shm` sits under
+`/dev/`, one of the shim's default `exclude_prefixes`, so a test that derives a
+"workspace" path from `tempfile` tests the skip list instead of the workspace
+rule. Keep fixtures that model a workspace TMPDIR-independent
+(`tests/test_shim_exclude_agent_home.py` does exactly that); anything that only
+needs a scratch *directory* is fine on tmpfs.
+
+**Scratch selection is never the production root.** `scripts/test-scratch-dir.sh`
+picks `/dev/shm` when it has >= 1 GB free (one gate run peaks at ~600 MB and
+leaves its basetemp behind), otherwise `/tmp`, and only then `TMPDIR` — because
+agent sessions set `TMPDIR=~/.hermes/cache/scratch`, and the bench harnesses
+refuse a `TOOLRECALL_DATA_DIR` under `~/.hermes` (`Refusing non-hermetic
+TOOLRECALL_DATA_DIR`), which turns 9 failures into 19. The gate echoes the
+chosen dir on its first line; check it first when the failure list looks
+unrelated to your change.
+
+**`-n` (xdist) is not enabled.** `pytest-xdist` is a dev dependency and
+`XDIST_FLAGS` exists, but two blockers remain:
+
+1. `tests/conftest.py` pins shared scratch paths
+   (`$TMPDIR/toolrecall-hermetic-no-daemon.sock`,
+   `$TMPDIR/toolrecall-hermetic-import.db`, `-import-knowledge.db`,
+   plus a fixed `/tmp/toolrecall-epoch-probe.txt`) with no
+   `PYTEST_XDIST_WORKER` suffix, so workers would share one socket and one
+   sqlite file.
+2. A parallel run must be reconciled with the serial count: `-n 2` reported
+   262 passed where serial reported 264.
+
+On a busy box parallelism measured no gain at all (`-n 2`: 41.8 s vs 42.0 s on
+the slice) and `-n 4` was worse (70.8 s, oversubscribed). It only pays once the
+machine has idle cores.
 
 ## Test File Organization
 
