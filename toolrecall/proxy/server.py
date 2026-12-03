@@ -54,6 +54,9 @@ from toolrecall.proxy.dedup_policy import (
     _explicit_sampling,
     _forward_breakers,
     _is_dedup_path,
+    _is_gemini_generate_path,
+    _is_gemini_stream_path,
+    _is_working_set_path,
     _maybe_dedup_body,
     _resilience_flag,
     _resilience_num,
@@ -232,9 +235,10 @@ _SSRF_SAFE_HOST = re.compile(r"[a-zA-Z0-9._\[\]:-]+")
 # Legacy guess, only with [forward_proxy] implicit_routing = true, when the SDK sends
 # Host: localhost and no /t/<host> or X-Target-Host names the upstream.
 # Ordered by specificity — more specific paths checked first.
-# /v1beta (Google) must be checked before /v1 to avoid matching /v1/... wrongly.
+# /v1beta and /v1alpha (Google) must be checked before /v1 to avoid matching /v1/... wrongly.
 PATH_ROUTES: list[tuple[str, str]] = [
     ("generativelanguage.googleapis.com", "/v1beta"),
+    ("generativelanguage.googleapis.com", "/v1alpha"),
     ("api.anthropic.com", "/v1/messages"),
     ("api.anthropic.com", "/v1/complete"),
     ("api.openai.com", "/v1/chat/completions"),
@@ -584,16 +588,23 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     target_host = known_host
                     break
 
+            clean_target_path = (target_path or "").split("?", 1)[0]
+            if _is_gemini_generate_path(target_path) or clean_target_path.endswith(":countTokens"):
+                target_host = "generativelanguage.googleapis.com"
+
             # Header-based routing: API key prefix tells us the real provider.
             # This overrides path-based routing for any path — essential for
             # providers that reuse OpenAI-compatible paths (OpenRouter, xAI, etc.)
             auth = self.headers.get("Authorization", "")
+            goog_key = self.headers.get("x-goog-api-key", "")
             if auth.startswith("Bearer sk-or-"):
                 target_host = "openrouter.ai"
             elif auth.startswith("Bearer sk-ant-"):
                 target_host = "api.anthropic.com"
             elif auth.startswith("Bearer xai-"):
                 target_host = "api.x.ai"
+            elif goog_key and not auth.startswith("Bearer "):
+                target_host = "generativelanguage.googleapis.com"
             # Legacy Anthropic tiebreaker for x-api-key / anthropic-version headers
             elif target_host == "api.openai.com" and target_path in (
                 "/v1/models",
@@ -633,7 +644,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             if (
                 method == "POST"
                 and body_bytes
-                and _is_dedup_path(target_path)
+                and _is_working_set_path(target_path)
                 and (self.headers.get("X-ToolRecall-No-Working-Set") or "").strip()
                 not in ("1", "true", "yes")
             ):
@@ -872,7 +883,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         p_hash, bust_tokens = _evaluate_prefix_bust(
             body_bytes, profile=p.canonical_profile, cache_read_tokens=crt
         )
-        body_model, body_session = _extract_model_session(body_bytes)
+        body_model, body_session = _extract_model_session(body_bytes, target_path)
         _now = time.perf_counter()
         _req_start = getattr(self, "_req_start", _now)
         _log_proxy_usage(
@@ -1235,7 +1246,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         usage: dict | None = None,
         prompt_tokens: int = 0,
     ) -> None:
-        if method != "POST" or not _is_dedup_path(target_path) or not body_bytes:
+        if method != "POST" or not _is_working_set_path(target_path) or not body_bytes:
             return
         usage = usage or {}
         pt = prompt_tokens if prompt_tokens > 0 else (usage.get("prompt_tokens", 0) or 0)
@@ -1706,7 +1717,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         p_hash, bust_tokens = _evaluate_prefix_bust(
             body or b"", profile=canonical_profile or "", cache_read_tokens=crt
         )
-        body_model, body_session = _extract_model_session(body or b"")
+        body_model, body_session = _extract_model_session(body or b"", path)
         _now = time.perf_counter()
         _req_start = getattr(self, "_req_start", _now)
         _log_proxy_usage(
@@ -1761,19 +1772,28 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             prompt_tokens = 0
             for line in raw.splitlines():
                 line = line.strip()
-                if line.startswith("data: ") and line != "data: [DONE]":
+                if line.startswith("data:") and line != "data: [DONE]":
+                    payload = line[5:].strip()
+                    if not payload or payload == "[DONE]":
+                        continue
                     try:
-                        obj = json.loads(line[6:])
+                        obj = json.loads(payload)
+                        if not isinstance(obj, dict):
+                            continue
                         u = obj.get("usage") or (obj.get("message") or {}).get("usage")
-                        if u and u.get("prompt_tokens"):
-                            prompt_tokens = u["prompt_tokens"]
-                        elif u and obj.get("type") == "message_start":
+                        if isinstance(u, dict) and u.get("prompt_tokens"):
+                            prompt_tokens = int(u["prompt_tokens"])
+                        elif isinstance(u, dict) and obj.get("type") == "message_start":
                             # Anthropic: prompt = input + cache read + cache write
                             prompt_tokens = (
                                 int(u.get("input_tokens") or 0)
                                 + int(u.get("cache_read_input_tokens") or 0)
                                 + int(u.get("cache_creation_input_tokens") or 0)
                             )
+                        else:
+                            gm = obj.get("usageMetadata")
+                            if isinstance(gm, dict) and gm.get("promptTokenCount"):
+                                prompt_tokens = int(gm["promptTokenCount"])
                     except json.JSONDecodeError:
                         continue
             self.send_response(200)
@@ -1820,10 +1840,12 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     obj = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(obj, dict):
+                    continue
                 resp_id = obj.get("id") or resp_id
                 model = obj.get("model") or model
                 # Anthropic Messages SSE: typed events instead of choices[].
-                etype = obj.get("type") if isinstance(obj, dict) else None
+                etype = obj.get("type")
                 if etype == "error":
                     log.warning("STREAM TEE: discarding stream with an error event")
                     return
@@ -1835,7 +1857,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     delta = obj.get("delta") or {}
                     if delta.get("type") == "text_delta" and delta.get("text"):
                         content_parts.append(delta["text"])
-                u = obj.get("usage")
+                u = obj.get("usage") or obj.get("usageMetadata")
                 if u:
                     usage = u  # noqa: F841  (kept for parity with non-stream path)
                 for ch in obj.get("choices") or []:
@@ -1869,6 +1891,19 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                                 acc["function"]["arguments"] += fn["arguments"]
                     if ch.get("finish_reason"):
                         finish_reason = ch["finish_reason"]  # noqa: F841 (stream summary)
+                for cand in obj.get("candidates") or []:
+                    if not isinstance(cand, dict):
+                        continue
+                    cand_content = cand.get("content") or {}
+                    for part in cand_content.get("parts") or []:
+                        if not isinstance(part, dict) or part.get("thought"):
+                            continue
+                        if part.get("text"):
+                            content_parts.append(part["text"])
+                        if isinstance(part.get("functionCall"), dict):
+                            tool_calls_acc.append(part["functionCall"])
+                    if cand.get("finishReason"):
+                        finish_reason = cand["finishReason"]  # noqa: F841 (stream summary)
 
             # Store the RAW SSE stream verbatim. Replaying the captured live
             # stream byte-for-byte is shape-exact by construction — a

@@ -584,9 +584,10 @@ def _sse_complete(raw: str) -> bool:
     """True when an SSE stream reached its provider end-of-stream marker.
 
     OpenAI-style streams end with ``data: [DONE]``; Anthropic Messages streams
-    end with a ``message_stop`` event and never send ``[DONE]``. Checking only
-    ``[DONE]`` discarded every Claude Code stream as "truncated" (measured
-    2026-11-07: 0 of 9 streamed calls stored, so replay never fired).
+    end with a ``message_stop`` event and never send ``[DONE]``. Gemini SSE
+    streams (``?alt=sse``) emit a candidate carrying a non-empty ``finishReason``
+    and never send ``[DONE]``. Checking only ``[DONE]`` discarded every Claude
+    Code and Gemini stream as "truncated".
     """
     if "[DONE]" in raw:
         return True
@@ -594,12 +595,21 @@ def _sse_complete(raw: str) -> bool:
         line = line.strip()
         if line == "event: message_stop":
             return True
-        if line.startswith("data:") and '"message_stop"' in line:
-            try:
-                if json.loads(line[5:].strip()).get("type") == "message_stop":
-                    return True
-            except (json.JSONDecodeError, AttributeError):
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
                 continue
+            try:
+                obj = json.loads(payload)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("type") == "message_stop":
+                return True
+            for cand in obj.get("candidates") or ():
+                if isinstance(cand, dict) and str(cand.get("finishReason") or "").strip():
+                    return True
     return False
 
 

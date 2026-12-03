@@ -1,0 +1,210 @@
+"""Tests for bench/eval_agy_working_set.py offline replay and A/B arm evaluator."""
+
+from __future__ import annotations
+
+import csv
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from bench import eval_agy_working_set as eval_agy
+
+
+class TestEvalAgyWorkingSet(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tr_test_eval_agy_"))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+
+    def test_synthetic_smoke_fires_waves_and_preserves_invariants(self):
+        out_json = self.tmp / "smoke.json"
+        rc = eval_agy.main(["--synthetic-smoke", "--json-out", str(out_json)])
+        self.assertEqual(rc, 0)
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(data["waves_fired"], 1)
+        self.assertEqual(data["invariant_errors"], [])
+        self.assertTrue(data["sticky_determinism_ok"])
+        self.assertLess(data["peak_after"], data["peak_before"])
+
+    def test_paired_arm_evaluation_separates_input_and_output_pricing(self):
+        base_dir = self.tmp / "baseline"
+        ws_dir = self.tmp / "working_set"
+        (base_dir / "brain" / "c1" / ".system_generated" / "logs").mkdir(parents=True)
+        (ws_dir / "brain" / "c2" / ".system_generated" / "logs").mkdir(parents=True)
+
+        header = [
+            "timestamp",
+            "cache_status",
+            "target_host",
+            "target_path",
+            "request_hash",
+            "prompt_tokens",
+            "completion_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "cost_usd",
+            "dedup_tokens",
+            "cache_discount_usd",
+            "prefix_hash",
+            "cache_bust_tokens",
+            "agent_id",
+            "model",
+            "session",
+        ]
+        with (base_dir / "proxy_usage.csv").open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerow(
+                [
+                    1000.0,
+                    "STREAM",
+                    "generativelanguage.googleapis.com",
+                    "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                    "h1",
+                    200_000,
+                    1_500,
+                    150_000,
+                    0,
+                    0.0,
+                    0,
+                    0.0,
+                    "",
+                    0,
+                    "antigravity",
+                    "gemini-2.5-pro",
+                    "s0",
+                ]
+            )
+            w.writerow(
+                [
+                    1010.0,
+                    "STREAM",
+                    "generativelanguage.googleapis.com",
+                    "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                    "h2",
+                    250_000,
+                    1_500,
+                    200_000,
+                    0,
+                    0.0,
+                    0,
+                    0.0,
+                    "",
+                    0,
+                    "antigravity",
+                    "gemini-2.5-pro",
+                    "s0",
+                ]
+            )
+
+        with (ws_dir / "proxy_usage.csv").open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerow(
+                [
+                    2000.0,
+                    "STREAM",
+                    "generativelanguage.googleapis.com",
+                    "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                    "h3",
+                    120_000,
+                    1_600,
+                    80_000,
+                    0,
+                    0.0,
+                    0,
+                    0.0,
+                    "",
+                    0,
+                    "antigravity",
+                    "gemini-2.5-pro",
+                    "s1",
+                ]
+            )
+            w.writerow(
+                [
+                    2010.0,
+                    "STREAM",
+                    "generativelanguage.googleapis.com",
+                    "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                    "h4",
+                    130_000,
+                    1_400,
+                    110_000,
+                    0,
+                    0.0,
+                    0,
+                    0.0,
+                    "",
+                    0,
+                    "antigravity",
+                    "gemini-2.5-pro",
+                    "s1",
+                ]
+            )
+
+        (ws_dir / "working_set_decisions.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "ts": 1999.0,
+                            "allowed": True,
+                            "provider": "gemini",
+                            "saved_tokens": 50_000,
+                        }
+                    ),
+                    json.dumps({"ts": 1999.0, "type": "wave_measured", "measured_drop": 80_000}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (base_dir / "results.jsonl").write_text(
+            json.dumps({"task": "t1", "passed": True, "wall_s": 40.0}) + "\n", encoding="utf-8"
+        )
+        (ws_dir / "results.jsonl").write_text(
+            json.dumps({"task": "t1", "passed": True, "wall_s": 35.0}) + "\n", encoding="utf-8"
+        )
+        (base_dir / "brain" / "c1" / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"type": "USER_INPUT", "content": "<CONTEXT_SUMMARY> compacted"}) + "\n",
+            encoding="utf-8",
+        )
+        (ws_dir / "brain" / "c2" / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+            json.dumps({"type": "USER_INPUT", "content": "ok"}) + "\n",
+            encoding="utf-8",
+        )
+
+        out_json = self.tmp / "arms.json"
+        rc = eval_agy.main(
+            [
+                "--arm",
+                f"baseline={base_dir}",
+                "--arm",
+                f"working_set={ws_dir}",
+                "--input-rate",
+                "1.50",
+                "--cached-rate",
+                "0.075",
+                "--output-rate",
+                "6.00",
+                "--json-out",
+                str(out_json),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        res = json.loads(out_json.read_text(encoding="utf-8"))
+        b, w = res["arms"]
+        self.assertEqual(b["prompt_tokens"], 450_000)
+        self.assertEqual(w["prompt_tokens"], 250_000)
+        self.assertEqual(w["peak_prompt"], 130_000)
+        self.assertEqual(w["evicted_measured"], 80_000)
+        self.assertEqual(b["native_compactions"], 1)
+        self.assertEqual(w["native_compactions"], 0)
+        self.assertLess(w["pricing"]["input_only_usd"], b["pricing"]["input_only_usd"])
+        self.assertIsNotNone(w["pricing"]["total_repriced_usd"])
+
+
+if __name__ == "__main__":
+    unittest.main()

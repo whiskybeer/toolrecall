@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -113,33 +114,88 @@ def _init_usage_log():
                 pass  # best-effort — header migration must never block startup
 
 
+_GEMINI_USAGE_KEY_RE = re.compile(r'"usageMetadata"\s*:\s*\{')
+
+
+def _normalize_gemini_usage(um: dict) -> dict:
+    """Normalize Gemini ``usageMetadata`` into OpenAI-compatible usage keys.
+
+    Gemini reports ``promptTokenCount`` (including cached tokens),
+    ``cachedContentTokenCount``, ``candidatesTokenCount`` (visible output),
+    ``thoughtsTokenCount`` (hidden thinking tokens billed as output), and
+    ``totalTokenCount``.
+    """
+    if not isinstance(um, dict) or not um:
+        return {}
+    try:
+        pt = int(um.get("promptTokenCount") or 0)
+        crt = int(um.get("cachedContentTokenCount") or 0)
+        cand = int(um.get("candidatesTokenCount") or 0)
+        thoughts = int(um.get("thoughtsTokenCount") or 0)
+        total = int(um.get("totalTokenCount") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if not (pt or crt or cand or thoughts or total):
+        return {}
+    ct = cand + thoughts
+    if total > pt:
+        ct = max(ct, total - pt)
+    out: dict = {
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "cache_read_tokens": crt,
+        "cache_write_tokens": 0,
+    }
+    if thoughts:
+        out["thoughts_tokens"] = thoughts
+    if cand:
+        out["candidates_tokens"] = cand
+    return out
+
+
 def _try_parse_usage(body: str) -> dict:
-    """Best-effort parse of 'usage' from API response JSON. Never raises.
+    """Best-effort parse of 'usage' / Gemini 'usageMetadata' from API response JSON. Never raises.
 
     All major providers (OpenAI, Anthropic, DeepSeek, OpenRouter, Google,
-    xAI, Mistral, Groq, Together) report usage in the OpenAI-compatible
-    ``usage`` field format within chat completions responses.
+    xAI, Mistral, Groq, Together) report usage in ``usage`` or Gemini's
+    ``usageMetadata`` field within responses.
 
     Provider-specific field names:
       - cache_read_input_tokens (OpenAI, compatible providers)
-      - cache_read_tokens (Anthropic)
+      - cache_read_tokens (Anthropic, normalized Gemini)
       - cache_creation_input_tokens (OpenAI, compatible)
       - cache_write_tokens (Anthropic)
     """
     try:
-        return json.loads(body).get("usage", {})
-    except (json.JSONDecodeError, AttributeError, TypeError):
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
         return {}
+    if isinstance(parsed, dict):
+        usage = parsed.get("usage")
+        if isinstance(usage, dict) and usage:
+            return usage
+        um = parsed.get("usageMetadata")
+        if isinstance(um, dict) and um:
+            return _normalize_gemini_usage(um)
+        return {}
+    if isinstance(parsed, list):
+        # Non-SSE Gemini :streamGenerateContent returns a JSON array of chunks.
+        for item in reversed(parsed):
+            if isinstance(item, dict) and isinstance(item.get("usageMetadata"), dict):
+                norm = _normalize_gemini_usage(item["usageMetadata"])
+                if norm:
+                    return norm
+    return {}
 
 
 def _parse_sse_usage_tail(tail: bytes | str) -> dict:
-    """Extract the usage block from relayed SSE chunks. Never raises.
+    """Extract the usage block from relayed SSE chunks or streamed JSON arrays. Never raises.
 
-    Handles both:
+    Handles:
     - OpenAI-compatible final usage chunks (``usage.prompt_tokens`` / ``usage.cost``)
-    - Anthropic ``/v1/messages`` streams (``message_start`` carries
-      ``message.usage.input_tokens`` / ``cache_read_input_tokens``;
-      ``message_delta`` carries ``usage.output_tokens``).
+    - Anthropic ``/v1/messages`` streams (``message_start`` + ``message_delta``)
+    - Gemini ``:streamGenerateContent?alt=sse`` chunks (``usageMetadata``)
+    - Gemini non-SSE streamed JSON arrays (``[{...}, {..., "usageMetadata": {...}}]``)
     Returns {} when absent — the caller then falls back to the request-size estimate.
     """
     try:
@@ -147,6 +203,7 @@ def _parse_sse_usage_tail(tail: bytes | str) -> dict:
             tail.decode("utf-8", "replace") if isinstance(tail, (bytes, bytearray)) else str(tail)
         )
         merged: dict = {}
+        gemini_um: dict = {}
         for line in text.splitlines():
             line = line.strip()
             if not line.startswith("data:") or line == "data: [DONE]":
@@ -164,6 +221,9 @@ def _parse_sse_usage_tail(tail: bytes | str) -> dict:
             usage = obj.get("usage")
             if isinstance(usage, dict):
                 merged.update(usage)
+            um = obj.get("usageMetadata")
+            if isinstance(um, dict) and um:
+                gemini_um = um
         if merged and (
             merged.get("prompt_tokens")
             or merged.get("input_tokens")
@@ -171,7 +231,27 @@ def _parse_sse_usage_tail(tail: bytes | str) -> dict:
             or merged.get("cost")
         ):
             return merged
-    except (UnicodeDecodeError, AttributeError, TypeError):
+        if gemini_um:
+            norm = _normalize_gemini_usage(gemini_um)
+            if norm:
+                return norm
+        # Non-SSE streamed Gemini JSON array (whole array or truncated tail > 8 KiB)
+        direct = _try_parse_usage(text)
+        if direct:
+            return direct
+        decoder = json.JSONDecoder()
+        matches = list(_GEMINI_USAGE_KEY_RE.finditer(text))
+        for m in reversed(matches):
+            brace_idx = m.end() - 1
+            try:
+                cand_obj, _ = decoder.raw_decode(text, brace_idx)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(cand_obj, dict):
+                norm = _normalize_gemini_usage(cand_obj)
+                if norm:
+                    return norm
+    except (UnicodeDecodeError, AttributeError, TypeError, ValueError):
         pass
     return {}
 

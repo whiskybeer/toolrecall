@@ -67,6 +67,7 @@ PROVIDER_OF_HOST = {
     "api.anthropic.com": "anthropic",
     "openrouter.ai": "openai",
     "api.openai.com": "openai",
+    "generativelanguage.googleapis.com": "gemini",
 }
 UNATTRIBUTED = "unattributed"
 

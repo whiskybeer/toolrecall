@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from toolrecall import working_set as ws
-from toolrecall.proxy.attribution import normalize_session_id
+from toolrecall.proxy.attribution import extract_gemini_model_from_path, normalize_session_id
 
 log = logging.getLogger("toolrecall.proxy")
 
@@ -72,6 +72,7 @@ _PROVIDER_THRESHOLD_DEFAULTS: dict[str, tuple[int, int, int]] = {
     "openai": (60_000, 20_000, 25_000),
     "anthropic": (30_000, 10_000, 15_000),
     "anthropic_1h": (60_000, 20_000, 25_000),
+    "gemini": (60_000, 20_000, 25_000),
 }
 # Built-in provider-scoped cache-read / fresh-input price ratios (r).
 # Override globally via TOOLRECALL_WORKING_SET_CACHE_RATIO, per-provider via
@@ -468,6 +469,7 @@ def _load_ws_config(
     upstream_host: str = "",
     model: str = "",
     provider_hint: str = "",
+    is_gemini: bool = False,
 ) -> dict[str, Any]:
     cfg = dict(_DEFAULTS)
     cfg["anthropic_enabled"] = _working_set_anthropic_enabled()
@@ -475,6 +477,9 @@ def _load_ws_config(
         profile = "anthropic_1h"
     elif is_anthropic:
         profile = "anthropic"
+    elif is_gemini:
+        profile = "gemini"
+        cfg["cache_ratio"] = 0.05
     else:
         profile = "openai"
     trig, tgt, batch = _PROVIDER_THRESHOLD_DEFAULTS[profile]
@@ -1047,6 +1052,14 @@ def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
                     bid = str(blk.get("id") or "")
                     if bid:
                         ids.append(bid)
+        p1 = m1.get("parts")
+        if isinstance(p1, list):
+            for part in p1:
+                fc = part.get("functionCall") if isinstance(part, Mapping) else None
+                if isinstance(fc, Mapping):
+                    fid = str(fc.get("id") or "")
+                    if fid:
+                        ids.append(fid)
         for tc in m1.get("tool_calls") or ():
             if isinstance(tc, Mapping):
                 tid = str(tc.get("id") or tc.get("call_id") or "")
@@ -1071,11 +1084,14 @@ def _maybe_working_set_body(
     """Apply reversible Tier 1 working-set eviction & sticky replay to a request body.
 
     ``path`` is the request path; ``.../messages`` is always the Anthropic wire
-    format. On ``.../chat/completions`` the body decides: Claude models sent
-    through OpenRouter with ``cache_control`` blocks pay Anthropic's
-    cache-write premium, so they follow the Anthropic (opt-in) policy.
-    ``agent_id``/``run_id`` are attribution only (logged in the decision record,
-    never part of the eviction key or the cache key).
+    format, ``/models/...:generateContent`` / ``:streamGenerateContent`` (or
+    bodies carrying ``contents``) are Gemini native format. On
+    ``.../chat/completions`` the body decides: Claude models sent through
+    OpenRouter with ``cache_control`` blocks pay Anthropic's cache-write
+    premium, so they follow the Anthropic (opt-in) policy; everything else
+    uses the OpenAI/OpenRouter policy. ``agent_id``/``run_id`` are attribution
+    only (logged in the decision record, never part of the eviction key or the
+    cache key).
 
     Returns ``(body_bytes_out, stats)``. Returns ``(body_bytes, None)`` when disabled,
     not a message-carrying JSON object, failed open, or nothing changed.
@@ -1086,15 +1102,26 @@ def _maybe_working_set_body(
         envelope = json.loads(body_bytes.decode("utf-8"))
         if not isinstance(envelope, dict):
             return body_bytes, None
-        messages = envelope.get("messages")
-        if not isinstance(messages, list) or len(messages) < 3:
+        if isinstance(envelope.get("messages"), list):
+            msg_key = "messages"
+            is_gemini = False
+        elif isinstance(envelope.get("contents"), list):
+            msg_key = "contents"
+            is_gemini = True
+        else:
+            return body_bytes, None
+        messages = envelope[msg_key]
+        if len(messages) < 3:
             return body_bytes, None
 
-        is_anthropic, _total_cc, template_cc, detected_write_ratio = (
-            _inspect_anthropic_cache_control(envelope)
-        )
-        if (path or "").split("?", 1)[0].endswith("/messages") and not is_anthropic:
-            is_anthropic, template_cc, detected_write_ratio = True, None, 1.25
+        if is_gemini:
+            is_anthropic, template_cc, detected_write_ratio = False, None, 1.0
+        else:
+            is_anthropic, _total_cc, template_cc, detected_write_ratio = (
+                _inspect_anthropic_cache_control(envelope)
+            )
+            if (path or "").split("?", 1)[0].endswith("/messages") and not is_anthropic:
+                is_anthropic, template_cc, detected_write_ratio = True, None, 1.25
         is_1h_ttl = bool(template_cc and template_cc.get("ttl") == "1h")
         ws_model = str(envelope.get("model") or "").strip()
         provider_hint = ""
@@ -1109,6 +1136,7 @@ def _maybe_working_set_body(
             upstream_host=upstream_host,
             model=ws_model,
             provider_hint=provider_hint,
+            is_gemini=is_gemini,
         )
         if not cfg.get("enabled"):
             return body_bytes, None
@@ -1222,7 +1250,7 @@ def _maybe_working_set_body(
             if not plan.allowed:
                 _log_decision(None, plan.reason, extra=decision_extra)
                 pinned = False
-                envelope["messages"] = working_msgs
+                envelope[msg_key] = working_msgs
                 if (
                     is_anthropic
                     and pin_enabled
@@ -1258,7 +1286,7 @@ def _maybe_working_set_body(
                 sticky[cooldown_key] = str(n_msgs)
                 sticky_changed = True
 
-            envelope["messages"] = new_msgs
+            envelope[msg_key] = new_msgs
             pinned_on_wave = False
             if is_anthropic and pin_enabled and template_cc is not None:
                 if (
@@ -1281,12 +1309,16 @@ def _maybe_working_set_body(
             # Lane attribution for live accounting (usage.py:anthropic_lane):
             # provider decides the lane, model/session make per-session joins
             # exact without reading the request body twice.
-            stats["provider"] = "anthropic" if is_anthropic else "openai"
+            stats["provider"] = (
+                "anthropic" if is_anthropic else ("gemini" if is_gemini else "openai")
+            )
             if agent_id:
                 stats["agent"] = agent_id
             if run_id:
                 stats["run_id"] = run_id
-            ws_model = str(envelope.get("model") or "").strip()
+            ws_model = str(envelope.get("model") or "").strip() or extract_gemini_model_from_path(
+                path
+            )
             if ws_model:
                 stats["model"] = ws_model
             # Same key the usage log writes for this request (server.py:

@@ -21,6 +21,16 @@ from typing import Any
 
 _SESSION_ID_RE = re.compile(r'"session_id"\s*:\s*"([^"]+)"')
 _USER_ID_RE = re.compile(r'"user_id"\s*:\s*"([^"]+)"')
+_GEMINI_MODEL_PATH_RE = re.compile(
+    r"/models/([^/:?]+):(?:generateContent|streamGenerateContent|countTokens)\b"
+)
+
+
+def extract_gemini_model_from_path(path: str) -> str:
+    """Extract the model identifier from a Gemini REST path, or ``""``."""
+    clean_path = (path or "").split("?", 1)[0]
+    m = _GEMINI_MODEL_PATH_RE.search(clean_path)
+    return m.group(1).strip() if m else ""
 
 
 def normalize_session_id(raw: Any) -> str:
@@ -49,22 +59,25 @@ def normalize_session_id(raw: Any) -> str:
     return s
 
 
-def extract_model_session(body_bytes: bytes) -> tuple[str, str]:
-    """Model name and normalised session id from a request body.
+def extract_model_session(body_bytes: bytes, path: str = "") -> tuple[str, str]:
+    """Model name and normalised session id from a request body (and optional path).
 
-    Bodies carry ``model``; a session id exists only when the caller declares one
-    (``metadata.user_id`` in Anthropic-style clients, or an explicit
-    ``session_id``). Returns ``("", "")`` rather than guessing.
+    Bodies carry ``model`` for OpenAI/Anthropic; Gemini requests name the model
+    in the URL path (``/models/<model>:generateContent``). A session id exists
+    only when the caller declares one (``metadata.user_id`` in Anthropic-style
+    clients, or an explicit ``session_id``). Returns ``("", "")`` rather than
+    guessing.
     """
+    path_model = extract_gemini_model_from_path(path)
     try:
         obj = json.loads(body_bytes)
     except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
-        return "", ""
+        return path_model, ""
     if not isinstance(obj, dict):
-        return "", ""
+        return path_model, ""
     meta = obj.get("metadata")
     if not isinstance(meta, dict):
         meta = {}
-    model = str(obj.get("model") or "").strip()
+    model = str(obj.get("model") or "").strip() or path_model
     session = normalize_session_id(meta.get("user_id") or obj.get("session_id") or "")
     return model, session

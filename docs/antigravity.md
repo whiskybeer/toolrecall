@@ -52,20 +52,20 @@ pointer compression (`store_pointer`, `@recall_pointer`).
 | SDK custom-tool caching (`@cached_tool`) | ✅ | Plain callables — no wrapper class needed; subagent role attribution & shared cache pooling |
 | Recall Tier pointers (`@recall_pointer`) | ✅ | Compresses verbose tool output into lightweight pointer nodes with on-demand retrieval (`fetch_pointer`) |
 | Environment Doctor & Auditor | ✅ | `toolrecall doctor antigravity` checks setup health; `toolrecall audit antigravity` audits transcript tokens |
-| Forward proxy / API caching for **Antigravity's own inference** | ❌ impossible (interactive) / ✅ opt-in (headless SDK/eval) | Interactive IDE/CLI chat has no base-URL override (Google-hosted). Headless SDK runs and eval pipelines replay repeat runs at $0 using `X-ToolRecall-Canonicalize: antigravity`. |
+| Forward proxy, Working Set & API caching for **Antigravity's own inference** | ❌ impossible (interactive) / ✅ **BYOK CLI & Headless SDK** | Interactive Google-account IDE/CLI chat talks directly to Google (no base-URL override; OAuth cannot be reused externally). With **`agy` BYOK (`"modelProvider": "gemini"` + `customModelsConfig`)** or the **SDK (`GeminiAPIEndpoint` / `LocalOpenAIAgentConfig`)**, traffic routes through `:8569` with native Gemini `contents`/`parts` **Working Set eviction**, `usageMetadata` billing/thinking telemetry, and `$0` replay (`X-ToolRecall-Canonicalize: antigravity`). *Live BYOK benchmark not yet run (`0` live runs).* |
 | File cache / Python shim (`cached_read`, context tracker) | ❌ do not enable | Antigravity manages its own context (stateful agent line). Exposing file caching into MCP measurably increases cost (2.4× trap). |
 
-> **Rating: Selective.** Strong for MCP multiplexing + lifecycle hooks + SDK tool caching + transcript auditing + skills FTS.
+> **Rating: Selective.** Strong for MCP multiplexing + lifecycle hooks + SDK tool caching + transcript auditing + skills FTS; BYOK `agy` / SDK also gets proxy Working Set eviction & replay (unbenchmarked live).
 > Skip the file-cache tools entirely (`--multiplexer-only`).
 
 ### Surface Breakdown: Desktop (IDE) vs. CLI (agy) vs. SDK
 
 | Surface | ToolRecall Role | What It Does & What To Avoid |
-|---|:---:|---|
-| **Antigravity Desktop (IDE Chat)** | MCP Multiplexer, Hooks & FTS Search | Connects via `~/.gemini/config/mcp_config.json`. Cuts background tool RAM by 70%, adds `.agents/hooks.json` WAF/drift security gates, and enables 0.6ms skills search (`docs_search`). Interactive inference is Google-hosted (no proxy base URL). Do not route file tools through MCP. |
-| **Antigravity CLI (`agy` interactive)** | MCP Multiplexer, Hooks, Audit & `tr` wrapper | Shares global `mcp_config.json`. Fast local skills retrieval, transcript token auditing (`toolrecall audit antigravity`), and repeatable expensive terminal commands via `tr`. |
-| **Antigravity Headless CI / Evals** | Forward Proxy Replay | Use `export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity` with the forward proxy. Normalizes volatile `<ADDITIONAL_METADATA>` timestamps, conversation UUIDs, `<USER_SETTINGS_CHANGE>`, and parallel tool-result ordering across OpenAI and Gemini wire formats to replay identical test suites at $0. |
-| **Antigravity Python SDK (`google-antigravity`)** | Custom Tool Caching & Swarm Pooling | Custom agent tools decorated with `@antigravity.cached_tool(ttl=300, freshness=True)` return cached API/DB lookups without re-billing. Shared daemon cache pool deduplicates work across subagents and swarm workers. |
+|---|---|---|
+| **Antigravity Desktop (IDE Chat)** | MCP Multiplexer, Hooks & FTS Search | Connects via `~/.gemini/config/mcp_config.json`. Cuts background tool RAM by 70%, adds `.agents/hooks.json` WAF/drift security gates, and enables 0.6ms skills search (`docs_search`). Interactive Google-account inference is Google-hosted (cannot be proxied). Do not route file tools through MCP. |
+| **Antigravity CLI (`agy`)** | MCP + Hooks + Audit (and BYOK Proxy) | Shares global `mcp_config.json`. Google-account interactive chat cannot be proxied; BYOK `"modelProvider": "gemini"` via `--settings` + `GEMINI_API_KEY` + `customModelsConfig` (`gemini-api://http://127.0.0.1:8569/...`) routes through `:8569` for native Gemini Working Set & usage logging (see below). |
+| **Antigravity Headless CI / Evals** | Forward Proxy Replay & Working Set | Native Gemini `contents`/`parts` Working Set is ON (`60k/20k/25k`, `cache_ratio=0.05`) alongside `TOOLRECALL_CANONICALIZE_DEFAULT=antigravity` to normalize `<ADDITIONAL_METADATA>`, conversation UUIDs, `<USER_SETTINGS_CHANGE>`, and parallel tool-result ordering across OpenAI and Gemini wire formats. |
+| **Antigravity Python SDK (`google-antigravity`)** | Custom Tool Caching, Proxy Working Set & Swarm Pooling | Custom agent tools decorated with `@antigravity.cached_tool(ttl=300, freshness=True)` return cached API/DB lookups; `GeminiAPIEndpoint(base_url="http://127.0.0.1:8569/...")` or `LocalOpenAIAgentConfig(base_url="http://127.0.0.1:8569/v1")` enables proxy Working Set & `usageMetadata` logging. |
 
 ---
 
@@ -354,23 +354,52 @@ Use cases: reproduce a failing IDE/CLI session deterministically; demo without
 API keys; CI replay of a recorded scenario (SDK headless mode). See
 [REPLAY_MODE.md](REPLAY_MODE.md).
 
-### Forward-Proxy Replay (`antigravity` profile)
+### Forward-Proxy Working Set, Telemetry & Replay (`agy` BYOK & SDK)
 
-When routing Antigravity LLM calls through ToolRecall's forward proxy (for headless CI runs, evaluation pipelines, or custom SDK agents), Antigravity injects volatile metadata that would otherwise break cache-key matching across identical runs:
-- Volatile local time strings in `<ADDITIONAL_METADATA>`
-- Ephemeral conversation UUIDs and `/brain/<uuid>` artifact paths
-- Dynamic `<USER_SETTINGS_CHANGE>` notifications
-- Test runner wall-clock durations (`in 0.45s`)
-- Non-deterministic ordering of parallel tool calls and responses
+Interactive Google-account `agy` / Antigravity IDE sessions talk directly to Google (cannot be proxied, and OAuth tokens must not be reused externally). When running **`agy` BYOK (`"modelProvider": "gemini"`)** or the **`google-antigravity` SDK** through `:8569`, ToolRecall applies:
+- **Native Gemini `contents`/`parts` Working Set eviction (default ON):** `60k/20k/25k` thresholds with `cache_ratio = 0.05` (`20:1` Gemini implicit cache discount). Keeps `functionResponse.response` a valid JSON object (`google.protobuf.Struct`), preserves `thought` and `thoughtSignature` verbatim, skips `inlineData`/`fileData`, and pairs `read_file`/`view_file`/`run_command`/`grep_search`/`find_by_name`/`list_dir`/`replace_file_content`/`multi_replace_file_content`/`write_to_file`/`search_web`/`read_url_content` via `id` or FIFO order.
+- **Gemini `usageMetadata` telemetry:** Logs `promptTokenCount`, `cachedContentTokenCount`, and billable `candidatesTokenCount + thoughtsTokenCount` into `proxy_usage.csv` and closes `wave_measured` deltas in `working_set_decisions.jsonl`.
+- **`antigravity` canonicalization profile (`X-ToolRecall-Canonicalize: antigravity`):** Strips volatile `<ADDITIONAL_METADATA>` local times, conversation UUIDs, `/brain/<uuid>` artifact paths, `<USER_SETTINGS_CHANGE>`, test-runner durations, and parallel tool-result ordering across both OpenAI (`messages`) and Gemini (`contents`) wire formats so repeat identical eval runs replay at `$0`.
 
-The `antigravity` canonicalization profile normalizes all of these deterministically across both OpenAI/Anthropic wire format (`messages`) and Google Gemini wire format (`contents` and `parts`):
+**`agy` CLI BYOK recipe (`--settings`):**
 
-```bash
-export OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1  # or target provider
-export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity
+```json
+{
+  "modelProvider": "gemini",
+  "customModelsConfig": {
+    "models": [
+      {
+        "id": "gemini-api://http://127.0.0.1:8569/v1beta/models/gemini-2.5-pro",
+        "label": "Gemini 2.5 Pro via ToolRecall"
+      }
+    ]
+  }
+}
 ```
 
-With this profile enabled, repeated identical headless benchmark or CI runs replay at 100% cache hit ($0 billed cost, 0ms model latency).
+```bash
+export GEMINI_API_KEY="AIza..."
+export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity
+export TOOLRECALL_RUN_ID="agy-bench-1"
+toolrecall daemon &
+toolrecall serve &
+agy -p --settings /path/to/agy-byok-settings.json "Run tests and fix failures."
+```
+
+**Offline verification & A/B evaluation (`$0`):**
+
+```bash
+# Built-in $0 offline smoke test over synthetic Gemini contents/parts
+python3 bench/eval_agy_working_set.py --synthetic-smoke
+
+# Post-run A/B benchmark evaluation (separating input-only vs thinking+output tokens)
+python3 bench/eval_agy_working_set.py \
+  --arm baseline=/path/to/baseline_dir \
+  --arm working_set=/path/to/working_set_dir \
+  --input-rate 1.50 --cached-rate 0.075 --output-rate 6.00
+```
+
+*Note:* Native Gemini Working Set & `usageMetadata` telemetry are verified with unit and mock-HTTP tests (`tests/test_working_set_gemini.py`, `tests/test_proxy_gemini_usage.py`, `tests/test_eval_agy_working_set.py`), with `0` live paid `agy` BYOK benchmarks run yet. For thinking models (Gemini 2.5 / 3 / 4), leave temperature at its default rather than forcing `0`.
 
 ### CI Failure Recovery (`replay forget`)
 
@@ -430,7 +459,7 @@ mechanisms apply:
 | Context management | **Stateless** — every `run_async()` sends the full history fresh; no app-side context manager | **Stateful** — Antigravity manages its own context (compaction, artifact memory) |
 | File cache / Python shim | ✅ Applies — `open()`/`subprocess` inside ADK tools are cached transparently (`.pth` shim) | ❌ Do not pitch — stateful edit-heavy harness, same measured 2.4× trap as Claude Code |
 | `@cached_tool` decorator | ✅ (`toolrecall.adapters.google_adk`) | ✅ (`toolrecall.adapters.antigravity`, plus `freshness=True`) |
-| Forward proxy / LLM API caching | ✅ ADK respects `GEMINI_BASE_URL` → point it at `toolrecall serve` for replay caching; Working Set eviction needs ADK through LiteLLM (OpenAI format), where it measured **−16.3 %** (`20:1` rates) to **−26.5 %** (`3.6:1` rates) repriced across `n=6` clean runs/arm (Batch 1 `−24.6 %`, Batch 2 `−6.4 %`; [Results](RESULTS.md#working-set-eviction)) | ❌ Interactive N/A (no endpoint override); ✅ Headless/eval only via `X-ToolRecall-Canonicalize: antigravity` |
+| Forward proxy / LLM API caching | ✅ ADK respects `GEMINI_BASE_URL` → point it at `toolrecall serve` for replay caching & Working Set (LiteLLM/OpenAI measured **−16.3 %** at `20:1` / **−26.5 %** at `3.6:1` across `n=6` clean runs/arm; native Gemini REST Working Set now implemented, `0` live ADK runs yet; [Results](RESULTS.md#working-set-eviction)) | ❌ Google-account interactive N/A (no endpoint override); ✅ BYOK `agy` (`"modelProvider": "gemini"`) & SDK (`GeminiAPIEndpoint` / `LocalOpenAIAgentConfig`) via Working Set + `X-ToolRecall-Canonicalize: antigravity` *(0 live runs yet)* |
 | MCP bridge value | Limited: ADK brings its own MCP client, the bridge can't intercept it | ✅ Full: Antigravity consumes `mcp_config.json` externally → bridge, multiplex, replay, `docs_search`, `fetch_revalidate` |
 | Value story | Token savings (proxy + file cache) | External-call avoidance + replay + freshness |
 

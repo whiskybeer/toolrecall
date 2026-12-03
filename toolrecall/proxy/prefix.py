@@ -33,13 +33,14 @@ log = logging.getLogger("toolrecall.proxy")
 
 
 def _extract_cache_read_tokens(usage: dict | None) -> int:
-    """Extract cache read tokens across Anthropic/OpenAI/OpenRouter structures."""
+    """Extract cache read tokens across Anthropic/OpenAI/OpenRouter/Gemini structures."""
     if not usage or not isinstance(usage, dict):
         return 0
     _ptd = usage.get("prompt_tokens_details") or {}
     return int(
         usage.get("cache_read_input_tokens", 0)
         or usage.get("cache_read_tokens", 0)
+        or usage.get("cachedContentTokenCount", 0)
         or _ptd.get("cached_tokens", 0)
         or 0
     )
@@ -72,7 +73,7 @@ def _compute_prefix_fingerprint(body_bytes: bytes, profile: str = "") -> dict:
             return {}
 
     prefix_msgs = msgs[:-1]
-    system_part = obj.get("system", "")
+    system_part = obj.get("system") if "system" in obj else obj.get("systemInstruction", "")
 
     chain_seed = {"system": system_part, "first": msgs[0]}
     seed_bytes = json.dumps(chain_seed, sort_keys=True, ensure_ascii=False).encode("utf-8")

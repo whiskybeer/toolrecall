@@ -281,8 +281,7 @@ LiteLLM and the forward proxy across **two 3×3 batches** (`n=6` clean runs per 
 - Requires the ADK `{"result": "<text>"}` tool-result fix: before it, ADK sessions got no evictions.
 - **Output tokens and per-call speed did not replicate in Batch 2:** Output was flat (`189k` vs `187k`, `p=0.90`) and LLM wait per call was nearly equal (`7.88 s` vs `8.44 s`; Batch 2's wall difference sat in tool execution under load, not faster inference). Reliable effects are **−31.6 % prompt tokens** and **−35.5 % peak context**.
 - **Pricing sensitivity:** Uncached input rose `+39 %` to `+74 %` (each wave rebuilds the provider cache). At `20:1` uncached:cached rates (Dec 1 OpenRouter / Gemini 4 Hydrogen projection `−17.8 %` pooled) with flat output, net dollar savings are smaller than at `3.6:1` (Nov 30 OpenRouter).
-- Recommended for ADK: the small profile `30k/10k/15k` via `working_set.json` (see [Working Set](WORKING_SET.md)). Not measured: ADK's
-  native Gemini path (unsupported), other models, sessions that stay under the trigger (no effect).
+- Recommended for ADK: the small profile `30k/10k/15k` via `working_set.json` (see [Working Set](WORKING_SET.md)). Note: ToolRecall now also supports ADK's native Gemini REST path (`contents`/`functionResponse` and `usageMetadata` telemetry; unit-tested with mock upstream), though that path has **not** yet been measured in a live ADK benchmark (`0` live runs), nor have other models or sessions staying under the trigger.
 
 Full write-up: [Benchmarks §12](BENCHMARK.md#12-google-adk-deepswe-v11-3x3-working-set-default-vs-small-profile).
 

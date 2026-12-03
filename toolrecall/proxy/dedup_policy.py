@@ -18,6 +18,7 @@
 import json
 import logging
 import os
+import re
 
 log = logging.getLogger("toolrecall.proxy")
 
@@ -84,7 +85,11 @@ def _explicit_sampling(body: bytes) -> bool:
         data = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         return False
-    t = data.get("temperature") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return False
+    t = data.get("temperature")
+    if t is None and isinstance(data.get("generationConfig"), dict):
+        t = data["generationConfig"].get("temperature")
     return isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0
 
 
@@ -110,6 +115,7 @@ def _bypass_sampled_enabled() -> bool:
 # (Claude Code's ANTHROPIC_BASE_URL traffic). ``/v1/messages/count_tokens``
 # ends with ``/count_tokens`` and is deliberately NOT deduped.
 _DEDUP_PATH_SUFFIXES = ("/chat/completions", "/messages")
+_GEMINI_GENERATE_PATH_RE = re.compile(r"/models/[^/]+:(?:generateContent|streamGenerateContent)$")
 
 
 def _is_dedup_path(path: str) -> bool:
@@ -117,9 +123,26 @@ def _is_dedup_path(path: str) -> bool:
     return path.split("?", 1)[0].endswith(_DEDUP_PATH_SUFFIXES)
 
 
+def _is_gemini_generate_path(path: str) -> bool:
+    """True when a request path targets a Gemini generateContent / streamGenerateContent endpoint."""
+    clean_path = (path or "").split("?", 1)[0]
+    return bool(_GEMINI_GENERATE_PATH_RE.search(clean_path))
+
+
+def _is_gemini_stream_path(path: str) -> bool:
+    """True when a Gemini endpoint signals streaming in the URL (``:streamGenerateContent``)."""
+    clean_path = (path or "").split("?", 1)[0]
+    return clean_path.endswith(":streamGenerateContent")
+
+
+def _is_working_set_path(path: str) -> bool:
+    """True for OpenAI/Anthropic message endpoints and native Gemini generateContent endpoints."""
+    return _is_dedup_path(path) or _is_gemini_generate_path(path)
+
+
 def _api_cache_category(method: str, path: str) -> str:
-    """Return cache category: 'llm_passthrough' for dedup POST paths, else 'api_cache'."""
-    if method.upper() == "POST" and _is_dedup_path(path):
+    """Return cache category: 'llm_passthrough' for LLM generation POST paths, else 'api_cache'."""
+    if method.upper() == "POST" and _is_working_set_path(path):
         return "llm_passthrough"
     return "api_cache"
 
