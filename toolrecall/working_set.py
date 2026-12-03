@@ -840,13 +840,70 @@ def _latest_write_indices(
     return latest
 
 
+_FULL_SPAN: tuple[int, int] = (1, 10**9)
+
+
+def _parse_pos_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
+
+def _read_line_span(args: Mapping[str, Any]) -> tuple[int, int]:
+    """Extract 1-based inclusive ``(start_line, end_line)`` for a file-read call."""
+    if not isinstance(args, Mapping):
+        return _FULL_SPAN
+    start = _parse_pos_int(args.get("StartLine") or args.get("start_line") or args.get("offset"))
+    end = _parse_pos_int(args.get("EndLine") or args.get("end_line"))
+    if end is None and start is not None:
+        limit = _parse_pos_int(args.get("limit"))
+        if limit is not None:
+            end = start + limit - 1
+    if start is None and end is None:
+        return _FULL_SPAN
+    s = start if start is not None else 1
+    e = end if end is not None else 10**9
+    return (s, e) if e >= s else _FULL_SPAN
+
+
+def _span_superseded_by_later(
+    span: tuple[int, int],
+    later_reads: int | Sequence[tuple[int, tuple[int, int]]],
+    index: int,
+) -> bool:
+    """True when a later read at ``j > index`` covers or >=50% overlaps ``span``."""
+    if isinstance(later_reads, int):
+        return later_reads > index
+    s1, e1 = span
+    len1 = max(1, e1 - s1 + 1)
+    for j, (s2, e2) in later_reads:
+        if j <= index:
+            continue
+        if s2 <= s1 and e2 >= e1:
+            return True
+        overlap = min(e1, e2) - max(s1, s2) + 1
+        if overlap > 0 and overlap * 2 >= len1:
+            return True
+    return False
+
+
 def _latest_read_indices(
     messages: Sequence[Mapping[str, Any]],
     tool_call_index: Mapping[str, tuple[str, dict[str, Any]]],
     gemini_part_pairs: Mapping[tuple[int, int], str] | None = None,
-) -> dict[str, int]:
-    """Map normalized path -> highest message index holding a live file body."""
-    latest: dict[str, int] = {}
+) -> dict[str, list[tuple[int, tuple[int, int]]]]:
+    """Map normalized path -> ``[(msg_index, (start_line, end_line)), ...]``."""
+    reads: dict[str, list[tuple[int, tuple[int, int]]]] = defaultdict(list)
+
+    def _record(msg_obj: Mapping[str, Any], idx: int, norm_path: str) -> None:
+        cid = str(msg_obj.get("tool_call_id") or "")
+        _tname, args = tool_call_index.get(cid, ("", {}))
+        reads[norm_path].append((idx, _read_line_span(args)))
+
     for i, msg in enumerate(messages):
         if _is_gemini_msg(msg):
             for pidx, part in enumerate(msg.get("parts") or ()):
@@ -869,12 +926,12 @@ def _latest_read_indices(
                     continue
                 g_found = _file_body_of(synth, tool_call_index=tool_call_index)
                 if g_found is not None:
-                    latest[normalize_path(g_found[0])] = i
+                    _record(synth, i, normalize_path(g_found[0]))
             continue
 
         found = _file_body_of(msg, tool_call_index=tool_call_index)
         if found is not None:
-            latest[normalize_path(found[0])] = i
+            _record(msg, i, normalize_path(found[0]))
             continue
         if msg.get("role") == "user" and isinstance(msg.get("content"), list):
             for blk in msg["content"]:
@@ -883,8 +940,8 @@ def _latest_read_indices(
                     continue
                 blk_found = _file_body_of(synth, tool_call_index=tool_call_index)
                 if blk_found is not None:
-                    latest[normalize_path(blk_found[0])] = i
-    return latest
+                    _record(synth, i, normalize_path(blk_found[0]))
+    return dict(reads)
 
 
 def _paths_collide(a: str, b: str) -> bool:
@@ -912,7 +969,8 @@ def transcript_clean_paths(messages: Sequence[Mapping[str, Any]]) -> set[str]:
     latest_writes = _latest_write_indices(messages, tc_idx, gemini_part_pairs=gemini_pairs)
     latest_reads = _latest_read_indices(messages, tc_idx, gemini_part_pairs=gemini_pairs)
     clean: set[str] = set()
-    for r_path, r_idx in latest_reads.items():
+    for r_path, r_entries in latest_reads.items():
+        r_idx = max((e[0] for e in r_entries), default=-1)
         last_write = max(
             (w_idx for w_path, w_idx in latest_writes.items() if _paths_collide(r_path, w_path)),
             default=-1,
@@ -1135,17 +1193,21 @@ def _candidate_from_tool_msg(
     min_ephemeral_chars: int,
     evict_superseded_files: bool,
     latest_write: Mapping[str, int],
-    latest_read: Mapping[str, int],
+    latest_read: Mapping[str, int | Sequence[tuple[int, tuple[int, int]]]],
 ) -> EvictionCandidate | None:
     found = _file_body_of(msg, tool_call_index=tc_idx)
     if found is not None:
         path, body = found
         norm = normalize_path(path)
+        cid = str(msg.get("tool_call_id") or "")
+        _tname, args = tc_idx.get(cid, ("", {}))
+        span = _read_line_span(args)
         superseded_write = max(
             (w_idx for wp, w_idx in latest_write.items() if _paths_collide(norm, wp)),
             default=-1,
         )
-        superseded = superseded_write > index or latest_read.get(norm, -1) > index
+        )
+        superseded = superseded_write > index or _span_superseded_by_later(span, latest_read.get(norm, ()), index)
         if superseded:
             return EvictionCandidate(
                 index=index,

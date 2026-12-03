@@ -322,6 +322,7 @@ def run_replay_eval(
             raw_turns: list[tuple[bytes, bytes]] = []
             invariant_errors: list[str] = []
             total_replayed = 0
+            wave_rebuild_tok = 0
 
             for turn_idx, env in enumerate(turns):
                 raw = json.dumps(env, ensure_ascii=False).encode("utf-8")
@@ -337,6 +338,8 @@ def run_replay_eval(
                 invariant_errors.extend(_check_gemini_invariants(env, out_env))
                 if st and st.get("replayed"):
                     total_replayed += int(st["replayed"])
+                if st and int(st.get("saved_tokens") or 0) > 0:
+                    wave_rebuild_tok += int(st.get("tail_tokens") or 0)
 
             decs = (
                 [
@@ -378,6 +381,10 @@ def run_replay_eval(
     resident_reduction_pct = (
         round((sum_after - sum_before) / sum_before * 100.0, 2) if sum_before else 0.0
     )
+    eff_ratio = float(cache_ratio) if cache_ratio is not None else 0.05
+    gross_saved_res = max(0, sum_before - sum_after)
+    modeled_gross = round(gross_saved_res * eff_ratio)
+    modeled_rebuild = round(wave_rebuild_tok * max(0.0, 1.0 - eff_ratio))
     return {
         "mode": "replay",
         "model": model,
@@ -391,6 +398,11 @@ def run_replay_eval(
         "waves_fired": len(waves),
         "evicted_messages": sum(int(w.get("evicted_messages") or 0) for w in waves),
         "saved_tokens_est": sum(int(w.get("saved_tokens") or 0) for w in waves),
+        "wave_tail_tokens_est": wave_rebuild_tok,
+        "modeled_cache_ratio": eff_ratio,
+        "modeled_gross_input_savings_tok_equiv": modeled_gross,
+        "modeled_rebuild_premium_tok_equiv": modeled_rebuild,
+        "modeled_net_input_tok_equiv": modeled_gross - modeled_rebuild,
         "sticky_replayed": total_replayed,
         "refusal_reasons": dict(refusals),
         "invariant_errors": invariant_errors,
@@ -431,16 +443,12 @@ def _scan_transcript_files(root: Path) -> list[Path]:
 def _count_page_ins_and_compactions(
     transcripts: Sequence[Path], decisions: Sequence[dict[str, Any]]
 ) -> tuple[int, int, int]:
-    """Count native ``<CONTEXT_SUMMARY>`` compactions and re-reads of evicted paths."""
+    """Count native ``<CONTEXT_SUMMARY>`` compactions and slice-aware repeat file reads."""
+    del decisions  # symmetric across baseline and working_set
     compactions = 0
-    page_ins = 0
+    repeat_reads = 0
     total_reads = 0
-    earliest_wave_ts = min(
-        (float(d.get("ts") or 0.0) for d in decisions if d.get("allowed") is True and d.get("ts")),
-        default=0.0,
-    )
-    evicted_read_paths: set[str] = set()
-    read_counts: Counter[str] = Counter()
+    seen_spans: dict[str, list[tuple[int, int]]] = {}
 
     for tp in transcripts:
         for step in _read_jsonl(tp):
@@ -462,14 +470,20 @@ def _count_page_ins_and_compactions(
                         )
                         if isinstance(p, str) and p.strip():
                             norm = ws.normalize_path(p)
-                            read_counts[norm] += 1
+                            span = ws._read_line_span(args if isinstance(args, Mapping) else {})
+                            s1, e1 = span
+                            len1 = max(1, e1 - s1 + 1)
+                            prev_list = seen_spans.setdefault(norm, [])
+                            is_repeat = any(
+                                (s0 <= s1 and e0 >= e1)
+                                or (min(e1, e0) - max(s1, s0) + 1) * 2 >= len1
+                                for s0, e0 in prev_list
+                            )
+                            if is_repeat:
+                                repeat_reads += 1
+                            prev_list.append(span)
                             total_reads += 1
-                            if earliest_wave_ts > 0 and read_counts[norm] >= 2:
-                                evicted_read_paths.add(norm)
-    # Approximate post-wave re-reads when no direct eviction-path list is logged
-    if decisions:
-        page_ins = sum(max(0, c - 1) for c in read_counts.values())
-    return compactions, page_ins, total_reads
+    return compactions, repeat_reads, total_reads
 
 
 def evaluate_arm(
@@ -520,6 +534,41 @@ def evaluate_arm(
     refusals = Counter(str(d.get("reason") or "") for d in decisions if d.get("allowed") is False)
     evicted_est = sum(int(w.get("saved_tokens") or 0) for w in waves)
     evicted_meas = sum(int(m.get("measured_drop") or 0) for m in measured)
+    wave_tail_est = sum(int(w.get("tail_tokens") or 0) for w in waves)
+
+    # Match each allowed wave to the next billed request (within 120s) to measure
+    # the uncached-input spike (rebuild_premium) caused by prefix invalidation.
+    matched_wave_indices: set[int] = set()
+    row_uncached: list[int] = [
+        max(
+            0,
+            int(r.get("prompt_tokens") or 0)
+            - int(r.get("cache_read_tokens") or 0)
+            - int(r.get("cache_write_tokens") or 0),
+        )
+        for r in billed_rows
+    ]
+    for w in waves:
+        wts = float(w.get("ts") or 0.0)
+        if not wts:
+            continue
+        for idx, r in enumerate(billed_rows):
+            if idx in matched_wave_indices:
+                continue
+            try:
+                rts = float(r.get("timestamp") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if wts - 0.5 <= rts <= wts + 120.0:
+                matched_wave_indices.add(idx)
+                break
+    non_wave_uncached = [
+        row_uncached[idx] for idx in range(len(billed_rows)) if idx not in matched_wave_indices
+    ]
+    base_uncached_med = statistics.median(non_wave_uncached) if non_wave_uncached else 0.0
+    wave_uncached_spike = int(
+        sum(max(0.0, row_uncached[idx] - base_uncached_med) for idx in matched_wave_indices)
+    )
 
     passed = sum(1 for r in results if r.get("passed") is True)
     total_tasks = len(results)
@@ -534,11 +583,16 @@ def evaluate_arm(
         "input_only_usd": None,
         "output_thinking_usd": None,
         "total_repriced_usd": None,
+        "rebuild_premium_est_usd": None,
+        "rebuild_premium_measured_usd": None,
         "provider_cost_usd": round(provider_cost_usd, 6) if provider_cost_usd else 0.0,
     }
     if input_rate_per_m is not None and cached_rate_per_m is not None:
         in_cost = (uncached_in_tok * input_rate_per_m + cache_read_tok * cached_rate_per_m) / 1e6
         pricing["input_only_usd"] = round(in_cost, 6)
+        premium_rate = max(0.0, input_rate_per_m - cached_rate_per_m)
+        pricing["rebuild_premium_est_usd"] = round(wave_tail_est * premium_rate / 1e6, 6)
+        pricing["rebuild_premium_measured_usd"] = round(wave_uncached_spike * premium_rate / 1e6, 6)
         if output_rate_per_m is not None:
             out_cost = completion_tok * output_rate_per_m / 1e6
             pricing["output_thinking_usd"] = round(out_cost, 6)
@@ -560,6 +614,8 @@ def evaluate_arm(
         "waves_measured": len(measured),
         "evicted_estimated": evicted_est,
         "evicted_measured": evicted_meas,
+        "wave_tail_tokens_est": wave_tail_est,
+        "wave_uncached_spike_tokens": wave_uncached_spike,
         "calibration": calibration,
         "refusal_reasons": dict(refusals),
         "tasks_total": total_tasks,
@@ -586,7 +642,8 @@ def format_replay_markdown(report: Mapping[str, Any]) -> str:
         f"## Antigravity / Gemini Working Set Offline Replay (`{report['model']}`)",
         "",
         f"- **Turns:** {report['turns']}",
-        f"- **Waves fired:** {report['waves_fired']} (`{report['evicted_messages']}` bodies evicted, `~{report['saved_tokens_est']:,}` tok est saved, `{report['sticky_replayed']}` sticky replays)",
+        f"- **Waves fired:** {report['waves_fired']} (`{report['evicted_messages']}` bodies evicted, `~{report['saved_tokens_est']:,}` tok est saved, `~{report['wave_tail_tokens_est']:,}` tail tok busted, `{report['sticky_replayed']}` sticky replays)",
+        f"- **Modeled net input (`r={report['modeled_cache_ratio']}`):** gross `+{report['modeled_gross_input_savings_tok_equiv']:,}` - rebuild `-{report['modeled_rebuild_premium_tok_equiv']:,}` = `{report['modeled_net_input_tok_equiv']:+,}` tok-equiv",
         f"- **Resident tokens (sum):** `{report['resident_sum_before']:,}` -> `{report['resident_sum_after']:,}` (`{report['resident_delta_pct']:+.1f}%`)",
         f"- **Peak turn tokens:** `{report['peak_before']:,}` -> `{report['peak_after']:,}` (`{report['peak_delta_pct']:+.1f}%`)",
         f"- **Struct & `thoughtSignature` invariants:** {'PASS' if not report['invariant_errors'] else 'FAIL: ' + str(report['invariant_errors'])}",
@@ -681,6 +738,19 @@ def format_arms_markdown(arms: Sequence[Mapping[str, Any]]) -> str:
                     else f" ({_pct_delta(a['pricing']['input_only_usd'], b_in)})"
                 )
                 for i, a in enumerate(arms)
+            ],
+        )
+    if any(a["pricing"].get("rebuild_premium_measured_usd") is not None for a in arms):
+        _row(
+            "Rebuild premium USD (meas / est)",
+            [
+                (
+                    f"${a['pricing']['rebuild_premium_measured_usd']:.4f} / "
+                    f"${a['pricing']['rebuild_premium_est_usd']:.4f}"
+                )
+                if a["pricing"].get("rebuild_premium_measured_usd") is not None
+                else "n/a"
+                for a in arms
             ],
         )
     if any(a["pricing"]["total_repriced_usd"] is not None for a in arms):

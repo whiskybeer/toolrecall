@@ -280,6 +280,155 @@ class TestEvalAgyWorkingSet(unittest.TestCase):
         self.assertGreaterEqual(report["waves_fired"], 1)
         self.assertEqual(report["invariant_errors"], [])
         self.assertTrue(report["sticky_determinism_ok"])
+        self.assertIn("modeled_rebuild_premium_tok_equiv", report)
+        self.assertIn("modeled_net_input_tok_equiv", report)
+
+    def test_rebuild_premium_and_symmetric_slice_repeat_reads(self):
+        base_dir = self.tmp / "base_sym"
+        ws_dir = self.tmp / "ws_sym"
+        base_dir.mkdir()
+        ws_dir.mkdir()
+
+        # Baseline has NO working_set_decisions.jsonl, 2 disjoint reads + 1 overlapping repeat
+        (base_dir / "transcript.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {
+                                    "name": "read_file",
+                                    "args": {"Path": "/repo/a.py", "StartLine": 1, "EndLine": 100},
+                                }
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {
+                                    "name": "read_file",
+                                    "args": {
+                                        "Path": "/repo/a.py",
+                                        "StartLine": 101,
+                                        "EndLine": 200,
+                                    },
+                                }
+                            ],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "tool_calls": [
+                                {
+                                    "name": "read_file",
+                                    "args": {"Path": "/repo/a.py", "StartLine": 1, "EndLine": 100},
+                                }
+                            ],
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        base_res = eval_agy.evaluate_arm("baseline", base_dir)
+        self.assertEqual(base_res["total_file_reads"], 3)
+        self.assertEqual(base_res["repeat_file_reads"], 1)
+
+        header = [
+            "timestamp",
+            "cache_status",
+            "target_host",
+            "target_path",
+            "request_hash",
+            "prompt_tokens",
+            "completion_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "cost_usd",
+            "dedup_tokens",
+            "cache_discount_usd",
+            "prefix_hash",
+            "cache_bust_tokens",
+            "agent_id",
+            "model",
+            "session",
+        ]
+        with (ws_dir / "proxy_usage.csv").open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            # Non-wave row: 5,000 uncached
+            w.writerow(
+                [
+                    1000.0,
+                    "STREAM",
+                    "h",
+                    "/p",
+                    "h1",
+                    50_000,
+                    100,
+                    45_000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "",
+                    0,
+                    "agy",
+                    "m",
+                    "s",
+                ]
+            )
+            # Wave row at ts=1010: 25,000 uncached -> spike = 20,000
+            w.writerow(
+                [
+                    1010.0,
+                    "STREAM",
+                    "h",
+                    "/p",
+                    "h2",
+                    40_000,
+                    100,
+                    15_000,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "",
+                    0,
+                    "agy",
+                    "m",
+                    "s",
+                ]
+            )
+
+        (ws_dir / "working_set_decisions.jsonl").write_text(
+            json.dumps(
+                {
+                    "ts": 1009.5,
+                    "allowed": True,
+                    "saved_tokens": 30_000,
+                    "tail_tokens": 18_000,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ws_res = eval_agy.evaluate_arm(
+            "working_set",
+            ws_dir,
+            input_rate_per_m=1.00,
+            cached_rate_per_m=0.10,
+            output_rate_per_m=2.00,
+        )
+        self.assertEqual(ws_res["wave_tail_tokens_est"], 18_000)
+        self.assertEqual(ws_res["wave_uncached_spike_tokens"], 20_000)
+        self.assertAlmostEqual(ws_res["pricing"]["rebuild_premium_est_usd"], 0.0162, places=6)
+        self.assertAlmostEqual(ws_res["pricing"]["rebuild_premium_measured_usd"], 0.018, places=6)
 
 
 if __name__ == "__main__":

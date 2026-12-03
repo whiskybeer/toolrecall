@@ -440,6 +440,56 @@ class TestGeminiWorkingSetCore(unittest.TestCase):
         self.assertEqual(n_rep, 2)
         self.assertEqual(replayed, new_contents)
 
+    def test_range_aware_read_supersession(self):
+        slice_body = "def slice_fn():\n    pass\n" * 60
+        contents = [
+            _g_user_text("Read slices of mod.py and helper.py."),
+            # Read 1: mod.py [190, 300]
+            _g_model_call("read_file", {"Path": "/repo/mod.py", "StartLine": 190, "EndLine": 300}),
+            _g_func_resp("read_file", {"output": slice_body}),
+            # Read 2: mod.py [100, 195] (disjoint / tiny margin -> does NOT supersede Read 1)
+            _g_model_call("read_file", {"Path": "/repo/mod.py", "StartLine": 100, "EndLine": 195}),
+            _g_func_resp("read_file", {"output": slice_body}),
+            # Read 3: helper.py [1, 50]
+            _g_model_call("read_file", {"Path": "/repo/helper.py", "StartLine": 1, "EndLine": 50}),
+            _g_func_resp("read_file", {"output": slice_body}),
+            # Read 4: helper.py [1, 80] (covers [1, 50] -> DOES supersede Read 3)
+            _g_model_call("read_file", {"Path": "/repo/helper.py", "StartLine": 1, "EndLine": 80}),
+            _g_func_resp("read_file", {"output": slice_body}),
+            _g_model_text("Done."),
+        ]
+        # With clean_paths=None, only truly superseded reads become clean=True
+        cands = ws.find_file_bodies(
+            contents,
+            clean_paths=None,
+            evict_superseded_files=True,
+        )
+        by_idx = {c.index: c for c in cands}
+        self.assertEqual(by_idx[2].kind, "file")
+        self.assertFalse(by_idx[2].clean)
+        self.assertEqual(by_idx[4].kind, "file")
+        self.assertFalse(by_idx[4].clean)
+        self.assertEqual(by_idx[6].kind, "file_superseded")
+        self.assertTrue(by_idx[6].clean)
+        self.assertEqual(by_idx[8].kind, "file")
+        self.assertFalse(by_idx[8].clean)
+
+        # Editing mod.py supersedes ALL earlier slices of mod.py regardless of range
+        contents_edited = list(contents) + [
+            _g_model_call("edit_file", {"Path": "/repo/mod.py"}),
+            _g_func_resp("edit_file", {"success": True}),
+        ]
+        cands_edited = ws.find_file_bodies(
+            contents_edited,
+            clean_paths=None,
+            evict_superseded_files=True,
+        )
+        by_idx_ed = {c.index: c for c in cands_edited}
+        self.assertEqual(by_idx_ed[2].kind, "file_superseded")
+        self.assertTrue(by_idx_ed[2].clean)
+        self.assertEqual(by_idx_ed[4].kind, "file_superseded")
+        self.assertTrue(by_idx_ed[4].clean)
+
 
 class TestProxyWorkingSetGeminiPolicy(unittest.TestCase):
     def setUp(self):
