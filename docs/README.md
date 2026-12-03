@@ -69,6 +69,7 @@ Every published number, with its scope, is in [Results](RESULTS.md).
 ## Results and benchmarks
 
 - [Results](RESULTS.md) — every headline number with its scope
+- [Claims & Reporting Rules](claims.md) — three-field reporting standard, live-box `1.2–1.6 %` baseline, and withdrawn claims
 - [Benchmarks](BENCHMARK.md) — all benchmark write-ups
 - [LiteLLM Dedup Benchmark](../bench/litellm_dedup/README.md) · [Bench infrastructure](../bench/README.md)
 

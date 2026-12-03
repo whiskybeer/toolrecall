@@ -2,7 +2,8 @@
 
 Every headline number ToolRecall publishes, with the workload, sample size and
 billing basis it holds for. The write-ups behind them are in
-[Benchmarks](BENCHMARK.md).
+[Benchmarks](BENCHMARK.md); the reporting rules and withdrawn claims are in
+[Claims](claims.md).
 
 **Sign convention:** negative % = cheaper or fewer tokens, positive % = more
 expensive or more tokens.
@@ -20,9 +21,13 @@ for the workload it names; it is not a forecast for yours.
 | Long OpenAI/OpenRouter sessions | [Working Set eviction](#working-set-eviction) | **−44.5 %** billed, **−50.4 %** prompt tokens | Hermes, 4 DeepSWE tasks, n=1 per arm (baseline had 3 timeouts) |
 | Paired fork-checkpoint Working Set (`--no-dedup`) | [Working Set eviction](#working-set-eviction) | **−1.0 %** median billed (`p=0.37`), **−5.8 %** peak prompt (`p=0.038`), **−7.4 %** total spend | 18 paired DeepSWE forks, `max_turns=50`, `deepseek-v4.1-flash-1214` (only 6 eviction waves fired) |
 | Long Claude Code sessions (opt-in) | [Working Set eviction](#working-set-eviction) | **−30.1 %** peak context; cost **+4.5 %** (CLI) | 40-issue Sonnet session, n=1 per arm — headroom, not savings |
+| Long OpenAI/OpenRouter sessions | [Working Set eviction](#working-set-eviction) | **−44.5 %** billed, **−50.4 %** prompt tokens (n=1); **−23.1 %** billed pooled (n=3 paired) | Hermes, 4 DeepSWE tasks (n=1, baseline had 3 timeouts); 60-issue SWE-bench sprint (`n=3` paired) |
+| Google ADK (via LiteLLM), Working Set | [Working Set eviction](#working-set-eviction) | **−16.3 %** (`20:1` rates) to **−26.5 %** (`3.6:1` rates) repriced; **−31.6 %** prompt, **−35.5 %** peak | 4 DeepSWE tasks, `n=6`/arm across two 3×3 batches (Batch 1 `−24.6 %`, Batch 2 `−6.4 %`) |
+| Long Claude Code sessions (opt-in) | [Working Set eviction](#working-set-eviction) | **−16 % to −30 %** peak context; cost **−0.5 % to +26.3 %** (CLI) | `n=3` 3-tier matrix (`i5`/`i20`/`i40`) + `n=1` 40-issue run — headroom, not savings |
 | Stateless agents | [Context Tracker](#context-tracker) | **−31 %** billed, **−46 %** prompt tokens | scripted 450-turn bugfix workload, Hermes |
 | Agents that re-paste files | [Input dedup](#input-dedup) | **−32.3 %** prompt tokens, **−30 %** billed | 8-turn SWE-bench Lite script, 80 requests per arm |
 | Mixed public workloads | [Delta + eviction stack](#cross-domain-endurance) | **−9.9 %** to **−89.2 %** billed | 8 domains; ~0 % on short chat loops |
+| Live mixed traffic (B3, one box) | [Live measured traffic](#live-measured-traffic-b3) | **1.2–1.6 %** of weekly bill (`97.6 %` provider `cache_read`) | Hermes + Claude Code, OpenRouter/DeepSeek, 7 days ([Claims](claims.md)) |
 | Interactive Claude Code, Cursor, Codex | [Where it does nothing](#where-toolrecall-does-nothing) | **~0 %** tokens | short sessions; value is MCP pooling and the security gate |
 
 ## Forward proxy replay
@@ -57,8 +62,9 @@ Sources: [Agent Compatibility](AGENT_COMPATIBILITY.md#claude-code),
 | Paired fork-checkpoint long-session (`--no-dedup`, `n=10`, `max_turns=120`, unpinned) | **+8.7 %** median `cost_usd` (`CI [−21.8 %, +71.5 %]`, `p=0.2754`; **confounded** by 6× OpenRouter provider-routing rate shift `$0.002–$0.003` → `$0.014–$0.018/Mtok`), **−15.5 %** median `prompt_tokens` (`p=0.625`), **−12.5 %** `peak_prompt` (`p=0.375`), **+27.6 %** `fresh`/`cache_write` (`p=0.0645`); **26 waves / 273 msgs evicted / 909k saved**; `reopen_rate=0.00% (0/273)`, `stub_imitation_count=0`, `cache_bust_tokens=0`; solve rate `10.0 %` vs `10.0 %` | 10 paired Python DeepSWE forks (`max_turns=120`, `timeout_s=1200`, `$2.4831` total spend). Unpinned OpenRouter routing shifted unit rates mid-run, motivating the `DeepInfra`-pinned `n=20` rerun above. Bundle: [`bench/results/2026-12-18-fork-ws-long/`](../bench/results/2026-12-18-fork-ws-long/SUMMARY.md). |
 | Paired fork-checkpoint pilot (`--no-dedup`, `n=6`) | **−27.8 %** median `cost_usd` (`p=0.1562`), **−35.0 %** `prompt_tokens`, **−13.0 %** `peak_prompt`, **−20.5 %** turns; solve rate `16.7 %` vs `33.3 %`; `stub_imitation_count=0` | Pilot subset (`$0.6516` total spend) preceding the `n=18` full run. Bundle: [`bench/results/2026-12-18-fork-ws-pilot/`](../bench/results/2026-12-18-fork-ws-pilot/SUMMARY.md). |
 | Hermes / OpenRouter | **−42.6 %** per-turn cost after a wave, 1-turn payback (`82.8k → 42.7k` active prompt) | 8 SWE-bench issues |
-| Google ADK (via LiteLLM) / OpenRouter (default ON) | **−24.6 %** billed (`$0.078` vs `$0.103`), **−37 %** prompt tokens, **−41 %** peak context, **−31 %** solve wall time (`34.6` vs `50.4` min); tasks passed 10/12 vs 9/12 | 4 continuous DeepSWE tasks, `deepseek-v4.1-flash-1017`, **n=3 per arm**, same 1500 s / 60-call limits for every arm. Every Working Set run cheaper than every baseline run (exact 3-vs-3 test p=0.10, the minimum possible). Small profile `30k/10k/15k`: **−29.2 %** billed, 8/12 passed. |
-| Claude Code, `30k` trigger (opt-in) | **−30.1 %** peak context (`131.4k` vs `188.0k`), **−21.3 %** prompt tokens; cost **−7.6 %** (5m) / **−4.1 %** (1h) at API list rates, **+4.5 %** in Claude CLI `cost_usd` (+16 turns); pass 36/40 vs 35/40 | one 40-issue Sonnet session, n=1 per arm |
+| Google ADK (via LiteLLM) / OpenRouter (default ON) | **−16.3 %** repriced at Dec 1 `20:1` rates (**−20.4 %** input-only), **−26.5 %** at Nov 30 `3.6:1` rates (**−29.9 %** input-only), **−17.8 %** at Gemini 4 Hydrogen list prices; **−31.6 %** prompt tokens, **−35.5 %** peak context; pass `19/24` vs `15/24` | 4 continuous DeepSWE tasks, `deepseek-v4.1-flash-1017`, **n=6 clean runs/arm** across two 3×3 batches (1500 s / 60-call limits). **Batch 1 (Dec 1, n=3):** `−24.6 %` Dec 1 (`−33.1 %` Nov 30), `−37.3 %` prompt, `−41.5 %` peak; `ws_small` `30k/10k/15k` `−29.2 %` Dec 1 (`8/12` pass). **Batch 2 (Dec 2–3, n=3 clean):** `−6.4 %` Dec 1 (`−12.2 %` input-only), `−18.7 %` Nov 30, `−25.0 %` prompt, `−28.6 %` peak. Batch 1's `−21.3 %` output and `−31.4 %` solve-wall drops did **not** replicate in Batch 2 (output `+1.3 %`, LLM wait `8.44 → 7.88 s/call`). |
+| Claude Code, `30k` trigger `ttl: "1h"` matrix (opt-in, `evict_tool_inputs=true`) | **`i5`:** `5/5` both, CLI `+3.6 %` (`0` waves). **`i20`:** **−20.5 %** peak context, `−6.9 %` prompt, `cw` `+80.3 %`, cost **+26.3 %** CLI / **+11.7 %** 1h API, pass `18.0 vs 17.7/20`. **`i40`:** **−16.4 %** peak, `−13.5 %` prompt, `cw` `+29.8 %`, cost **−0.5 %** CLI / **−5.7 %** 1h API / **−7.5 %** 5m API, pass **`32.7 vs 35.0/40`** (`−2.33` issues/run) | 3-tier × 3-rep (`5`, `20`, `40` issues; `18` quota-gated runs) on `claude-sonnet-5-5` ([Benchmarks §13](BENCHMARK.md#13-claude-code-sonnet-3-tier--3-rep-working-set-matrix-i5-i20-i40)). Note `evict_tool_inputs=true` on the benchmark branch vs shipped `false` default. |
+| Claude Code, `30k` trigger (opt-in, n=1) | **−30.1 %** peak context (`131.4k` vs `188.0k`), **−21.3 %** prompt tokens; cost **−7.6 %** (5m) / **−4.1 %** (1h) at API list rates, **+4.5 %** in Claude CLI `cost_usd` (+16 turns); pass 36/40 vs 35/40 | one 40-issue Sonnet session, n=1 per arm |
 | Claude Code, shipped `60k` `ttl: "1h"` default (opt-in) | **−21.4 %** prompt tokens; cost **+8 % to +13 %** on every pricing basis | 4 DeepSWE tasks, n=1 |
 
 Anthropic 1h cache writes cost 20:1 against cache reads at API rates (~40:1 in
@@ -67,11 +73,13 @@ bill. Whether it postpones Claude Code's own auto-compaction has not been
 measured. Details: [Working Set Eviction](WORKING_SET.md),
 [Benchmarks Part 3](BENCHMARK.md#part-3--swe-bench-lite-sprints-hermes-antigravity-claude-code).
 
-ADK numbers are billed at the Dec 1 2026 OpenRouter rates. The same token counts priced at the
-Nov 30 rates give −33.1 % (default) / −38.9 % (small), at Gemini 4 Hydrogen list prices
-−25.6 % / −30.0 % (a projection from tokens, not a Gemini run). Uncached input rose 40–50 %
-because every wave rebuilds the provider cache. Before the `{"result": "<text>"}` fix ADK got no
-evictions at all. Details: [Benchmarks §12](BENCHMARK.md#12-google-adk-deepswe-v11-3x3-working-set-default-vs-small-profile).
+ADK dollar figures above are repriced from exact `proxy_usage.csv` tokens because OpenRouter
+changed prices after Batch 1 and switched upstream providers mid-run during Batch 2 (`$0.001/M` vs
+`$0.010/M` cached). Under `20:1` uncached:cached rates (Dec 1 OpenRouter or Gemini 4 Hydrogen
+list prices, projection only — no Gemini run), rebuilding the prefix cache (`uncached +55 %` pooled,
+`+74 %` Batch 2) offsets half the cached-read savings when output tokens are flat. Before the
+`{"result": "<text>"}` fix ADK got no evictions at all. Details:
+[Benchmarks §12](BENCHMARK.md#12-google-adk-deepswe-v11-3x3-working-set-default-vs-small-profile).
 
 ## Context Tracker
 
@@ -138,6 +146,18 @@ Hermetic, no network or API key: `python3 bench/run_3_local_tests.py` and `pytho
 | Deterministic replay fork tree (20 trunk calls, 5 forks) | — | 3,200+ calls/s | 100 % byte-exact |
 | Slow-tool multi-agent fan-out (`K=8`, `R=3`) | 5.340 s wall (`p50 181.0 ms`), 24 live calls | 0.562 s wall (`p50 8.2 ms`), 3 live calls | 87.5 % cache hit rate, ~9.5× faster wall |
 | MCP multiplexer pooling (`N=12` sessions) | 24 procs, 488.1 MB VmRSS, 120 FDs, 10,214.4 ms attach | 2 procs, 56.2 MB VmRSS, 25 FDs, 1,348.7 ms attach | −88.5 % RSS, −79.2 % FDs, ~7.6× faster attach |
+
+## Live measured traffic (B3)
+
+On real mixed sessions on one box (`Hermes` + `Claude Code`, OpenRouter/DeepSeek,
+provider prompt caching active), 7-day avoided cost after filtering ToolRecall's
+own `config.toml` self-reads (`0d25f63`) was **`$0.0458 / $3.7075 = 1.2 %`**
+(snapshot 2026-12-02 13:45 UTC; `1.4 %` at 13:55 UTC) and
+**`$0.0746 / $4.4890 = 1.6 %`** (`5,378` requests, snapshot 2026-12-03 07:01 UTC).
+Because **`97.6 %`** of live input tokens on the measured day (`302.9M / 310.3M`)
+were already provider `cache_read` and only **`3.7 %`** of repeat-read tokens
+converted to stubs, live percentage savings sit in low single digits rather than
+naive-baseline benchmark territory. Full breakdown: [Claims](claims.md).
 
 ## Where ToolRecall does nothing
 

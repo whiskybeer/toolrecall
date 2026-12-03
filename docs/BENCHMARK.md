@@ -718,7 +718,7 @@ Same tokens re-priced: Nov 30 OpenRouter rates −33.1 % / −38.9 %; Gemini 4 H
 −25.6 % / −30.0 % (projection, no Gemini run). Waves per run: 4 (default), 6–11 (small); 0
 page-ins logged.
 
-**Findings**
+**Batch 1 Findings** *(see Batch 2 below: the output-token and solve-wall differences did not replicate)*
 1. **Cost and size:** every Working Set run was cheaper and smaller than every baseline run. With
    3 vs 3 runs the exact two-sided permutation test cannot go below p=0.10; cost, prompt tokens,
    peak context, solve time and output all reached it.
@@ -744,6 +744,78 @@ run fixed the limits and re-prices dollars from tokens.
 
 **Not covered:** ADK's native Gemini path (Working Set does not read `contents` requests), other
 models or providers, Hermes with `30k/10k/15k`, and sessions that stay under the trigger.
+
+##### Batch 2 (2026-12-02–03, full output traces) & Pooled 6 vs. 6
+
+A second `3×3` batch (`baseline` vs. `working_set` `60k/20k/25k`, identical limits and code) saved full model output traces (`trace.jsonl`) to test whether Batch 1's **`−21.3%`** output-token drop and **`−31.4%`** solve-wall speedup replicated and whether a rewrite-vs-patch mechanism explained them. Archived at `~/bench-data/adk-dsw-2026-12/`.
+
+- **Operational confounders disclosed:**
+  1. **Machine load (`9–10` on 2 vCPUs):** Initial `rep0` and `rep2` baselines ran under heavy concurrent benchmark/disk-scan load (`rep0` stretched to `69.8` min vs `47.9` min in Batch 1; `rep2` hit a `1500s` task timeout). Both were rerun at low load (`< 1.0`) as `rep0 rerun` (`51.8` min, `3/4` pass) and `rep2 rerun` (`41.0` min, `3/4` pass); `rep1 baseline` ran under load and scored `0/4` (missing `1–5` tests per task).
+  2. **OpenRouter mid-run price switch:** OpenRouter silently switched upstream providers between adjacent arms in Batch 2 (`~$0.001/M` cached on `rep0 ws` & `rep1 base` → `$0.08–$0.09/arm` vs `~$0.010/M` cached on `rep1 ws`, `rep2 ws`, and `rerun` baselines → `$0.36–$0.52/arm`), making raw `cost_usd_billed` incomparable across runs. All dollar comparisons below are recomputed from exact `proxy_usage.csv` tokens.
+
+| Batch (means, `n` clean/arm) | Arm | Pass | Prompt Tok | Uncached In | Output Tok | Peak Ctx | LLM Wait (s/call) | Tool Time | Solve Wall | Dec 1 OR (`20:1`) | Gemini 4 Hyd (`20:1`) | Nov 30 OR (`3.6:1`) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Batch 1** (`n=3`, Dec 1) | `baseline` | `3, 3, 3` | `50.32M` | `399k` | `227.0k` | `391k` | `37.8m` (`9.83s`) | `11.9m` | `50.4m` | `$0.1033` | `$6.05` | `$0.6271` |
+| | `working_set` | `2, 4, 4` | `31.57M` (`−37.3%`) | `555k` (`+39%`) | `178.7k` (`−21.3%`) | `229k` (`−41.5%`) | `27.8m` (`7.15s`) | `5.3m` | `34.6m` | **`−24.6%`** *(in `−27.3%`)* | **`−25.6%`** | **`−33.1%`** *(in `−35.7%`)* |
+| **Batch 2 clean** (`n=3`, Dec 2–3) | `baseline` | `3, 0, 3` | `42.76M` | `334k` | `186.8k` | `336k` | `32.3m` (`8.44s`) | `14.0m` | `48.3m` | `$0.0865` | `$5.08` | `$0.5297` |
+| | `working_set` | `3, 3, 3` | `32.07M` (`−25.0%`) | `581k` (`+74%`) | `189.2k` (`+1.3%`) | `240k` (`−28.6%`) | `29.9m` (`7.88s`) | `5.0m` | `35.8m` | **`−6.4%`** *(in `−12.2%`)* | **`−8.5%`** | **`−18.7%`** *(in `−23.0%`)* |
+| **Pooled 6 vs 6** (`n=6` clean) | `baseline` | `15/24` | `46.54M` | `367k` | `206.9k` | `364k` | `35.1m` (`9.13s`) | `13.0m` | `49.3m` | `$0.0949` | `$5.56` | `$0.5784` |
+| | `working_set` | `19/24` | `31.82M` (`−31.6%`) | `568k` (`+55%`) | `184.0k` (`−11.1%`) | `235k` (`−35.5%`) | `28.8m` (`7.51s`) | `5.1m` | `35.2m` | **`−16.3%`** *(in `−20.4%`)* | **`−17.8%`** | **`−26.5%`** *(in `−29.9%`)* |
+
+*(Sensitivity: including the loaded `rep0` baseline [`48.13M` prompt, `193.0k` out, `395k` peak, `69.8m` solve, `2/4` pass] raises Batch 2 baseline output to `188.9k` vs `189.2k`; *(in)* shows input-only cost delta excluding output tokens.)*
+
+**Updated Batch 2 + Pooled Findings**
+1. **Output-token drop did NOT replicate:** Batch 2 output was flat (`186.8k` vs `189.2k`, `+1.3%`, exact permutation `p = 0.90`; pooled `206.9k` vs `184.0k`, `−11.1%`, `p = 0.125` NS). Identical `baseline rep0` generated `273.4k` output in Batch 1 and `179.7k` in Batch 2 (`±40%` run-to-run variance).
+2. **Edit-style and long-context-verbosity hypotheses refuted:** Output-trace analysis (`trace_shape.py`) showed both arms patched `60–75` times, wrote `4–10` new files, performed `0` whole-file rewrites of existing files, and spent most output on prose narration (`430–580k` chars) rather than code (`130–160k` chars). Within-arm `corr(prompt_tokens, completion_tokens)` across Batch 1 was **negative in 9 of 9 runs** (`−0.039` to `−0.166`).
+3. **Per-call LLM speed did NOT replicate:** Per-request model wait was nearly equal in Batch 2 (`8.44s` vs `7.88s/call`, `−7.5%`). Solve-wall time remained shorter in Batch 2 (`48.3m` vs `35.8m`), but the gap sat in **tool execution time** (`14.0m` vs `5.0m`, baseline ran more test commands under load), not faster LLM inference. **Do not cite `−21%` output tokens or `−31%` solve wall time as Working Set effects.**
+4. **Input reduction and peak headroom DID replicate, and pricing ratio governs the net bill:** Across all `6` clean runs per arm, Working Set reliably cut prompt tokens (**`−31.6%`**) and peak context (**`−35.5%`**) with `0` page-ins (`3–4` waves/run in Batch 2, `87–103` evicted msgs). Because eviction raises uncached cache-rebuild input (`+55%` pooled, `+74%` Batch 2), a `20:1` uncached:cached rate (Dec 1 OpenRouter / Gemini 4 Hydrogen) with flat output (`~45%` of total spend) compresses Batch 2's `−25.0%` prompt cut to `−12.2%` input-only and **`−6.4%`** total (`−8.5%` Gemini list projection), whereas at `3.6:1` (Nov 30 rates) the same tokens yield **`−18.7%`** (`−26.5%` pooled).
+
+---
+
+#### 13. Claude Code (`sonnet`) 3-Tier × 3-Rep Working Set Matrix (`i5`, `i20`, `i40`)
+
+Run on 2026-12-01–02 (`~/bench-data/ws-sonnet`, `claude-sonnet-5-5`, `--shuffle-seed 1`) across `5`, `20`, and `40` Django SWE-bench Lite issues × `3` interleaved repetitions (`AB`, `BA`, `AB`; `18` valid runs total, quota-gated between runs so no session hit the 5-hour rate limit mid-run).
+
+- **Arms:** Both arms ran `continuous_compact` with the `PreToolUse` compaction hook and routed through the forward proxy: **Arm A** (`--claude-proxy`, Working Set OFF) vs. **Arm B** (`--claude-working-set --ws-trigger-tokens 30000`, `target=10000`, `min_batch=15000`, `ttl: "1h"`, `pin_anthropic_breakpoint=true`, and **`evict_tool_inputs=true`** — note the shipped global default is `evict_tool_inputs=false`).
+
+##### Tier Summary (`n=3` per Arm per Tier)
+
+| Tier | Arm | Pass | CLI (`$`) | 5m API (`$`) | 1h API (`$`) | Prompt Tok | Cache Read % | `cw` (`1h`) Tok | Out Tok | Peak PT | Calls | Waves | Solve Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`i5`** | `A` (no WS) | `5.00/5` | `$0.310` | `$0.530` | `$0.610` | `0.84M` | `95.3%` | `35.6k` | `9.9k` | `43.0k` | `30.3` | `0.0` | `3.3m` |
+| | `B` (WS `30k`) | `5.00/5` (`+0.00`) | `$0.321` (**`+3.6%`**) | `$0.568` (`+7.2%`) | `$0.644` (`+5.6%`) | `0.94M` (`+11.8%`) | `96.1%` | `33.7k` (`−5.3%`) | `10.9k` (`+10.2%`) | `44.8k` (`+4.2%`) | `32.7` | `0.0` | `3.6m` (`+10.6%`) |
+| **`i20`** | `A` (no WS) | `17.67/20` | `$1.407` | `$3.058` | `$3.302` | `6.78M` | `98.2%` | `108.4k` | `41.4k` | `115.8k` | `126.3` | `0.0` | `27.3m` |
+| | `B` (WS `30k`) | `18.00/20` (`+0.33`) | `$1.778` (**`+26.3%`**) | `$3.250` (`+6.3%`) | `$3.690` (**`+11.7%`**) | `6.31M` (`−6.9%`) | `96.7%` | `195.5k` (**`+80.3%`**) | `43.5k` (`+5.1%`) | **`92.1k`** (**`−20.5%`**) | `129.0` | `1.7` | `21.7m` (`−20.5%`) |
+| **`i40`** | `A` (no WS) | **`35.00/40`** | `$3.228` | `$7.562` | `$7.951` | `19.38M` | `99.0%` | `172.9k` | `73.3k` | `179.3k` | `230.7` | `0.0` | `27.0m` |
+| | `B` (WS `30k`) | **`32.67/40`** (**`−2.33`**) | `$3.212` (**`−0.5%`**) | `$6.997` (**`−7.5%`**) | `$7.502` (**`−5.7%`**) | `16.76M` (`−13.5%`) | `98.5%` | `224.3k` (`+29.8%`) | `76.0k` (`+3.6%`) | **`149.9k`** (**`−16.4%`**) | `237.7` | `1.3` | `30.2m` (`+12.1%`) |
+
+##### Per-Run Breakdown (`18` Valid Runs)
+
+| Run | Pass | CLI (`$`) | 5m API (`$`) | 1h API (`$`) | Prompt Tok | Cache Read % | `cw` (`1h`) Tok | Out Tok | Peak PT | Calls | Waves (Items, Est Tok) | Solve Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `i5-A-r1` | `5/5` | `$0.2683` | `$0.4297` | `$0.5162` | `659,613` | `93.82%` | `38,459` | `6,195` | `38,461` | `26` | `0` | `86.3s` |
+| `i5-A-r2` | `5/5` | `$0.2984` | `$0.5231` | `$0.5935` | `856,508` | `96.07%` | `31,308` | `10,111` | `42,408` | `31` | `0` | `156.8s` |
+| `i5-A-r3` | `5/5` | `$0.3631` | `$0.6372` | `$0.7207` | `1,002,680` | `96.00%` | `37,118` | `13,346` | `48,218` | `34` | `0` | `344.3s` |
+| `i5-B-r1` | `5/5` | `$0.3786` | `$0.6698` | `$0.7544` | `1,087,224` | `96.30%` | `37,589` | `13,793` | `48,689` | `35` | `0` | `153.0s` |
+| `i5-B-r2` | `5/5` | `$0.2573` | `$0.4660` | `$0.5314` | `836,440` | `96.25%` | `29,038` | `7,243` | `40,138` | `31` | `0` | `208.8s` |
+| `i5-B-r3` | `5/5` | `$0.3274` | `$0.5688` | `$0.6466` | `891,803` | `95.81%` | `34,579` | `11,633` | `45,679` | `32` | `0` | `287.7s` |
+| `i20-A-r1` | `17/20` | `$1.3807` | `$2.8683` | `$3.0993` | `6,267,550` | `98.20%` | `102,677` | `40,473` | `113,777` | `119` | `0` | `1135.9s` |
+| `i20-A-r2` | `18/20` | `$1.4378` | `$3.3505` | `$3.6054` | `7,502,373` | `98.34%` | `113,276` | `45,197` | `124,376` | `134` | `0` | `1833.0s` *(1 to)* |
+| `i20-A-r3` | `18/20` | `$1.4036` | `$2.9551` | `$3.2011` | `6,559,794` | `98.16%` | `109,329` | `38,576` | `109,331` | `126` | `0` | `1952.8s` |
+| `i20-B-r1` | `17/20` | `$1.8856` | `$3.3475` | `$3.8474` | `6,379,403` | `96.36%` | `222,182` | `42,719` | `93,338` | `131` | `2` (`81`, `31,912`) | `679.8s` |
+| `i20-B-r2` | `18/20` | `$1.7130` | `$3.3073` | `$3.6741` | `6,832,655` | `97.45%` | `163,024` | `44,284` | `92,736` | `134` | `1` (`69`, `22,994`) | `1576.6s` |
+| `i20-B-r3` | `19/20` | `$1.7356` | `$3.0955` | `$3.5481` | `5,722,718` | `96.29%` | `201,146` | `43,631` | `90,153` | `122` | `2` (`80`, `32,171`) | `1656.8s` |
+| `i40-A-r1` | `35/40` | `$3.0268` | `$7.1659` | `$7.5372` | `18,190,379` | `98.99%` | `165,024` | `72,439` | `174,099` | `220` | `0` | `1332.4s` |
+| `i40-A-r2` | `34/40` | `$3.1764` | `$7.3634` | `$7.7412` | `18,699,032` | `99.00%` | `167,919` | `74,707` | `179,019` | `227` | `0` | `1386.9s` |
+| `i40-A-r3` | `36/40` | `$3.4806` | `$8.1575` | `$8.5752` | `21,237,269` | `99.03%` | `185,649` | `72,764` | `184,876` | `245` | `0` | `2132.9s` |
+| `i40-B-r1` | `32/40` | `$3.2555` | `$6.9886` | `$7.5241` | `16,364,738` | `98.42%` | `238,002` | `80,052` | `139,704` | `244` | `2` (`88`, `31,983`) | `2481.2s` |
+| `i40-B-r2` | `32/40` | `$3.1434` | `$6.8472` | `$7.3381` | `16,403,706` | `98.55%` | `218,194` | `74,659` | `155,912` | `227` | `1` (`56`, `21,558`) | `1353.1s` |
+| `i40-B-r3` | `34/40` | `$3.2357` | `$7.1552` | `$7.6428` | `17,520,318` | `98.65%` | `216,729` | `73,153` | `154,021` | `242` | `1` (`60`, `22,056`) | `1605.2s` |
+
+##### Honest Takeaways
+1. **Confirms `working_set_anthropic = false` (headroom-only, not a cost saver):** On `i5` (`0` waves), both arms behave identically (`5/5`, `+3.6%` CLI noise). On `i20`, Working Set cut peak prompt context by **`−20.5%`** across `3/3` reps (`90.2–93.3k` vs `109.3–124.4k`), but `1h` cache writes jumped **`+80.3%`**, driving CLI cost **`+26.3%`** higher (`+11.7%` 1h API). On `i40`, CLI cost broke even (`−0.5%`, `$3.212` vs `$3.228`; `−5.7%` 1h API / `−7.5%` 5m API) and peak context fell **`−16.4%`** (`139.7–155.9k` vs `174.1–184.9k`) with `0` `ws_evicted` page-ins across all 18 runs.
+2. **Consistent `i40` pass-rate drop (`−2.33` issues, `3/3` reps) with `evict_tool_inputs=true`:** Every `i40` Working Set run scored lower than every `i40` baseline run (`32, 32, 34` vs `35, 34, 36`). Unlike shipped `main` (`evict_tool_inputs = false`), this benchmark branch ran with `evict_tool_inputs = true`, which strips prior assistant edit/bash inputs and likely contributed to the regression on longer horizons.
+3. **Zero page-ins & wall-time outlier:** Across all `9` Working Set runs, `ws_page_ins` was `0`; `i40-B-r1` (`41.4m` solve wall vs `22.6m` / `26.8m`) was an execution outlier.
 
 ## Part 4 — Commit0 Long-Horizon Crossover (`tinydb` + `simpy`)
 

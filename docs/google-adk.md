@@ -259,7 +259,7 @@ was removed. The `open()` shim has no measured ADK result yet.
 |----------|--------|
 | Does `@cached_tool` reduce LLM tokens? | **No.** The model receives the same tool result whether it came from the cache or the live call (6597 vs 6588 input tokens in the HTTP benchmark). |
 | What does it save? | Tool executions: external API calls, their latency, and rate-limit budget. |
-| Where do LLM-token savings come from? | The forward proxy: Working Set eviction (**−24.6 % billed** on a real ADK agent, see below) and byte-identical replay; and the context tracker. Not tool caching. |
+| Where do LLM-token savings come from? | The forward proxy: Working Set eviction (**−16.3 %** at `20:1` rates / **−26.5 %** at `3.6:1` rates across `n=6` clean runs/arm, **−31.6 %** prompt tokens, see below) and byte-identical replay; and the context tracker. Not tool caching. |
 
 ---
 
@@ -267,18 +267,21 @@ was removed. The `open()` shim has no measured ADK result yet.
 
 A real ADK `LlmAgent` (terminal, read, write, patch and search tools) solved 4 DeepSWE v1.1 tasks in
 one continuous session, graded by the official verifier. Model `deepseek-v4.1-flash-1017` through
-LiteLLM and the forward proxy; 3 runs per arm, interleaved, same limits for every arm.
+LiteLLM and the forward proxy across **two 3×3 batches** (`n=6` clean runs per arm for `60k/20k/25k`, interleaved, same `1500 s` / `60`-call limits).
 
-| Arm | Billed (mean, Dec 1 rates) | Prompt tokens | Peak context | Solve wall time | Tasks passed (per run) |
-|---|---|---|---|---|---|
-| Working Set off | $0.103 (range $0.091–0.119) | 50.3M | 391k | 50.4 min | 3, 3, 3 |
-| Working Set default `60k/20k/25k` | **$0.078 (−24.6 %)** | 31.6M | 229k | 34.6 min | 2, 4, 4 |
-| Small profile `30k/10k/15k` | **$0.073 (−29.2 %)** | 28.4M | 205k | 32.8 min | 2, 3, 3 |
+| Batch & Arm | Repriced Dec 1 (`20:1`) | Repriced Nov 30 (`3.6:1`) | Prompt tok | Uncached in | Output tok | Peak ctx | Solve wall | Passed (per run) |
+|---|---|---|---|---|---|---|---|---|
+| **Batch 1** — Working Set off (`n=3`) | `$0.103` | `$0.627` | `50.3M` | `399k` | `227k` | `391k` | `50.4 min` | `3, 3, 3` |
+| **Batch 1** — `60k/20k/25k` (`n=3`) | **`$0.078` (−24.6 %)** | **`$0.420` (−33.1 %)** | `31.6M` (`−37.3 %`) | `555k` (`+39 %`) | `179k` (`−21.3 %`) | `229k` (`−41.5 %`) | `34.6 min` | `2, 4, 4` |
+| **Batch 1** — `30k/10k/15k` (`n=3`) | **`$0.073` (−29.2 %)** | **`$0.383` (−38.9 %)** | `28.4M` (`−43.6 %`) | `595k` (`+49 %`) | `167k` (`−26.4 %`) | `205k` (`−47.5 %`) | `32.8 min` | `2, 3, 3` |
+| **Batch 2 clean** — Working Set off (`n=3`) | `$0.087` | `$0.530` | `42.8M` | `334k` | `187k` | `336k` | `48.3 min` | `3, 0, 3` |
+| **Batch 2 clean** — `60k/20k/25k` (`n=3`) | **`$0.081` (−6.4 %)** | **`$0.431` (−18.7 %)** | `32.1M` (`−25.0 %`) | `581k` (`+74 %`) | `189k` (`+1.3 %`) | `240k` (`−28.6 %`) | `35.8 min` | `3, 3, 3` |
+| **Pooled 6 vs 6** — `60k/20k/25k` (`n=6`) | **`−16.3 %`** *(in `−20.4 %`)* | **`−26.5 %`** *(in `−29.9 %`)* | **`−31.6 %`** | **`+55 %`** | `−11.1 %` *(NS)* | **`−35.5 %`** | `−28.7 %` | `19/24` vs `15/24` |
 
 - Requires the ADK `{"result": "<text>"}` tool-result fix: before it, ADK sessions got no evictions.
-- The time saving is mostly faster model calls on smaller prompts (about 3/4 of it).
-- Uncached input rose 40–50 % (each wave rebuilds the provider cache); output did not rise.
-- Recommended for ADK: the small profile (see [Working Set](WORKING_SET.md)). Not measured: ADK's
+- **Output tokens and per-call speed did not replicate in Batch 2:** Output was flat (`189k` vs `187k`, `p=0.90`) and LLM wait per call was nearly equal (`7.88 s` vs `8.44 s`; Batch 2's wall difference sat in tool execution under load, not faster inference). Reliable effects are **−31.6 % prompt tokens** and **−35.5 % peak context**.
+- **Pricing sensitivity:** Uncached input rose `+39 %` to `+74 %` (each wave rebuilds the provider cache). At `20:1` uncached:cached rates (Dec 1 OpenRouter / Gemini 4 Hydrogen projection `−17.8 %` pooled) with flat output, net dollar savings are smaller than at `3.6:1` (Nov 30 OpenRouter).
+- Recommended for ADK: the small profile `30k/10k/15k` via `working_set.json` (see [Working Set](WORKING_SET.md)). Not measured: ADK's
   native Gemini path (unsupported), other models, sessions that stay under the trigger (no effect).
 
 Full write-up: [Benchmarks §12](BENCHMARK.md#12-google-adk-deepswe-v11-3x3-working-set-default-vs-small-profile).
