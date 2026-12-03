@@ -33,6 +33,7 @@ class _MockGeminiUpstream(http.server.BaseHTTPRequestHandler):
     last_headers: dict[str, str] = {}
     mode = "json"  # "json" | "sse"
     turn_usage_seq: list[dict] = []
+    status_seq: list[int] = []
     turn_idx = 0
 
     def do_POST(self):
@@ -43,6 +44,21 @@ class _MockGeminiUpstream(http.server.BaseHTTPRequestHandler):
         _MockGeminiUpstream.last_headers = {k.lower(): v for k, v in self.headers.items()}
         idx = _MockGeminiUpstream.turn_idx
         _MockGeminiUpstream.turn_idx += 1
+        status = (
+            _MockGeminiUpstream.status_seq[idx]
+            if idx < len(_MockGeminiUpstream.status_seq)
+            else 200
+        )
+        if status != 200:
+            err = json.dumps(
+                {"error": {"code": status, "message": f"upstream error {status}"}}
+            ).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err)))
+            self.end_headers()
+            self.wfile.write(err)
+            return
         um = (
             _MockGeminiUpstream.turn_usage_seq[idx]
             if idx < len(_MockGeminiUpstream.turn_usage_seq)
@@ -290,6 +306,7 @@ class TestProxyGeminiEndToEnd(unittest.TestCase):
         self.addCleanup(lambda: (self.proxy.shutdown(), self.proxy.server_close()))
         _MockGeminiUpstream.turn_idx = 0
         _MockGeminiUpstream.turn_usage_seq = []
+        _MockGeminiUpstream.status_seq = []
 
     def _post(self, path: str, body: dict, headers: dict | None = None):
         conn = http.client.HTTPConnection("127.0.0.1", self.proxy.server_port, timeout=10)
@@ -441,6 +458,106 @@ class TestProxyGeminiEndToEnd(unittest.TestCase):
         self.assertEqual(rows[0]["prompt_tokens"], "4200")
         self.assertEqual(rows[0]["cache_read_tokens"], "3100")
         self.assertEqual(rows[0]["completion_tokens"], "40")
+
+    def test_non_2xx_streaming_skips_usage_and_preserves_pending_wave_measured(self):
+        _MockGeminiUpstream.mode = "sse"
+        _MockGeminiUpstream.status_seq = [200, 429, 200, 503]
+        _MockGeminiUpstream.turn_usage_seq = [
+            {
+                "promptTokenCount": 6000,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 30,
+                "thoughtsTokenCount": 70,
+                "totalTokenCount": 6100,
+            },
+            {},
+            {
+                "promptTokenCount": 2000,
+                "cachedContentTokenCount": 1200,
+                "candidatesTokenCount": 20,
+                "thoughtsTokenCount": 30,
+                "totalTokenCount": 2050,
+            },
+            {},
+        ]
+
+        turn0 = {
+            "contents": [
+                {"role": "user", "parts": [{"text": "Start"}]},
+                {"role": "model", "parts": [{"text": "Ready"}]},
+            ]
+        }
+        st0, _, _ = self._post(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", turn0
+        )
+        self.assertEqual(st0, 200)
+        rows0 = self._wait_csv_rows(1)
+        self.assertEqual(len(rows0), 1)
+
+        # Turn 1 triggers wave eviction, but first upstream attempt fails with 429
+        turn1 = {
+            "contents": [
+                {"role": "user", "parts": [{"text": "Read big file"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "id": "c1",
+                                "name": "read_file",
+                                "args": {"Path": "/repo/a.py"},
+                            }
+                        }
+                    ],
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionResponse": {
+                                "id": "c1",
+                                "name": "read_file",
+                                "response": {"output": "def x():\n    pass\n" * 400},
+                            }
+                        }
+                    ],
+                },
+                {"role": "model", "parts": [{"text": "Reading."}]},
+                {"role": "user", "parts": [{"text": "Next"}]},
+            ]
+        }
+        st1_429, _, _ = self._post(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", turn1
+        )
+        self.assertEqual(st1_429, 429)
+        with open(self.csv_path, newline="") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 1)
+
+        # Client retries Turn 1 -> sticky replay + 200 OK closes pending wave_measured cleanly!
+        st1_200, _, _ = self._post(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", turn1
+        )
+        self.assertEqual(st1_200, 200)
+        rows = self._wait_csv_rows(2)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]["prompt_tokens"], "2000")
+
+        decs = [
+            json.loads(ln)
+            for ln in Path(self.dec_path).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        measured = [d for d in decs if d.get("type") == "wave_measured"]
+        self.assertEqual(len(measured), 1)
+        self.assertEqual(measured[0]["measured_drop"], 4000)
+
+        # Subsequent 503 also writes 0 rows
+        st_503, _, _ = self._post(
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse", turn0
+        )
+        self.assertEqual(st_503, 503)
+        with open(self.csv_path, newline="") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 2)
 
 
 if __name__ == "__main__":

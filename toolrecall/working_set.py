@@ -77,6 +77,7 @@ _DEFAULT_CONTENT_KEYS = ("content", "text")
 # whole payload and only from a known file-read tool — a ``result`` key next to other
 # keys is ordinary tool data, not a file.
 _RESULT_ENVELOPE_KEY = "result"
+_RESULT_ENVELOPE_KEYS = ("result", "output")
 # ``name`` covers tool payloads that identify their body by name rather than path —
 # a ``skill_view`` result is the common case. Callers gate eviction on the clean
 # set anyway, so a name collision cannot evict something they did not vouch for.
@@ -424,15 +425,14 @@ def _build_gemini_call_pairing(
     for msg_idx, msg in enumerate(messages):
         if not _is_gemini_msg(msg):
             continue
-        role = msg.get("role")
         parts = msg.get("parts") or ()
-        if role == "model":
-            for pidx, part in enumerate(parts):
-                if not isinstance(part, Mapping):
-                    continue
-                fc = part.get("functionCall")
-                if not isinstance(fc, Mapping):
-                    continue
+        # Scan every part regardless of message role: some clients (e.g. agy CLI)
+        # place ``functionResponse`` parts on ``role: "model"`` turns.
+        for pidx, part in enumerate(parts):
+            if not isinstance(part, Mapping):
+                continue
+            fc = part.get("functionCall")
+            if isinstance(fc, Mapping):
                 tname = str(fc.get("name") or "")
                 cid = str(fc.get("id") or "")
                 occ = call_occ[tname]
@@ -442,13 +442,8 @@ def _build_gemini_call_pairing(
                 call_index[pair_id] = (tname, args)
                 part_pair_ids[(msg_idx, pidx)] = pair_id
                 pending_by_name[tname].append(pair_id)
-        elif role in ("user", "function"):
-            for pidx, part in enumerate(parts):
-                if not isinstance(part, Mapping):
-                    continue
-                fr = part.get("functionResponse")
-                if not isinstance(fr, Mapping):
-                    continue
+            fr = part.get("functionResponse")
+            if isinstance(fr, Mapping):
                 tname = str(fr.get("name") or "")
                 cid = str(fr.get("id") or "")
                 if cid:
@@ -640,13 +635,10 @@ def _file_body_of(
         body = next(
             (payload[k] for k in _DEFAULT_CONTENT_KEYS if isinstance(payload.get(k), str)), ""
         )
-        if (
-            not body
-            and eff_tool in _FILE_READ_TOOLS
-            and set(payload) == {_RESULT_ENVELOPE_KEY}
-            and isinstance(payload[_RESULT_ENVELOPE_KEY], str)
-        ):
-            body = payload[_RESULT_ENVELOPE_KEY]
+        if not body and eff_tool in _FILE_READ_TOOLS and len(payload) == 1:
+            sole_key = next(iter(payload))
+            if sole_key in _RESULT_ENVELOPE_KEYS and isinstance(payload[sole_key], str):
+                body = payload[sole_key]
         if not path and body and (not eff_tool or eff_tool in _FILE_READ_TOOLS):
             path = next(
                 (str(args[k]) for k in _DEFAULT_PATH_KEYS if isinstance(args.get(k), str)),
@@ -778,35 +770,29 @@ def _latest_write_indices(
     latest: dict[str, int] = {}
     for i, msg in enumerate(messages):
         if _is_gemini_msg(msg):
-            role = msg.get("role")
             parts = msg.get("parts") or ()
-            if role == "model":
-                for part in parts:
-                    if not isinstance(part, Mapping):
-                        continue
-                    fc = part.get("functionCall")
-                    if isinstance(fc, Mapping) and str(fc.get("name") or "") in _EDIT_RESULT_TOOLS:
-                        p = _call_target_path(_parse_raw_args(fc.get("args")))
-                        if p:
-                            latest[p] = i
-            elif role in ("user", "function"):
-                for pidx, part in enumerate(parts):
-                    if not isinstance(part, Mapping):
-                        continue
-                    fr = part.get("functionResponse")
-                    if not isinstance(fr, Mapping):
-                        continue
-                    pair_id = (
-                        gemini_part_pairs.get((i, pidx), "")
-                        if gemini_part_pairs
-                        else str(fr.get("id") or "")
-                    )
-                    tname, args = tool_call_index.get(pair_id, ("", {}))
-                    eff = tname or str(fr.get("name") or "")
-                    if eff in _EDIT_RESULT_TOOLS:
-                        p = _call_target_path(args)
-                        if p:
-                            latest[p] = i
+            for pidx, part in enumerate(parts):
+                if not isinstance(part, Mapping):
+                    continue
+                fc = part.get("functionCall")
+                if isinstance(fc, Mapping) and str(fc.get("name") or "") in _EDIT_RESULT_TOOLS:
+                    p = _call_target_path(_parse_raw_args(fc.get("args")))
+                    if p:
+                        latest[p] = i
+                fr = part.get("functionResponse")
+                if not isinstance(fr, Mapping):
+                    continue
+                pair_id = (
+                    gemini_part_pairs.get((i, pidx), "")
+                    if gemini_part_pairs
+                    else str(fr.get("id") or "")
+                )
+                tname, args = tool_call_index.get(pair_id, ("", {}))
+                eff = tname or str(fr.get("name") or "")
+                if eff in _EDIT_RESULT_TOOLS:
+                    p = _call_target_path(args)
+                    if p:
+                        latest[p] = i
             continue
 
         role = msg.get("role")
@@ -863,28 +849,27 @@ def _latest_read_indices(
     latest: dict[str, int] = {}
     for i, msg in enumerate(messages):
         if _is_gemini_msg(msg):
-            if msg.get("role") in ("user", "function"):
-                for pidx, part in enumerate(msg.get("parts") or ()):
-                    pair_id = (
-                        gemini_part_pairs.get((i, pidx), "")
-                        if gemini_part_pairs
-                        else str(
-                            (part.get("functionResponse") or {}).get("id")
-                            if isinstance(part, Mapping)
-                            and isinstance(part.get("functionResponse"), Mapping)
-                            else ""
-                        )
-                    )
-                    synth = (
-                        _synthetic_tool_msg_from_gemini_part(part, pair_id)
+            for pidx, part in enumerate(msg.get("parts") or ()):
+                pair_id = (
+                    gemini_part_pairs.get((i, pidx), "")
+                    if gemini_part_pairs
+                    else str(
+                        (part.get("functionResponse") or {}).get("id")
                         if isinstance(part, Mapping)
-                        else None
+                        and isinstance(part.get("functionResponse"), Mapping)
+                        else ""
                     )
-                    if synth is None:
-                        continue
-                    g_found = _file_body_of(synth, tool_call_index=tool_call_index)
-                    if g_found is not None:
-                        latest[normalize_path(g_found[0])] = i
+                )
+                synth = (
+                    _synthetic_tool_msg_from_gemini_part(part, pair_id)
+                    if isinstance(part, Mapping)
+                    else None
+                )
+                if synth is None:
+                    continue
+                g_found = _file_body_of(synth, tool_call_index=tool_call_index)
+                if g_found is not None:
+                    latest[normalize_path(g_found[0])] = i
             continue
 
         found = _file_body_of(msg, tool_call_index=tool_call_index)
@@ -967,71 +952,61 @@ def apply_sticky_evictions(
             parts = msg.get("parts")
             if not isinstance(parts, list):
                 continue
-            if role in ("user", "function"):
-                new_parts: list[Any] | None = None
-                for pidx, part in enumerate(parts):
-                    fr = _gemini_function_response_evictable(part)
-                    if fr is None:
-                        continue
+            new_parts: list[Any] | None = None
+            for pidx, part in enumerate(parts):
+                if not isinstance(part, Mapping):
+                    continue
+                part_copy: dict[str, Any] | None = None
+
+                fr = _gemini_function_response_evictable(part)
+                if fr is not None:
                     pair_id = gemini_pairs.get((i, pidx), str(fr.get("id") or ""))
                     gkey = eviction_key_for_gemini_part(part, pair_id)
                     ptr = sticky_map.get(gkey)
                     if ptr:
-                        if new_parts is None:
-                            new_parts = list(parts)
                         part_copy = dict(part)
                         fr_copy = dict(fr)
                         fr_copy["response"] = _replace_gemini_response_body(fr["response"], ptr)
                         part_copy["functionResponse"] = fr_copy
-                        new_parts[pidx] = part_copy
                         replayed += 1
-                if new_parts is not None:
-                    m_copy = dict(msg)
-                    m_copy["parts"] = new_parts
-                    out[i] = m_copy
-            elif role == "model":
-                new_parts = None
-                for pidx, part in enumerate(parts):
-                    if (
-                        not isinstance(part, Mapping)
-                        or part.get("thought")
-                        or "thoughtSignature" in part
-                    ):
-                        continue
+
+                if role == "model" and not part.get("thought") and "thoughtSignature" not in part:
                     fc = part.get("functionCall")
-                    if not isinstance(fc, Mapping):
-                        continue
-                    args = fc.get("args")
-                    if not isinstance(args, Mapping):
-                        continue
-                    pair_id = gemini_pairs.get((i, pidx), str(fc.get("id") or ""))
-                    new_args: dict[str, Any] | None = None
-                    for fk, fv in args.items():
-                        if (
-                            fk not in _TOOL_INPUT_EVICT_FIELDS
-                            or not isinstance(fv, str)
-                            or POINTER_MARKER in fv
-                        ):
-                            continue
-                        tkey = eviction_key_for_tool_input(pair_id, fk, fv)
-                        ptr = sticky_map.get(tkey)
-                        if ptr:
-                            if new_args is None:
-                                new_args = dict(args)
-                            new_args[fk] = ptr
-                            replayed += 1
-                    if new_args is not None:
-                        if new_parts is None:
-                            new_parts = list(parts)
-                        part_copy = dict(part)
-                        fc_copy = dict(fc)
-                        fc_copy["args"] = new_args
-                        part_copy["functionCall"] = fc_copy
-                        new_parts[pidx] = part_copy
-                if new_parts is not None:
-                    m_copy = dict(msg)
-                    m_copy["parts"] = new_parts
-                    out[i] = m_copy
+                    if isinstance(fc, Mapping):
+                        args = fc.get("args")
+                        if isinstance(args, Mapping):
+                            pair_id = gemini_pairs.get((i, pidx), str(fc.get("id") or ""))
+                            new_args: dict[str, Any] | None = None
+                            for fk, fv in args.items():
+                                if (
+                                    fk not in _TOOL_INPUT_EVICT_FIELDS
+                                    or not isinstance(fv, str)
+                                    or POINTER_MARKER in fv
+                                ):
+                                    continue
+                                tkey = eviction_key_for_tool_input(pair_id, fk, fv)
+                                ptr = sticky_map.get(tkey)
+                                if ptr:
+                                    if new_args is None:
+                                        new_args = dict(args)
+                                    new_args[fk] = ptr
+                                    replayed += 1
+                            if new_args is not None:
+                                if part_copy is None:
+                                    part_copy = dict(part)
+                                fc_copy = dict(fc)
+                                fc_copy["args"] = new_args
+                                part_copy["functionCall"] = fc_copy
+
+                if part_copy is not None:
+                    if new_parts is None:
+                        new_parts = list(parts)
+                    new_parts[pidx] = part_copy
+
+            if new_parts is not None:
+                m_copy = dict(msg)
+                m_copy["parts"] = new_parts
+                out[i] = m_copy
             continue
 
         content = msg.get("content")
@@ -1352,31 +1327,30 @@ def find_file_bodies(
     out: list[EvictionCandidate] = []
     for i, msg in enumerate(messages):
         if _is_gemini_msg(msg):
-            if msg.get("role") in ("user", "function"):
-                for pidx, part in enumerate(msg.get("parts") or ()):
-                    pair_id = gemini_pairs.get((i, pidx), "")
-                    synth = (
-                        _synthetic_tool_msg_from_gemini_part(part, pair_id)
-                        if isinstance(part, Mapping)
-                        else None
-                    )
-                    if synth is None:
-                        continue
-                    cand = _candidate_from_tool_msg(
-                        synth,
-                        index=i,
-                        block_index=pidx,
-                        clean=clean,
-                        tc_idx=tc_idx,
-                        estimator=estimator,
-                        evict_ephemeral=evict_ephemeral,
-                        min_ephemeral_chars=min_ephemeral_chars,
-                        evict_superseded_files=evict_superseded_files,
-                        latest_write=latest_write,
-                        latest_read=latest_read,
-                    )
-                    if cand is not None:
-                        out.append(cand)
+            for pidx, part in enumerate(msg.get("parts") or ()):
+                pair_id = gemini_pairs.get((i, pidx), "")
+                synth = (
+                    _synthetic_tool_msg_from_gemini_part(part, pair_id)
+                    if isinstance(part, Mapping)
+                    else None
+                )
+                if synth is None:
+                    continue
+                cand = _candidate_from_tool_msg(
+                    synth,
+                    index=i,
+                    block_index=pidx,
+                    clean=clean,
+                    tc_idx=tc_idx,
+                    estimator=estimator,
+                    evict_ephemeral=evict_ephemeral,
+                    min_ephemeral_chars=min_ephemeral_chars,
+                    evict_superseded_files=evict_superseded_files,
+                    latest_write=latest_write,
+                    latest_read=latest_read,
+                )
+                if cand is not None:
+                    out.append(cand)
             continue
 
         if msg.get("role") == "user" and isinstance(msg.get("content"), list):

@@ -349,6 +349,97 @@ class TestGeminiWorkingSetCore(unittest.TestCase):
         replayed, _ = ws.apply_sticky_evictions(contents, stats["evicted_map"])
         self.assertEqual(replayed[1], new_contents[1])
 
+    def test_agy_model_role_function_response_and_output_envelope(self):
+        # Real agy v1.5.23 wire format places functionResponse inside role="model"
+        # and returns read_file / run_command bodies under response={"output": "..."}.
+        big_file = "\n".join(f"line {i:03d}: def f_{i}(): return {i}" for i in range(180))
+        big_cmd = "Ran test_optimizer\n" * 160
+        contents = [
+            _g_user_text("Fix optimizer."),
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "id": "call_read_1",
+                            "name": "read_file",
+                            "args": {"Path": "/repo/target.py", "StartLine": 1, "EndLine": 180},
+                        },
+                        "thoughtSignature": "sig_agy_read_1==",
+                    },
+                    {
+                        "functionCall": {
+                            "id": "call_cmd_1",
+                            "name": "run_command",
+                            "args": {"CommandLine": "python tests/runtests.py"},
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "id": "call_read_1",
+                            "name": "read_file",
+                            "response": {"output": big_file},
+                        }
+                    },
+                    {
+                        "functionResponse": {
+                            "id": "call_cmd_1",
+                            "name": "run_command",
+                            "response": {"output": big_cmd},
+                        }
+                    },
+                ],
+            },
+            _g_model_text("Analysed target.py."),
+            _g_user_text("Proceed."),
+        ]
+
+        clean = ws.transcript_clean_paths(contents)
+        self.assertIn(ws.normalize_path("/repo/target.py"), clean)
+
+        cands = ws.find_file_bodies(
+            contents,
+            clean_paths=clean,
+            evict_ephemeral=True,
+            min_ephemeral_chars=384,
+        )
+        self.assertEqual([c.kind for c in cands], ["file", "terminal"])
+        self.assertTrue(all(c.clean for c in cands))
+
+        plan = ws.plan_eviction(
+            contents,
+            clean_paths=clean,
+            trigger_tokens=500,
+            target_tokens=100,
+            min_batch_tokens=200,
+            cache_ratio=0.10,
+            protect_last=2,
+            expected_turns=20,
+            evict_ephemeral=True,
+            min_ephemeral_chars=384,
+        )
+        self.assertTrue(plan.allowed, plan.reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            new_contents, stats = ws.apply_eviction(contents, plan, evict_dir=tmp)
+        self.assertEqual(stats["evicted_messages"], 2)
+        # thoughtSignature preserved verbatim on functionCall
+        self.assertEqual(new_contents[1]["parts"][0]["thoughtSignature"], "sig_agy_read_1==")
+        # Both functionResponse.response dicts remain Struct mappings with POINTER_MARKER under "output"
+        for pidx in (0, 1):
+            resp = new_contents[2]["parts"][pidx]["functionResponse"]["response"]
+            self.assertIsInstance(resp, dict)
+            self.assertIn(ws.POINTER_MARKER, resp["output"])
+
+        # Sticky replay onto a subsequent role="model" turn produces byte-identical contents
+        replayed, n_rep = ws.apply_sticky_evictions(contents, stats["evicted_map"])
+        self.assertEqual(n_rep, 2)
+        self.assertEqual(replayed, new_contents)
+
 
 class TestProxyWorkingSetGeminiPolicy(unittest.TestCase):
     def setUp(self):

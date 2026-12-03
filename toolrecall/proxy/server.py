@@ -1616,11 +1616,13 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         self._upstream_ms = 0.0
         first_chunk_seen = False
         _t_up = time.perf_counter()
+        stream_status: int | None = None
 
         try:
             conn.request(method, path, body=body or None, headers=headers)
             resp = conn.getresponse()
             self._status_code = int(resp.status)
+            stream_status = resp.status
 
             # Relay status line
             self.send_response(resp.status)
@@ -1694,6 +1696,16 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             # until the 10s stale sweep.
             if tee_registered and request_hash:
                 tee_settle.settle(request_hash)
+
+        if stream_status is None or not (200 <= stream_status < 300):
+            log.info(
+                "STREAM: %s %s%s failed (status=%s) — skipping billed usage log",
+                method,
+                host,
+                path,
+                stream_status,
+            )
+            return
 
         # Log STREAM usage. Billed truth when the provider emitted a final
         # usage chunk (OpenAI-compatible include_usage); otherwise fall back

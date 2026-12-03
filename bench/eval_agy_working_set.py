@@ -145,10 +145,21 @@ def build_synthetic_gemini_trajectory(num_reads: int = 8) -> list[dict[str, Any]
 
 
 def load_gemini_turns_from_transcript(path: Path) -> list[dict[str, Any]]:
-    """Load Gemini ``contents`` envelopes from a JSONL transcript or Antigravity log."""
+    """Load Gemini ``contents`` envelopes from a JSONL transcript or Antigravity log.
+
+    When given ``transcript.jsonl`` and a sibling ``transcript_full.jsonl`` exists,
+    prefers the untruncated ``transcript_full.jsonl`` and pairs each ``PLANNER_RESPONSE``
+    tool-call batch 1:1 with the immediately following ``GENERIC`` tool-output steps.
+    """
+    src_path = path
+    if path.name == "transcript.jsonl":
+        full_sibling = path.with_name("transcript_full.jsonl")
+        if full_sibling.is_file():
+            src_path = full_sibling
+
     lines = [
         ln.strip()
-        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for ln in src_path.read_text(encoding="utf-8", errors="replace").splitlines()
         if ln.strip()
     ]
     parsed = []
@@ -162,13 +173,15 @@ def load_gemini_turns_from_transcript(path: Path) -> list[dict[str, Any]]:
     if parsed and all(isinstance(o.get("contents"), list) for o in parsed):
         return parsed
 
-    # Fallback: reconstruct progressive Gemini contents from Antigravity transcript.jsonl
     contents: list[dict[str, Any]] = []
     turns: list[dict[str, Any]] = []
-    for idx, step in enumerate(parsed):
+    i = 0
+    while i < len(parsed):
+        step = parsed[i]
         stype = step.get("type")
         if stype == "USER_INPUT":
             contents.append({"role": "user", "parts": [{"text": str(step.get("content") or "")}]})
+            i += 1
             continue
         if stype == "PLANNER_RESPONSE":
             m_parts: list[dict[str, Any]] = []
@@ -176,30 +189,48 @@ def load_gemini_turns_from_transcript(path: Path) -> list[dict[str, Any]]:
                 m_parts.append({"thought": True, "text": str(step["thinking"])})
             calls = step.get("tool_calls") or []
             if isinstance(calls, list) and calls:
+                gen_steps: list[dict[str, Any]] = []
+                j = i + 1
+                while (
+                    j < len(parsed)
+                    and parsed[j].get("type") == "GENERIC"
+                    and len(gen_steps) < len(calls)
+                ):
+                    gen_steps.append(parsed[j])
+                    j += 1
+
                 u_parts: list[dict[str, Any]] = []
-                for c in calls:
+                for idx_c, c in enumerate(calls):
                     if not isinstance(c, dict):
                         continue
                     tname = str(c.get("name") or "")
                     args = c.get("args") if isinstance(c.get("args"), dict) else {}
                     cid = str(c.get("id") or "")
-                    fc = {"name": tname, "args": args}
+                    fc: dict[str, Any] = {"name": tname, "args": args}
                     if cid:
                         fc["id"] = cid
                     m_parts.append({"functionCall": fc})
-                    synth_body = str(
-                        c.get("result")
-                        or c.get("response")
-                        or c.get("output")
-                        or (
-                            ("# synthetic filler\n" * 600)
-                            if tname in ("read_file", "run_command", "grep_search")
-                            else "ok"
+                    if idx_c < len(gen_steps):
+                        real_body = str(gen_steps[idx_c].get("content") or "")
+                    else:
+                        real_body = str(
+                            c.get("result") or c.get("response") or c.get("output") or ""
                         )
+                    resp_key = (
+                        "output"
+                        if tname
+                        in (
+                            "run_command",
+                            "terminal",
+                            "execute_code",
+                            "replace_file_content",
+                            "multi_replace_file_content",
+                        )
+                        else "content"
                     )
                     fr: dict[str, Any] = {
                         "name": tname,
-                        "response": {"output" if tname == "run_command" else "content": synth_body},
+                        "response": {resp_key: real_body},
                     }
                     if cid:
                         fr["id"] = cid
@@ -209,10 +240,13 @@ def load_gemini_turns_from_transcript(path: Path) -> list[dict[str, Any]]:
                 if u_parts:
                     contents.append({"role": "user", "parts": u_parts})
                 turns.append({"contents": copy.deepcopy(contents)})
-            elif step.get("content"):
+                i = j
+                continue
+            if step.get("content"):
                 m_parts.append({"text": str(step["content"])})
                 contents.append({"role": "model", "parts": m_parts})
                 turns.append({"contents": copy.deepcopy(contents)})
+        i += 1
     return turns
 
 

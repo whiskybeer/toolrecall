@@ -205,6 +205,82 @@ class TestEvalAgyWorkingSet(unittest.TestCase):
         self.assertLess(w["pricing"]["input_only_usd"], b["pricing"]["input_only_usd"])
         self.assertIsNotNone(w["pricing"]["total_repriced_usd"])
 
+    def test_replay_pairs_real_generic_steps_and_prefers_transcript_full(self):
+        logs_dir = self.tmp / "logs"
+        logs_dir.mkdir(parents=True)
+        compact_path = logs_dir / "transcript.jsonl"
+        full_path = logs_dir / "transcript_full.jsonl"
+
+        real_file_body = "def real_impl(x):\n    return x * 2\n" * 600
+        real_cmd_out = "PASSED test_real\n" * 400
+        compact_steps = [
+            {"type": "USER_INPUT", "content": "Inspect real_impl.py"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "thinking": "Reading real_impl.py first.",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/repo/real_impl.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ],
+            },
+            {"type": "GENERIC", "content": "TRUNCATED...", "truncated_fields": ["content"]},
+            {"type": "GENERIC", "content": "TRUNCATED...", "truncated_fields": ["content"]},
+            {"type": "PLANNER_RESPONSE", "content": "Done."},
+        ]
+        full_steps = [
+            {"type": "USER_INPUT", "content": "Inspect real_impl.py"},
+            {
+                "type": "PLANNER_RESPONSE",
+                "thinking": "Reading real_impl.py first.",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/repo/real_impl.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+                ],
+            },
+            {"type": "GENERIC", "content": real_file_body},
+            {"type": "GENERIC", "content": real_cmd_out},
+            {"type": "PLANNER_RESPONSE", "content": "Final check."},
+            {
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/repo/small_1.py"}}],
+            },
+            {"type": "GENERIC", "content": "x = 1\n"},
+            {"type": "USER_INPUT", "content": "Check small_2 next."},
+            {
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/repo/small_2.py"}}],
+            },
+            {"type": "GENERIC", "content": "y = 2\n"},
+            {"type": "USER_INPUT", "content": "Any other checks?"},
+            {"type": "PLANNER_RESPONSE", "content": "Checking final status."},
+            {"type": "USER_INPUT", "content": "Summarize please."},
+            {"type": "PLANNER_RESPONSE", "content": "Complete."},
+        ]
+        compact_path.write_text(
+            "\n".join(json.dumps(s) for s in compact_steps) + "\n", encoding="utf-8"
+        )
+        full_path.write_text("\n".join(json.dumps(s) for s in full_steps) + "\n", encoding="utf-8")
+
+        turns = eval_agy.load_gemini_turns_from_transcript(compact_path)
+        self.assertGreaterEqual(len(turns), 3)
+        first_resp_parts = turns[0]["contents"][2]["parts"]
+        self.assertEqual(
+            first_resp_parts[0]["functionResponse"]["response"]["content"], real_file_body
+        )
+        self.assertEqual(
+            first_resp_parts[1]["functionResponse"]["response"]["output"], real_cmd_out
+        )
+
+        report = eval_agy.run_replay_eval(
+            turns,
+            trigger_tokens=1_000,
+            target_tokens=500,
+            min_batch_tokens=500,
+        )
+        self.assertGreaterEqual(report["waves_fired"], 1)
+        self.assertEqual(report["invariant_errors"], [])
+        self.assertTrue(report["sticky_determinism_ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
