@@ -150,9 +150,7 @@ def _provider_lines(p: dict) -> list[str]:
         by_status = p.get("upstream_errors_by_status") or {}
         codes = ", ".join(
             f"{int(cnt)}× {code}"
-            for code, cnt in sorted(
-                by_status.items(), key=lambda kv: (-int(kv[1]), str(kv[0]))
-            )[:3]
+            for code, cnt in sorted(by_status.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:3]
             if int(cnt) > 0
         )
         err_bits = []
@@ -247,7 +245,12 @@ def summary_lines(
         sec = health.get("security") or {}
         sec_in_window = int(sec.get("in_window") or 0) if isinstance(sec, dict) else 0
         mcp = health.get("mcp") or {}
-        mcp_totals = mcp.get("totals") if isinstance(mcp, dict) and isinstance(mcp.get("totals"), dict) else (mcp if isinstance(mcp, dict) else {})
+        # Narrow once, explicitly: the previous one-line ternary kept None in the
+        # inferred type, which made every later mcp_totals.get() a mypy error.
+        mcp_totals: dict = {}
+        if isinstance(mcp, dict):
+            candidate = mcp.get("totals")
+            mcp_totals = candidate if isinstance(candidate, dict) else mcp
         mcp_calls = int(mcp_totals.get("calls") or 0)
         mcp_restarts = int(mcp_totals.get("restarts") or 0)
         mcp_errors = int(mcp_totals.get("errors") or 0)

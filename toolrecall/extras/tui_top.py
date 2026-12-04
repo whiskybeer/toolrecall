@@ -351,9 +351,7 @@ def money_today(usage_csv: str | None = None) -> dict | None:
                 if sc >= 400:
                     upstream_errors += 1
                     sc_key = str(sc)
-                    upstream_errors_by_status[sc_key] = (
-                        upstream_errors_by_status.get(sc_key, 0) + 1
-                    )
+                    upstream_errors_by_status[sc_key] = upstream_errors_by_status.get(sc_key, 0) + 1
                 ret = local_metrics._safe_int(row.get("retries"))
                 if ret > 0:
                     upstream_retries += ret
@@ -886,9 +884,7 @@ def action_set_checkpoint() -> tuple[bool, str]:
 # ─── Plain rendering (non-tty) ───────────────────────────────
 
 
-def _operational_blocks(
-    st: dict, money: dict | None
-) -> list[tuple[str, list[tuple[str, str]]]]:
+def _operational_blocks(st: dict, money: dict | None) -> list[tuple[str, list[tuple[str, str]]]]:
     """Build concise operational metric blocks shared by View 4 and plain rendering."""
     blocks: list[tuple[str, list[tuple[str, str]]]] = []
 
@@ -1260,8 +1256,9 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
                 y = put(y, " " + _line, _attr)
             # Blocked reads: security-gate refusals — also wire-verified
             # never-sent (content never reached the LLM).
-            sec = st.get("security_events") if isinstance(st, dict) else None
-            sec_in_win = int(sec.get("in_window") or 0) if isinstance(sec, dict) else 0
+            sec_events = st.get("security_events") if isinstance(st, dict) else None
+            sec: dict = sec_events if isinstance(sec_events, dict) else {}
+            sec_in_win = int(sec.get("in_window") or 0)
             blocked = state.get("blocked") or []
             if sec_in_win > 0:
                 by_rule = sec.get("by_rule") or {}
@@ -1273,7 +1270,9 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
                     if int(c) > 0
                 )
                 y = put(y + 1, "", 0)  # section gap
-                hdr = "  security gate (refused, never sent to the model): %d in window" % sec_in_win
+                hdr = (
+                    "  security gate (refused, never sent to the model): %d in window" % sec_in_win
+                )
                 if rules:
                     hdr += " (%s)" % rules
                 y = put(y, hdr, A_BOLD)
