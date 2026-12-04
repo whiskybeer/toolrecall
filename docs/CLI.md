@@ -592,6 +592,16 @@ Safer options:
   - FTS5 skills database index status.
   - Daemon socket health.
 
+### `toolrecall security-audit`
+
+- **File:** `cli/security_audit.py : cmd_security_audit()` → `security_audit.py : collect()`
+- **Purpose:** read-only posture report scoring this installation against a nine-item agent-risk checklist (prompt injection, excessive permissions, runaway loops, data leakage, tool exploitation, side channels, goal misalignment, cascading failures, weak auditing). Full crosswalk: [SECURITY_AUDIT.md](SECURITY_AUDIT.md).
+- **Usage:** `toolrecall security-audit [--json] [--strict] [--db PATH]`
+- **Does not:** write anything, invalidate anything, or touch the daemon socket — the database is opened `mode=ro`.
+- **Verdicts:** `OK`, `WARN`, `CRITICAL`, `SCOPE-OUT` (risk not addressed by this layer), `NOT-IMPLEMENTED` (known gap with a tracked fix). Severity follows exposure: broad `allowed_paths` + `allow_terminal` behind the local socket is `WARN`; the same gate with `[network] enabled = true` is `CRITICAL`.
+- **Exit codes:** `0` no `CRITICAL`; `1` at least one `CRITICAL`; `2` `--strict` and at least one `WARN` (for cron/CI).
+- **Per-check evidence:** every verdict prints the config value or row count it is based on, so a finding can be reproduced or disputed. A token is reported as `set` / `none`, never echoed.
+
 ### `toolrecall index-antigravity`
 
 - **File:** `cli/docs.py : cmd_index_antigravity()` → `docs.index_antigravity()`

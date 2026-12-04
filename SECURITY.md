@@ -464,5 +464,52 @@ plainly:
 
 ---
 
+## 10. Posture Self-Check Against the Nine-Item Agent-Risk Checklist
+
+Agent-security checklists circulate widely (prompt injection, excessive
+permissions, runaway loops, data leakage, tool exploitation, side channels, goal
+misalignment, cascading failures, weak auditing). Rather than answer them in
+prose, this repo ships a command that scores an installation against them from
+live configuration and live row counts:
+
+```
+toolrecall security-audit          # read-only; opens cache.db with mode=ro
+toolrecall security-audit --json   # same verdicts, machine-readable
+toolrecall security-audit --strict # CI: exit 2 on WARN, 1 on CRITICAL
+```
+
+Verdicts are `OK`, `WARN`, `CRITICAL`, `SCOPE-OUT` (a risk this layer does not
+address — stated, never counted as safe) and `NOT-IMPLEMENTED` (a known gap,
+with the tracked fix). Full crosswalk and severity rationale:
+**[docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md)**.
+
+Three items on that checklist are places where a cache layer **adds** risk. They
+are stated here as amplifiers, because a release that only lists its controls is
+not a security document:
+
+1. **Runaway loops (risk 3) are not prevented.** A cache makes a loop cheaper per
+   iteration. It does not count calls, refuse them, or stop them. Every measured
+   cost reduction is therefore also a statement that a pathological session
+   fails more quietly — read them together. Status: `NOT-IMPLEMENTED`.
+2. **The shared cache is itself a side channel (risk 6).** Hit/miss state and
+   per-path read counts reveal what another agent on the same daemon touched.
+   `access_log` records a `client` per access so this is *attributable*, but on
+   most installs local callers do not yet send an agent id, so reads are
+   recorded without an owner (§7, §9.4).
+3. **Caching extends the life of a poisoned observation (risk 5).** One
+   manipulated tool result, once cached, is replayed to later sessions instead of
+   being re-fetched. That is why validate-before-serve exists, why
+   `cached_mcp_serve` has no write path, and why `require_validator` is
+   `CRITICAL` whenever `[network]` is on without it (§8.2).
+
+What the audit deliberately does **not** claim: encryption at rest (the cache is
+a plain `0600` SQLite file — point `TOOLRECALL_CACHE_DB` at an encrypted volume
+if you need it), process isolation, a measured injection-detection score beyond
+the regex/AST heuristics in §1.G, or a tamper-evident log. `security_events` and
+`access_log` are ordinary tables: they show what happened, they cannot prove
+nothing was removed.
+
+---
+
 This project is maintained by a solo developer. For security issues, open a GitHub issue with the `security` label or contact the author directly. There is no bug bounty program.
 [^notall]: Not all agents tested yet — please report bugs at https://github.com/whiskybeer/toolrecall/issues

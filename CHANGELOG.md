@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+- **`toolrecall security-audit` — a read-only posture check against the nine-item
+  agent-risk checklist.** `toolrecall/security_audit.py`; exit `1` on any
+  `CRITICAL`, `2` on `WARN` with `--strict`, `--json` for machines, `--db` to
+  audit a backup. Verdicts are `OK` / `WARN` / `CRITICAL` / `SCOPE-OUT` /
+  `NOT-IMPLEMENTED`, and every verdict carries the config value or row count
+  behind it. Severity follows exposure, not the setting alone: a broad
+  `allowed_paths` + `allow_terminal` behind the local socket is `WARN`, the same
+  gate with `[network] enabled` is `CRITICAL`.
+  - Two probes deliberately detect instead of assume. `mcp_cache` has no `ns`
+    column on every schema version, so shared-scope counts fall back to "one
+    shared namespace" rather than reporting zero shared rows and reading as
+    safe; and the loop check reports `NOT-IMPLEMENTED` instead of inferring
+    safety from the absence of a guard.
+  - The fix hints name only what exists today: the `file_cache` retention gap
+    says "no age-based purge ships yet" rather than suggesting a flag that is
+    not shipped yet.
+  - Docs: `docs/SECURITY_AUDIT.md` (crosswalk + severity rationale) and
+    SECURITY.md §10, which lists the three risks a cache *amplifies* — runaway
+    loops, side channels, and the lifetime of a poisoned observation.
+  - Tests: tests/test_security_audit.py (19).
+
 ## [0.8.30] — 2026-12-21
 
 ### Added

@@ -66,6 +66,7 @@ from toolrecall.cli.doctor import (  # noqa: F401
     cmd_keytrace,
     cmd_update,
 )
+from toolrecall.cli.security_audit import cmd_security_audit  # noqa: F401
 from toolrecall.cli.setup import (  # noqa: F401
     LAUNCH_AGENT_PLIST,
     SYSTEMD_SERVICE_CONTENT,
@@ -258,6 +259,7 @@ def main():
         "hook": cmd_hook,
         "audit": cmd_audit,
         "doctor": cmd_doctor,
+        "security-audit": cmd_security_audit,
         "keytrace": cmd_keytrace,
     }
 

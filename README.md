@@ -140,6 +140,7 @@ toolrecall fit          Does ToolRecall pay off on your live proxy traffic?
 toolrecall trend        Daily hit rate and the path classes that miss
 toolrecall top          Live dashboard
 toolrecall doctor       Diagnose an agent's integration (claude, antigravity, …)
+toolrecall security-audit  Read-only posture check against a 9-risk agent checklist
 toolrecall mcp          Start the MCP bridge (what agents launch)
 toolrecall shim         Install, check or remove the Python shim
 toolrecall replay       Record and replay sessions; fork tree
