@@ -99,7 +99,10 @@ def _fetch_security_rows() -> list[dict]:
         ("Security: path matches a sensitive file pattern", "sensitive_file"),
         ("Path not allowed: access denied", "path_not_allowed"),
         ("Path not allowed: contains null byte", "path_not_allowed"),
-        ("cached_terminal is disabled. Set mcp.allow_terminal=true in config.", "terminal_disabled"),
+        (
+            "cached_terminal is disabled. Set mcp.allow_terminal=true in config.",
+            "terminal_disabled",
+        ),
         (
             "cached_terminal is disabled for agent 'alice'. Set allow_terminal = true",
             "terminal_disabled",
@@ -109,12 +112,21 @@ def _fetch_security_rows() -> list[dict]:
             "Terminal command not allowed by regex allowlist for agent 'bob': curl x",
             "terminal_allowlist",
         ),
-        ("cache_invalidate is disabled. Set mcp.allow_invalidate=true in config.", "invalidate_disabled"),
+        (
+            "cache_invalidate is disabled. Set mcp.allow_invalidate=true in config.",
+            "invalidate_disabled",
+        ),
         ("MCP multiplexer is disabled.", "mcp_server_denied"),
         ("MCP server 'github' not in allowed_servers.", "mcp_server_denied"),
-        ("ToolRecall MCP Access Control: tool 'write_file' blocked (matches keyword 'write').", "mcp_tool_keyword"),
+        (
+            "ToolRecall MCP Access Control: tool 'write_file' blocked (matches keyword 'write').",
+            "mcp_tool_keyword",
+        ),
         ("Cognitive scan blocked: argument 'q' matches jailbreak tag pattern.", "cognitive_scan"),
-        ("AST injection blocked: argument 'code' contains dangerous 'exec()' call.", "ast_injection"),
+        (
+            "AST injection blocked: argument 'code' contains dangerous 'exec()' call.",
+            "ast_injection",
+        ),
         ("Something unexpected happened", "security_block"),
         ("", "security_block"),
     ],
@@ -297,13 +309,23 @@ def test_mcp_and_egress_handler_blocks_record_without_payloads():
 
     # 1. Server denied in _handle_mcp_call
     r1 = srv._handle_mcp_call(
-        {"server": "denied_srv", "tool": "list_items", "arguments": {"secret": "SECRET_ARG_1"}, "agent_id": "a1"}
+        {
+            "server": "denied_srv",
+            "tool": "list_items",
+            "arguments": {"secret": "SECRET_ARG_1"},
+            "agent_id": "a1",
+        }
     )
     assert "error" in r1
 
     # 2. Keyword access control block
     r2 = srv._handle_mcp_call(
-        {"server": "allowed_srv", "tool": "delete_everything", "arguments": {"id": "SECRET_ARG_2"}, "agent_id": "a2"}
+        {
+            "server": "allowed_srv",
+            "tool": "delete_everything",
+            "arguments": {"id": "SECRET_ARG_2"},
+            "agent_id": "a2",
+        }
     )
     assert "error" in r2
 
@@ -703,7 +725,14 @@ def test_cache_internals_lru_swr_db_lock_and_route():
     # 4. cache_internals_snapshot() & DaemonServer._route({"cmd": "cache_internals"})
     snap = cache_internals_snapshot()
     assert snap["available"] is True
-    assert set(snap["lru"]) >= {"entries", "memory_bytes", "max_bytes", "evictions", "ram_hits", "ram_misses"}
+    assert set(snap["lru"]) >= {
+        "entries",
+        "memory_bytes",
+        "max_bytes",
+        "evictions",
+        "ram_hits",
+        "ram_misses",
+    }
     assert snap["swr"]["fresh"] == 1
     assert snap["db_lock"]["contended"] >= 1
 

@@ -88,7 +88,9 @@ def test_header_v6_creation_migration_and_pre_v6_backcompat(isolated_usage_csv):
     now = time.time()
     with open(isolated_usage_csv, "w") as f:
         f.write(v5_header)
-        f.write(f"{now - 10:.3f},MISS,openrouter.ai,/v1/chat/completions,oldhash,100,20,0,0,0.01,0,0.0,,0,hermes,m1,s1\n")
+        f.write(
+            f"{now - 10:.3f},MISS,openrouter.ai,/v1/chat/completions,oldhash,100,20,0,0,0.01,0,0.0,,0,hermes,m1,s1\n"
+        )
 
     # Calling _init_usage_log migrates the header in place to v6
     proxy_usage._init_usage_log()
@@ -192,7 +194,9 @@ def test_direct_method_calls_without_handle_are_defensive(isolated_usage_csv, mo
         b'{"usage":{"prompt_tokens":10,"completion_tokens":5}}',
     )
     p = h._request_policy("POST", "api.openai.com", "/v1/chat/completions", b'{"model":"gpt-4"}')
-    h._serve_miss("POST", "api.openai.com", "/v1/chat/completions", "https", b'{"model":"gpt-4"}', p)
+    h._serve_miss(
+        "POST", "api.openai.com", "/v1/chat/completions", "https", b'{"model":"gpt-4"}', p
+    )
 
     # Direct _serve_no_cache without _handle
     h_nc = _make_bare_handler(body=b'{"model":"gpt-4"}')
@@ -201,7 +205,9 @@ def test_direct_method_calls_without_handle_are_defensive(isolated_usage_csv, mo
         [("Content-Type", "application/json")],
         b'{"usage":{"prompt_tokens":12,"completion_tokens":6}}',
     )
-    p_nc = h_nc._request_policy("POST", "api.openai.com", "/v1/chat/completions", b'{"model":"gpt-4"}')
+    p_nc = h_nc._request_policy(
+        "POST", "api.openai.com", "/v1/chat/completions", b'{"model":"gpt-4"}'
+    )
     h_nc._serve_no_cache(
         "POST", "api.openai.com", "/v1/chat/completions", "https", b'{"model":"gpt-4"}', p_nc
     )
@@ -217,7 +223,9 @@ def test_direct_method_calls_without_handle_are_defensive(isolated_usage_csv, mo
         },
     )
     p2 = h2._request_policy("POST", "api.openai.com", "/v1/chat/completions", b'{"model":"gpt-4"}')
-    assert h2._serve_cache_hit("POST", "api.openai.com", "/v1/chat/completions", b'{"model":"gpt-4"}', p2)
+    assert h2._serve_cache_hit(
+        "POST", "api.openai.com", "/v1/chat/completions", b'{"model":"gpt-4"}', p2
+    )
 
     # Direct _replay_stream_hit without _handle
     sse_cached_body = (
@@ -342,6 +350,7 @@ def test_proxy_e2e_hit_miss_stream_retry_and_502(isolated_usage_csv, monkeypatch
         proxy_srv = http.server.HTTPServer(("127.0.0.1", 0), proxy_mod.ForwardProxyHandler)
         threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
         try:
+
             def post(body_obj: dict):
                 conn = http.client.HTTPConnection("127.0.0.1", proxy_srv.server_port, timeout=10)
                 conn.request(

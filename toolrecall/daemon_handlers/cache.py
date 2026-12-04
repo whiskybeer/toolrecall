@@ -423,9 +423,7 @@ class CacheHandlersMixin:
     def _handle_invalidate(self, req: dict) -> dict:
         err = self.security.check_invalidate()
         if err:
-            _record_security_block(
-                req, err, "cache_invalidate", str(req.get("scope", "agent"))
-            )
+            _record_security_block(req, err, "cache_invalidate", str(req.get("scope", "agent")))
             return {"error": err}
         scope = req.get("scope", "agent")
         if scope not in ("agent", "api"):

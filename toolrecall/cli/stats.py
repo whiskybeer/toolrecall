@@ -158,7 +158,9 @@ def _print_details(
             print(line)
 
     sec = security if isinstance(security, dict) else (stats.get("security_events") or {})
-    if isinstance(sec, dict) and (int(sec.get("in_window") or 0) > 0 or int(sec.get("total") or 0) > 0):
+    if isinstance(sec, dict) and (
+        int(sec.get("in_window") or 0) > 0 or int(sec.get("total") or 0) > 0
+    ):
         print()
         print("  security & egress")
         print(f"    total={int(sec.get('total') or 0)}  in_window={int(sec.get('in_window') or 0)}")

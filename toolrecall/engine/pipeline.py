@@ -44,6 +44,7 @@ def reset_swr_stats() -> None:
         _swr_counts["expired"] = 0
         _swr_by_table.clear()
 
+
 # Literal SQL statements keyed by allowlisted (table, key_col) tuples so no
 # caller-provided string is ever interpolated into SQL.
 _FRESH_TOUCH_SQL: dict[tuple[str, str], str] = {

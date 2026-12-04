@@ -374,8 +374,12 @@ def test_cmd_status_default_and_details(tmp_path, monkeypatch):
     with redirect_stdout(buf):
         cli_stats.cmd_status()
     out_default = buf.getvalue()
-    assert "Security gate: 4 blocked in window (sensitive_file: 3, path_not_allowed: 1)" in out_default
-    assert "MCP servers: 20 calls (avg 90ms) · 18 warm / 2 cold · 1 restarts · 1 errors" in out_default
+    assert (
+        "Security gate: 4 blocked in window (sensitive_file: 3, path_not_allowed: 1)" in out_default
+    )
+    assert (
+        "MCP servers: 20 calls (avg 90ms) · 18 warm / 2 cold · 1 restarts · 1 errors" in out_default
+    )
 
     monkeypatch.setattr(sys, "argv", ["toolrecall", "status", "--details"])
     buf2 = io.StringIO()
