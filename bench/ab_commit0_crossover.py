@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,14 @@ DEFAULT_COMMIT0_DIR = Path.home() / "bench-data" / "commit0"
 REPO_EXPECTED_TESTS: dict[str, int] = {
     "tinydb": 200,
     "simpy": 139,
+    "pyjwt": 259,
+    "marshmallow": 1228,
+}
+REPO_GOLD_REF: dict[str, str] = {
+    "tinydb": "origin/master",
+    "simpy": "origin/master",
+    "pyjwt": "origin/master",
+    "marshmallow": "origin/dev",
 }
 MAX_SPEND_USD = 15.0
 DEFAULT_MILESTONE_TIMEOUT = 480
@@ -297,6 +306,205 @@ def build_commit0_milestones(
                 ),
             ]
             milestones.extend(specs)
+        elif repo == "pyjwt":
+            jwt_dir = repos_root / "pyjwt"
+            specs = [
+                MilestoneSpec(
+                    milestone_id="pyjwt_1_core_utils",
+                    repo="pyjwt",
+                    idx_in_repo=0,
+                    rel_files=(
+                        "jwt/exceptions.py",
+                        "jwt/warnings.py",
+                        "jwt/types.py",
+                        "jwt/utils.py",
+                        "jwt/help.py",
+                    ),
+                    test_targets=(
+                        "tests/test_exceptions.py",
+                        "tests/test_utils.py",
+                        "tests/test_advisory.py",
+                    ),
+                    prompt=(
+                        f"Work inside repository directory `{jwt_dir}`.\n"
+                        "Implement `jwt/exceptions.py`, `jwt/warnings.py`, `jwt/types.py`, "
+                        "`jwt/utils.py`, and `jwt/help.py` matching existing docstrings, type "
+                        "stubs, and `tests/`.\nDo NOT edit files inside `tests/`.\nVerify with:\n"
+                        f"`PYTHONPATH=. {py} -m pytest tests/test_exceptions.py tests/test_utils.py tests/test_advisory.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="pyjwt_2_algorithms_jwk",
+                    repo="pyjwt",
+                    idx_in_repo=1,
+                    rel_files=(
+                        "jwt/algorithms.py",
+                        "jwt/api_jwk.py",
+                        "jwt/jwk_set_cache.py",
+                        "jwt/jwks_client.py",
+                    ),
+                    test_targets=(
+                        "tests/test_algorithms.py",
+                        "tests/test_api_jwk.py",
+                        "tests/test_jwks_client.py",
+                    ),
+                    prompt=(
+                        f"Work inside `{jwt_dir}`.\n"
+                        "Implement `jwt/algorithms.py`, `jwt/api_jwk.py` (`PyJWK`, `PyJWKSet`, "
+                        "`PyJWTSetWithTimestamp`), `jwt/jwk_set_cache.py` (`JWKSetCache`), and "
+                        "`jwt/jwks_client.py` (`PyJWKClient`).\nDo NOT edit files inside `tests/`.\n"
+                        "Verify with:\n"
+                        f"`PYTHONPATH=. {py} -m pytest tests/test_algorithms.py tests/test_api_jwk.py tests/test_jwks_client.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="pyjwt_3_jws_jwt",
+                    repo="pyjwt",
+                    idx_in_repo=2,
+                    rel_files=("jwt/api_jws.py", "jwt/api_jwt.py", "jwt/__init__.py"),
+                    test_targets=(
+                        "tests/test_api_jws.py",
+                        "tests/test_api_jwt.py",
+                        "tests/test_jwt.py",
+                        "tests/test_compressed_jwt.py",
+                    ),
+                    prompt=(
+                        f"Work inside `{jwt_dir}`.\n"
+                        "Implement `jwt/api_jws.py` (`PyJWS`), `jwt/api_jwt.py` (`PyJWT`), and "
+                        "exports in `jwt/__init__.py`.\nDo NOT edit files inside `tests/`.\n"
+                        "Verify with:\n"
+                        f"`PYTHONPATH=. {py} -m pytest tests/test_api_jws.py tests/test_api_jwt.py tests/test_jwt.py tests/test_compressed_jwt.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="pyjwt_4_full_suite",
+                    repo="pyjwt",
+                    idx_in_repo=3,
+                    rel_files=("jwt/",),
+                    test_targets=("tests/",),
+                    prompt=(
+                        f"Work inside `{jwt_dir}`.\n"
+                        "Run the full PyJWT test suite and fix every remaining failure across "
+                        "`jwt/` until all tests pass.\nDo NOT edit files inside `tests/`.\n"
+                        f"Run: `PYTHONPATH=. {py} -m pytest tests/`"
+                    ),
+                ),
+            ]
+            milestones.extend(specs)
+        elif repo == "marshmallow":
+            marsh_dir = repos_root / "marshmallow"
+            specs = [
+                MilestoneSpec(
+                    milestone_id="marshmallow_1_foundations",
+                    repo="marshmallow",
+                    idx_in_repo=0,
+                    rel_files=(
+                        "src/marshmallow/exceptions.py",
+                        "src/marshmallow/warnings.py",
+                        "src/marshmallow/types.py",
+                        "src/marshmallow/orderedset.py",
+                        "src/marshmallow/error_store.py",
+                        "src/marshmallow/utils.py",
+                        "src/marshmallow/base.py",
+                        "src/marshmallow/class_registry.py",
+                    ),
+                    test_targets=(
+                        "tests/test_exceptions.py",
+                        "tests/test_error_store.py",
+                        "tests/test_utils.py",
+                        "tests/test_registry.py",
+                    ),
+                    prompt=(
+                        f"Work inside repository directory `{marsh_dir}`.\n"
+                        "Implement foundation modules under `src/marshmallow/` (`exceptions.py`, "
+                        "`warnings.py`, `types.py`, `orderedset.py`, `error_store.py`, `utils.py`, "
+                        "`base.py`, `class_registry.py`) matching docstrings and `tests/`.\n"
+                        "Do NOT edit files inside `tests/`.\nVerify with:\n"
+                        f"`PYTHONPATH=src {py} -m pytest tests/test_exceptions.py tests/test_error_store.py tests/test_utils.py tests/test_registry.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="marshmallow_2_validate",
+                    repo="marshmallow",
+                    idx_in_repo=1,
+                    rel_files=("src/marshmallow/validate.py",),
+                    test_targets=("tests/test_validate.py",),
+                    prompt=(
+                        f"Work inside `{marsh_dir}`.\n"
+                        "Implement `src/marshmallow/validate.py` (`Validator`, `And`, `URL`, "
+                        "`Email`, `Range`, `Length`, `Equal`, `Regexp`, `Predicate`, `NoneOf`, "
+                        "`OneOf`, `ContainsOnly`, `ContainsNoneOf`).\n"
+                        "Do NOT edit files inside `tests/`.\nVerify with:\n"
+                        f"`PYTHONPATH=src {py} -m pytest tests/test_validate.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="marshmallow_3_fields",
+                    repo="marshmallow",
+                    idx_in_repo=2,
+                    rel_files=("src/marshmallow/fields.py",),
+                    test_targets=("tests/test_fields.py",),
+                    prompt=(
+                        f"Work inside `{marsh_dir}`.\n"
+                        "Implement `src/marshmallow/fields.py` (`Field`, `Raw`, `Nested`, "
+                        "`Pluck`, `List`, `Tuple`, `String`, `UUID`, `Number`, `Integer`, `Float`, "
+                        "`Decimal`, `Boolean`, `DateTime`, `NaiveDateTime`, `AwareDateTime`, "
+                        "`Time`, `Date`, `TimeDelta`, etc.).\nDo NOT edit files inside `tests/`.\n"
+                        "Verify with:\n"
+                        f"`PYTHONPATH=src {py} -m pytest tests/test_fields.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="marshmallow_4_schema_decorators",
+                    repo="marshmallow",
+                    idx_in_repo=3,
+                    rel_files=(
+                        "src/marshmallow/decorators.py",
+                        "src/marshmallow/schema.py",
+                        "src/marshmallow/__init__.py",
+                    ),
+                    test_targets=(
+                        "tests/test_decorators.py",
+                        "tests/test_options.py",
+                        "tests/test_schema.py",
+                    ),
+                    prompt=(
+                        f"Work inside `{marsh_dir}`.\n"
+                        "Implement `src/marshmallow/decorators.py`, `src/marshmallow/schema.py` "
+                        "(`SchemaMeta`, `SchemaOpts`, `Schema`), and `src/marshmallow/__init__.py`.\n"
+                        "Do NOT edit files inside `tests/`.\nVerify with:\n"
+                        f"`PYTHONPATH=src {py} -m pytest tests/test_decorators.py tests/test_options.py tests/test_schema.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="marshmallow_5_ser_deser",
+                    repo="marshmallow",
+                    idx_in_repo=4,
+                    rel_files=("src/marshmallow/fields.py", "src/marshmallow/schema.py"),
+                    test_targets=("tests/test_serialization.py", "tests/test_deserialization.py"),
+                    prompt=(
+                        f"Work inside `{marsh_dir}`.\n"
+                        "Refine serialization and deserialization behavior across `src/marshmallow/` "
+                        "so `tests/test_serialization.py` and `tests/test_deserialization.py` pass.\n"
+                        "Do NOT edit files inside `tests/`.\nVerify with:\n"
+                        f"`PYTHONPATH=src {py} -m pytest tests/test_serialization.py tests/test_deserialization.py`"
+                    ),
+                ),
+                MilestoneSpec(
+                    milestone_id="marshmallow_6_full_suite",
+                    repo="marshmallow",
+                    idx_in_repo=5,
+                    rel_files=("src/marshmallow/",),
+                    test_targets=("tests/",),
+                    prompt=(
+                        f"Work inside `{marsh_dir}`.\n"
+                        "Run the full Marshmallow test suite and fix every remaining failure across "
+                        "`src/marshmallow/` until all tests pass.\nDo NOT edit files inside `tests/`.\n"
+                        f"Run: `PYTHONPATH=src {py} -m pytest --ignore=tests/test_version_attributes.py tests/`"
+                    ),
+                ),
+            ]
+            milestones.extend(specs)
         else:
             raise ValueError(f"Unsupported Commit0 repo: {repo!r}")
     return milestones
@@ -359,10 +567,11 @@ def apply_commit0_gold(
     *,
     commit0_dir: Path | str = DEFAULT_COMMIT0_DIR,
 ) -> None:
-    """Apply official ``origin/master`` implementation files for dry-run grader checks."""
+    """Apply official Commit0 gold implementation files for dry-run grader checks."""
     src_repo = Path(commit0_dir) / repo
+    gold_ref = REPO_GOLD_REF.get(repo, "origin/master")
     arch = subprocess.run(
-        ["git", "-C", str(src_repo), "archive", "--format=tar", "origin/master"],
+        ["git", "-C", str(src_repo), "archive", "--format=tar", gold_ref],
         capture_output=True,
         check=True,
     )
@@ -405,6 +614,7 @@ def grade_commit0_repo(
         shutil.copytree(src_tests, dest_tests, symlinks=True)
 
         env = dict(os.environ)
+        env["TOOLRECALL_SHIM_DISABLE"] = "1"
         if repo == "tinydb":
             env["PYTHONPATH"] = str(grade_dir)
             cmd = [py, "-m", "pytest", "-o", "addopts=", "--tb=no", "-q", "tests"]
@@ -417,6 +627,29 @@ def grade_commit0_repo(
                 "pytest",
                 "--ignore=tests/test_benchmark.py",
                 "--ignore=tests/test_version.py",
+                *[f"--ignore={p}" for p in ignore],
+                "--tb=no",
+                "-q",
+                "tests",
+            ]
+        elif repo == "pyjwt":
+            env["PYTHONPATH"] = str(grade_dir)
+            cmd = [
+                py,
+                "-m",
+                "pytest",
+                *[f"--ignore={p}" for p in ignore],
+                "--tb=no",
+                "-q",
+                "tests",
+            ]
+        elif repo == "marshmallow":
+            env["PYTHONPATH"] = str(grade_dir / "src")
+            cmd = [
+                py,
+                "-m",
+                "pytest",
+                "--ignore=tests/test_version_attributes.py",
                 *[f"--ignore={p}" for p in ignore],
                 "--tb=no",
                 "-q",
@@ -497,6 +730,7 @@ def prepare_commit0_arm_env(
     socket_path: Path | str | None = None,
     model: str | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
+    working_set_only: bool = False,
 ) -> dict[str, Any]:
     """Create isolated per-arm configs, hooks, and env vars for Commit0 crossover."""
     if agent not in AGENTS:
@@ -507,6 +741,7 @@ def prepare_commit0_arm_env(
     base = Path(arm_dir)
     base.mkdir(parents=True, exist_ok=True)
     tr_enabled = arm == "toolrecall"
+    legacy_extras = tr_enabled and not working_set_only
 
     if agent == "hermes":
         port = proxy_port if proxy_port is not None else base_ab.pick_free_port()
@@ -540,7 +775,7 @@ def prepare_commit0_arm_env(
             "agent:",
             f"  max_turns: {int(max_turns)}",
             "plugins:",
-            '  enabled: ["toolrecall-spill"]' if tr_enabled else "  enabled: []",
+            '  enabled: ["toolrecall-spill"]' if legacy_extras else "  enabled: []",
             "  disabled: []",
             "",
         ]
@@ -548,7 +783,7 @@ def prepare_commit0_arm_env(
 
         spill_plugin_staged = False
         plugin_src = REPO_ROOT / "plugins" / "hermes-toolrecall-spill"
-        if tr_enabled and plugin_src.is_dir():
+        if legacy_extras and plugin_src.is_dir():
             shutil.copytree(
                 plugin_src, agent_home / "plugins" / "toolrecall-spill", dirs_exist_ok=True
             )
@@ -557,6 +792,8 @@ def prepare_commit0_arm_env(
         cache_db = tr_data / "cache.db"
         knowledge_db = tr_data / "knowledge.db"
         proxy_csv = tr_data / "proxy_usage.csv"
+        ws_decisions_path = tr_data / "working_set_decisions.jsonl"
+        ws_state_path = tr_data / "working_set_state.json"
         log_file = tr_data / "toolrecall.log"
         state_db = agent_home / "state.db"
         toml_path = tr_cfg_dir / "toolrecall.toml"
@@ -573,18 +810,19 @@ def prepare_commit0_arm_env(
                     "[forward_proxy]",
                     f"port = {port}",
                     f"working_set = {'true' if tr_enabled else 'false'}",
-                    f"dedup = {'true' if tr_enabled else 'false'}",
+                    "working_set_anthropic = false",
+                    f"dedup = {'true' if legacy_extras else 'false'}",
                     'canonicalize_default = "hermes"'
-                    if tr_enabled
+                    if legacy_extras
                     else 'canonicalize_default = ""',
-                    f"stabilize_prefix = {'true' if tr_enabled else 'false'}",
+                    f"stabilize_prefix = {'true' if legacy_extras else 'false'}",
                     "",
                     "[update]",
                     "enabled = false",
                     "",
                     "[spill]",
-                    f"enabled = {'true' if tr_enabled else 'false'}",
-                    f"compact = {'true' if tr_enabled else 'false'}",
+                    f"enabled = {'true' if legacy_extras else 'false'}",
+                    f"compact = {'true' if legacy_extras else 'false'}",
                     "max_bytes = 32768",
                     "ttl = 86400",
                     f"file_dir = {json.dumps(str(compact_out))}",
@@ -605,10 +843,12 @@ def prepare_commit0_arm_env(
             "TOOLRECALL_FORWARD_PORT": str(port),
             "TOOLRECALL_CONFIG": str(toml_path),
             "TOOLRECALL_LOG_FILE": str(log_file),
-            "TOOLRECALL_SPILL_ENABLED": "true" if tr_enabled else "false",
-            "TOOLRECALL_SPILL_COMPACT": "true" if tr_enabled else "false",
+            "TOOLRECALL_SPILL_ENABLED": "true" if legacy_extras else "false",
+            "TOOLRECALL_SPILL_COMPACT": "true" if legacy_extras else "false",
             "TOOLRECALL_SPILL_MAX_BYTES": "32768",
             "TOOLRECALL_SPILL_FILE_DIR": str(compact_out),
+            "TOOLRECALL_WORKING_SET_DECISIONS": str(ws_decisions_path),
+            "TOOLRECALL_WORKING_SET_STATE": str(ws_state_path),
             "TOOLRECALL_NO_AUTOSTART": "1",
             "TOOLRECALL_UPDATE_CHECK": "0",
             "TOOLRECALL_HERMETIC": "1",
@@ -619,11 +859,13 @@ def prepare_commit0_arm_env(
             "HOME": str(tr_home),
             "PYTHONPATH": str(REPO_ROOT),
             "TOOLRECALL_FORWARD_WORKING_SET": "true" if tr_enabled else "false",
-            "TOOLRECALL_FORWARD_DEDUP": "true" if tr_enabled else "false",
+            "TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC": "false",
+            "TOOLRECALL_WS_EVICT_TOOL_INPUTS": "false" if working_set_only else "true",
+            "TOOLRECALL_FORWARD_DEDUP": "true" if legacy_extras else "false",
             "TOOLRECALL_DEDUP_PROTECT_LAST": "0",
             "TOOLRECALL_DEDUP_MIN_CHARS": "800",
-            "TOOLRECALL_STABILIZE_PREFIX": "true" if tr_enabled else "false",
-            "TOOLRECALL_CANONICALIZE_DEFAULT": "hermes" if tr_enabled else "",
+            "TOOLRECALL_STABILIZE_PREFIX": "true" if legacy_extras else "false",
+            "TOOLRECALL_CANONICALIZE_DEFAULT": "hermes" if legacy_extras else "",
             "TOOLRECALL_USAGE_LOG": str(proxy_csv),
         }
         base_ab.assert_hermetic_isolation(common_env, port)
@@ -632,6 +874,7 @@ def prepare_commit0_arm_env(
             "agent": agent,
             "arm": arm,
             "tr_enabled": tr_enabled,
+            "working_set_only": bool(working_set_only),
             "arm_dir": base,
             "agent_home": agent_home,
             "tr_home": tr_home,
@@ -640,6 +883,8 @@ def prepare_commit0_arm_env(
             "hermes_config": hermes_cfg_path,
             "toolrecall_config": toml_path,
             "proxy_usage_csv": proxy_csv,
+            "ws_decisions_jsonl": ws_decisions_path,
+            "ws_state_json": ws_state_path,
             "cache_db": cache_db,
             "knowledge_db": knowledge_db,
             "socket_path": sock_path,
@@ -1110,6 +1355,146 @@ def _ascii_curve(
     return "\n".join(lines)
 
 
+def _audit_ws_waves(arm_ctx: Mapping[str, Any]) -> int:
+    dec = Path(str(arm_ctx.get("ws_decisions_jsonl") or ""))
+    if not dec.is_file():
+        return 0
+    waves = 0
+    for ln in dec.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            row = json.loads(ln)
+            if row.get("allowed") is True:
+                waves += 1
+        except ValueError:
+            continue
+    return waves
+
+
+def save_commit0_checkpoint(
+    checkpoint_dir: Path | str,
+    *,
+    repos_root: Path,
+    arm_ctx: Mapping[str, Any],
+    stop_after_milestone: int,
+    repos: Sequence[str],
+) -> Path:
+    """Save ``repos/``, ``state.db``, and milestone metadata for Coupled Checkpoint Forking."""
+    ckpt = Path(checkpoint_dir)
+    if ckpt.exists():
+        shutil.rmtree(ckpt)
+    ckpt.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(repos_root, ckpt / "repos", symlinks=True)
+
+    state_db = arm_ctx.get("state_db")
+    if state_db and Path(state_db).is_file():
+        src_db = Path(state_db)
+        shutil.copy2(src_db, ckpt / "state.db")
+        for suffix in ("-wal", "-shm"):
+            side = Path(f"{src_db}{suffix}")
+            if side.is_file():
+                shutil.copy2(side, ckpt / f"state.db{suffix}")
+
+    meta = {
+        "stop_after_milestone": int(stop_after_milestone),
+        "repos": list(repos),
+        "agent": str(arm_ctx.get("agent") or ""),
+        "checkpoint_repos_root": str(repos_root),
+    }
+    meta_path = ckpt / "checkpoint.json"
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return meta_path
+
+
+def restore_commit0_checkpoint(
+    checkpoint_dir: Path | str,
+    *,
+    arm_dir: Path,
+    selected_repos: Sequence[str],
+    state_db_dest: Path | None = None,
+) -> tuple[Path, dict[str, Path], dict[str, Any]]:
+    """Restore ``repos/`` and ``state.db`` from a saved Layer 2 checkpoint."""
+    ckpt = Path(checkpoint_dir)
+    meta_path = ckpt / "checkpoint.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Checkpoint metadata not found: {meta_path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    ckpt_repos = ckpt / "repos"
+    if not ckpt_repos.is_dir():
+        raise FileNotFoundError(f"Checkpoint repos directory not found: {ckpt_repos}")
+
+    repos_root = Path(arm_dir) / "repos"
+    if repos_root.exists():
+        shutil.rmtree(repos_root)
+    shutil.copytree(ckpt_repos, repos_root, symlinks=True)
+
+    workspace_map = {rp: repos_root / rp for rp in selected_repos}
+    for rp, ws in workspace_map.items():
+        if not ws.is_dir():
+            raise FileNotFoundError(f"Restored checkpoint missing repo {rp!r} at {ws}")
+
+    src_db = ckpt / "state.db"
+    if state_db_dest is not None and src_db.is_file():
+        state_db_dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_db, state_db_dest)
+        for suffix in ("-wal", "-shm"):
+            side = Path(f"{src_db}{suffix}")
+            if side.is_file():
+                shutil.copy2(side, Path(f"{state_db_dest}{suffix}"))
+
+    return repos_root, workspace_map, meta
+
+
+def _retarget_state_db_for_fork(
+    state_db: Path | str,
+    *,
+    new_port: int,
+    new_repos_root: Path | str,
+) -> None:
+    """Rewrite checkpointed ``base_url`` port and ``cwd`` across Hermes ``state.db`` metadata tables."""
+    db_path = Path(state_db)
+    if not db_path.is_file():
+        return
+    new_base = f"http://127.0.0.1:{int(new_port)}/v1"
+    new_cwd = str(new_repos_root)
+    url_re = re.compile(r"http://127\.0\.0\.1:\d+/v1")
+    skip_prefixes = ("messages", "sqlite_")
+    con = sqlite3.connect(str(db_path))
+    try:
+        tables = [
+            r[0]
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            if not any(r[0].startswith(p) for p in skip_prefixes)
+        ]
+        for tbl in tables:
+            cols = [r[1] for r in con.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+            if not cols:
+                continue
+            rows = con.execute(f'SELECT rowid, * FROM "{tbl}"').fetchall()
+            for row in rows:
+                rowid = row[0]
+                updates: dict[str, Any] = {}
+                for col, val in zip(cols, row[1:]):
+                    if not isinstance(val, str):
+                        continue
+                    updated = url_re.sub(new_base, val)
+                    if col in ("cwd", "git_repo_root") and val:
+                        updated = new_cwd
+                    if updated != val:
+                        updates[col] = updated
+                if updates:
+                    assigns = ", ".join(f'"{c}"=?' for c in updates)
+                    con.execute(
+                        f'UPDATE "{tbl}" SET {assigns} WHERE rowid=?',
+                        [*updates.values(), rowid],
+                    )
+        con.commit()
+    finally:
+        con.close()
+
+
 def _run_hermes_commit0_live(
     arm_ctx: Mapping[str, Any],
     milestones: Sequence[MilestoneSpec],
@@ -1119,6 +1504,7 @@ def _run_hermes_commit0_live(
     session_mode: str = "combined",
     max_turns: int = DEFAULT_MAX_TURNS,
     milestone_timeout: int = DEFAULT_MILESTONE_TIMEOUT,
+    milestone_indices: Sequence[int] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     hermes_bin = base_ab._find_hermes_bin()
     if not hermes_bin:
@@ -1127,7 +1513,16 @@ def _run_hermes_commit0_live(
     if not api_key:
         raise RuntimeError("Missing OPENROUTER_API_KEY or TOOLRECALL_AB_KEY_A for live Hermes")
 
+    if arm_ctx.get("state_db") and arm_ctx.get("proxy_port"):
+        _retarget_state_db_for_fork(
+            arm_ctx["state_db"],
+            new_port=int(arm_ctx["proxy_port"]),
+            new_repos_root=repos_root,
+        )
+
     env = sprint._sanitize_hermes_env(os.environ, arm_ctx["env"], api_key)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
 
     t_boot0 = time.monotonic()
     boot_proc = subprocess.run(
@@ -1149,8 +1544,10 @@ def _run_hermes_commit0_live(
     resolved_model = str(arm_ctx.get("model") or base_ab.DEFAULT_LIVE_MODEL)
     logs_dir = Path(arm_ctx["arm_dir"]) / "logs"
 
+    indices = list(milestone_indices) if milestone_indices is not None else list(range(len(milestones)))
+
     with base_ab.HermeticToolRecallStack(arm_ctx) as stack:
-        if arm_ctx["tr_enabled"]:
+        if arm_ctx["tr_enabled"] and not arm_ctx.get("working_set_only"):
             if (
                 stack.ping_info.get("spill_enabled") is not True
                 or stack.ping_info.get("spill_compact") is not True
@@ -1162,8 +1559,9 @@ def _run_hermes_commit0_live(
                 raise RuntimeError("plugins/hermes-toolrecall-spill not staged")
 
         try:
-            for idx, ms in enumerate(milestones):
-                resume_idx = idx if session_mode == "combined" else ms.idx_in_repo
+            for global_idx in indices:
+                ms = milestones[global_idx]
+                resume_idx = global_idx if session_mode == "combined" else ms.idx_in_repo
                 cmd = sprint._build_hermes_issue_cmd(
                     hermes_bin,
                     ms.prompt,
@@ -1173,7 +1571,7 @@ def _run_hermes_commit0_live(
                     max_turns=max_turns,
                 )
                 print(
-                    f"[hermes:{arm}] milestone {idx + 1}/{len(milestones)} {ms.milestone_id} start",
+                    f"[hermes:{arm}] milestone {global_idx + 1}/{len(milestones)} {ms.milestone_id} start",
                     flush=True,
                 )
                 t_i0 = time.monotonic()
@@ -1183,7 +1581,7 @@ def _run_hermes_commit0_live(
                     env=env,
                     timeout=milestone_timeout,
                     logs_dir=logs_dir,
-                    idx=idx,
+                    idx=global_idx,
                     task_id=ms.milestone_id,
                 )
                 elapsed = round(time.monotonic() - t_i0, 3)
@@ -1191,7 +1589,7 @@ def _run_hermes_commit0_live(
                     timeouts += 1
                 per_milestone_wall_s.append(elapsed)
                 print(
-                    f"[hermes:{arm}] milestone {idx + 1}/{len(milestones)} {ms.milestone_id} "
+                    f"[hermes:{arm}] milestone {global_idx + 1}/{len(milestones)} {ms.milestone_id} "
                     f"done in {elapsed:.1f}s{' TIMEOUT' if timed_out else ''}",
                     flush=True,
                 )
@@ -1236,6 +1634,7 @@ def _run_hermes_commit0_live(
         "native_compactions": int(db_m["compactions"]),
         "compacted_count": spilled,
         "dedup_tokens": dedup_tok,
+        "ws_eviction_waves": _audit_ws_waves(arm_ctx),
     }
     return telemetry, turn_series
 
@@ -1554,6 +1953,11 @@ def run_commit0_crossover(
     models: Mapping[str, str] | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
     milestone_timeout: int = DEFAULT_MILESTONE_TIMEOUT,
+    working_set_only: bool = False,
+    stop_after_milestone: int | None = None,
+    save_checkpoint: Path | str | None = None,
+    resume_checkpoint: Path | str | None = None,
+    start_from_milestone: int | None = None,
 ) -> dict[str, Any]:
     """Run the 2-arm Commit0 continuous-session crossover benchmark."""
     selected_agents = tuple(agents)
@@ -1613,10 +2017,34 @@ def run_commit0_crossover(
                 shutil.rmtree(arm_dir)
             arm_dir.mkdir(parents=True, exist_ok=True)
 
-            repos_root, workspace_map = prepare_commit0_workspaces(
-                arm_dir, selected_repos, commit0_dir=commit0_dir
-            )
+            effective_start = start_from_milestone
+            if resume_checkpoint:
+                state_dest = arm_dir / "hermes_home" / "state.db" if agent == "hermes" else None
+                repos_root, workspace_map, ckpt_meta = restore_commit0_checkpoint(
+                    resume_checkpoint,
+                    arm_dir=arm_dir,
+                    selected_repos=selected_repos,
+                    state_db_dest=state_dest,
+                )
+                if effective_start is None:
+                    effective_start = int(ckpt_meta.get("stop_after_milestone") or 0) + 1
+            else:
+                repos_root, workspace_map = prepare_commit0_workspaces(
+                    arm_dir, selected_repos, commit0_dir=commit0_dir
+                )
             milestones = build_commit0_milestones(repos_root, selected_repos)
+            start_idx = max(0, (int(effective_start) - 1) if effective_start is not None else 0)
+            end_idx = (
+                min(len(milestones), int(stop_after_milestone))
+                if stop_after_milestone is not None
+                else len(milestones)
+            )
+            if start_idx >= end_idx:
+                raise ValueError(
+                    f"Empty milestone slice start_idx={start_idx} >= end_idx={end_idx} "
+                    f"(total={len(milestones)})"
+                )
+            milestone_indices = list(range(start_idx, end_idx))
 
             if dry_run:
                 arm_ctx = prepare_commit0_arm_env(
@@ -1626,6 +2054,7 @@ def run_commit0_crossover(
                     repos_root,
                     model=model_map.get(agent),
                     max_turns=max_turns,
+                    working_set_only=working_set_only,
                 )
                 for rp, ws in workspace_map.items():
                     apply_commit0_gold(rp, ws, commit0_dir=commit0_dir)
@@ -1637,9 +2066,9 @@ def run_commit0_crossover(
                 tot_dedup = sum(int(t["dedup_tokens"]) for t in turn_series)
                 telemetry: dict[str, Any] = {
                     "bootstrap_s": 1.0 if agent == "hermes" else 0.0,
-                    "per_milestone_wall_s": [12.0] * len(milestones),
-                    "solve_wall_s": round(12.0 * len(milestones), 3),
-                    "total_wall_s": round(12.0 * len(milestones), 3),
+                    "per_milestone_wall_s": [12.0] * len(milestone_indices),
+                    "solve_wall_s": round(12.0 * len(milestone_indices), 3),
+                    "total_wall_s": round(12.0 * len(milestone_indices), 3),
                     "timeouts": 0,
                     "cost_usd": total_cost,
                     "prompt_tokens": tot_pt,
@@ -1652,8 +2081,9 @@ def run_commit0_crossover(
                     "cache_read_ratio": round(tot_cr / tot_pt, 4) if tot_pt else 0.0,
                     "turns": len(turn_series),
                     "native_compactions": sum(1 for t in turn_series if t["native_compaction"]),
-                    "compacted_count": 4 if arm == "toolrecall" else 0,
+                    "compacted_count": 4 if (arm == "toolrecall" and not working_set_only) else 0,
                     "dedup_tokens": tot_dedup,
+                    "ws_eviction_waves": 1 if (arm == "toolrecall" and working_set_only) else 0,
                 }
             else:
                 if agent == "hermes":
@@ -1668,6 +2098,7 @@ def run_commit0_crossover(
                             socket_path=sock_path,
                             model=model_map.get(agent),
                             max_turns=max_turns,
+                            working_set_only=working_set_only,
                         )
                         telemetry, turn_series = _run_hermes_commit0_live(
                             arm_ctx,
@@ -1677,6 +2108,7 @@ def run_commit0_crossover(
                             session_mode=session_mode,
                             max_turns=max_turns,
                             milestone_timeout=milestone_timeout,
+                            milestone_indices=milestone_indices,
                         )
                 else:
                     arm_ctx = prepare_commit0_arm_env(
@@ -1686,6 +2118,7 @@ def run_commit0_crossover(
                         repos_root,
                         model=model_map.get(agent),
                         max_turns=max_turns,
+                        working_set_only=working_set_only,
                     )
                     per_ms_budget: float | None = None
                     if max_spend_usd > 0:
@@ -1693,7 +2126,7 @@ def run_commit0_crossover(
                         per_ms_budget = max(0.10, rem / max(1, len(milestones)))
                     telemetry, turn_series = _run_claude_commit0_live(
                         arm_ctx,
-                        milestones,
+                        milestones[start_idx:end_idx],
                         repos_root,
                         arm,
                         session_mode=session_mode,
@@ -1701,6 +2134,20 @@ def run_commit0_crossover(
                         per_milestone_budget=per_ms_budget,
                         milestone_timeout=milestone_timeout,
                     )
+
+            if save_checkpoint and stop_after_milestone is not None:
+                ckpt_target = (
+                    Path(save_checkpoint)
+                    if (len(selected_agents) == 1 and len(selected_arms) == 1)
+                    else Path(save_checkpoint) / f"{agent}_{arm}"
+                )
+                save_commit0_checkpoint(
+                    ckpt_target,
+                    repos_root=repos_root,
+                    arm_ctx=arm_ctx,
+                    stop_after_milestone=end_idx,
+                    repos=selected_repos,
+                )
 
             grades = [
                 grade_commit0_repo(rp, workspace_map[rp], commit0_dir=commit0_dir)
@@ -1854,6 +2301,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--commit0-dir", default=str(DEFAULT_COMMIT0_DIR))
     parser.add_argument("--hermes-model", default=None)
     parser.add_argument("--claude-model", default=None)
+    parser.add_argument("--working-set-only", action="store_true")
+    parser.add_argument("--stop-after-milestone", type=int, default=None)
+    parser.add_argument("--save-checkpoint", default=None)
+    parser.add_argument("--resume-checkpoint", default=None)
+    parser.add_argument("--start-from-milestone", type=int, default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.recompute_hermes:
@@ -1882,6 +2334,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             models=models,
             max_turns=max(1, int(args.max_turns)),
             milestone_timeout=max(10, int(args.milestone_timeout)),
+            working_set_only=bool(args.working_set_only),
+            stop_after_milestone=args.stop_after_milestone,
+            save_checkpoint=args.save_checkpoint,
+            resume_checkpoint=args.resume_checkpoint,
+            start_from_milestone=args.start_from_milestone,
         )
     except (ValueError, RuntimeError, FileNotFoundError) as err:
         print(f"ERROR: {err}", file=sys.stderr)

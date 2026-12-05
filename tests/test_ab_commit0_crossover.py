@@ -219,3 +219,66 @@ def test_cli_dry_run_end_to_end(tmp_path: Path, monkeypatch):
     totals = [(int(a), int(b)) for a, b in re.findall(r"\b(\d{3})/(\d{3})\b", summary)]
     # tinydb 200+ and simpy 130 (139 minus the 9 wall-clock tests), all passing.
     assert any(a == b and a >= 330 for a, b in totals), summary[:400]
+
+
+def test_extended_milestones_and_working_set_only_env(tmp_path: Path):
+    repos_root = tmp_path / "repos"
+    repos_root.mkdir()
+    ms = c0.build_commit0_milestones(repos_root, ("tinydb", "simpy", "pyjwt", "marshmallow"))
+    repos_seen = [m.repo for m in ms]
+    assert repos_seen.count("tinydb") == 6
+    assert repos_seen.count("simpy") == 6
+    assert repos_seen.count("pyjwt") == 4
+    assert repos_seen.count("marshmallow") == 6
+    assert len(ms) == 22
+
+    h_ws = c0.prepare_commit0_arm_env(
+        "hermes",
+        "toolrecall",
+        tmp_path / "hws",
+        repos_root,
+        proxy_port=19105,
+        working_set_only=True,
+    )
+    assert h_ws["working_set_only"] is True
+    assert h_ws["spill_plugin_staged"] is False
+    assert h_ws["daemon_env"]["TOOLRECALL_FORWARD_WORKING_SET"] == "true"
+    assert h_ws["daemon_env"]["TOOLRECALL_FORWARD_DEDUP"] == "false"
+    assert h_ws["daemon_env"]["TOOLRECALL_STABILIZE_PREFIX"] == "false"
+    assert h_ws["daemon_env"]["TOOLRECALL_WS_EVICT_TOOL_INPUTS"] == "false"
+    assert h_ws["env"]["TOOLRECALL_SPILL_ENABLED"] == "false"
+    cfg_txt = Path(h_ws["hermes_config"]).read_text(encoding="utf-8")
+    assert "enabled: []" in cfg_txt
+    toml_txt = Path(h_ws["toolrecall_config"]).read_text(encoding="utf-8")
+    assert "working_set = true" in toml_txt
+    assert "dedup = false" in toml_txt
+
+
+def test_commit0_checkpoint_save_and_restore(tmp_path: Path):
+    src_repos = tmp_path / "src" / "repos"
+    (src_repos / "tinydb").mkdir(parents=True)
+    (src_repos / "tinydb" / "utils.py").write_text("VALUE = 42\n", encoding="utf-8")
+    src_db = tmp_path / "src" / "state.db"
+    src_db.write_bytes(b"SQLite-dummy-checkpoint")
+
+    ckpt_dir = tmp_path / "ckpt"
+    c0.save_commit0_checkpoint(
+        ckpt_dir,
+        repos_root=src_repos,
+        arm_ctx={"agent": "hermes", "state_db": src_db},
+        stop_after_milestone=4,
+        repos=("tinydb",),
+    )
+
+    arm_dir = tmp_path / "resumed_arm"
+    dest_db = arm_dir / "hermes_home" / "state.db"
+    restored_root, ws_map, meta = c0.restore_commit0_checkpoint(
+        ckpt_dir,
+        arm_dir=arm_dir,
+        selected_repos=("tinydb",),
+        state_db_dest=dest_db,
+    )
+    assert meta["stop_after_milestone"] == 4
+    assert (ws_map["tinydb"] / "utils.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+    assert restored_root == arm_dir / "repos"
+    assert dest_db.read_bytes() == b"SQLite-dummy-checkpoint"
