@@ -22,7 +22,7 @@
 
 | Harness & Provider | Cache Economics | Workload & Sample Size | Peak Context Δ | Prompt Tokens Δ | Cost Impact (Billed / Repriced) | Verdict |
 |---|---|---|---|---:|---:|---|
-| **Hermes** (OpenRouter / DeepSeek, GLM, Luna, Qwen3) | `1.0×` write (`3.6:1–10:1`); `1.25×` write (Luna); `1:1` uncached (Qwen3) | `n=3` 20-iss SWE-bench (`60`/arm); `n=1` DeepSWE; Commit0 4-Repo (`GLM`, `Luna`) & 3-Repo (`Qwen3` `1:1`) | **`-30.9%` to `-50.8%`** | **`-28.0%` to `-69.5%`** | SWE-bench `n=3`: **`-23.1%`** pooled; Commit0: **`-48.7%`** (GLM `n=1`), **`-74.1%`** (Luna `n=1`, avoided `>272k` 2× tier), **`-54.7%`** (Qwen3 `1:1`, `0` vs `1` comp) | **Saves money & avoids timeouts/cliffs** on marathon builds & `1:1–5:1` / tier-cliff models |
+| **Hermes** (OpenRouter / DeepSeek, GLM, Luna, Qwen3) | `1.0×` write (`3.6:1–10:1`); `1.25×` write (Luna); `1:1` uncached (Qwen3) | `n=3` 20-iss SWE-bench (`60`/arm); `n=3` Commit0 `128k` (`deepseek-chat`, `5481`/arm); Commit0 `GLM`, `Luna`, `Qwen3` | **`-30.9%` to `-50.8%`** (`-3.9%` at `128k` cap) | **`-28.0%` to `-69.5%`** (`-23.7%` fresh at `128k`) | SWE-bench `n=3`: **`-23.1%`**; Commit0 `128k` `n=3`: **`-8.1%`** (`-80%` compactions); Commit0: **`-48.7%`** (GLM `n=1`), **`-74.1%`** (Luna `n=1`), **`-54.7%`** (Qwen3 `1:1`) | **Saves money & avoids compactions/cliffs** on marathon builds, `128k` caps, & `1:1–5:1` models |
 | **Hermes — Non-Sweet-Spot Controls** (LongMemEval & SRE `0`-wave) | `5:1` (`GLM`), `10:1` (`Luna`) | LongMemEval `30`q (`30/30` waves); SRE 18-ticket `n=3` (`0` waves) | `-53.6%` (LongMemEval L1) | `-49.4%` L1; `+66.4%` L2 recall turn | LongMemEval recall: `14/30` vs `17/30` (`p=0.453`), `53.3%` page-ins; SRE `0`-wave `-20%`/`-67%` = **pure model variance** | **Do not use for episodic recall**; always audit `ws_waves > 0` |
 | **Google ADK** (LiteLLM / OpenRouter / DeepSeek) | `1.0×` write; repriced at `20:1` vs `3.6:1` | `n=6` clean/arm across two `3×3` DeepSWE batches | **`-35.5%`** pooled (`-41.5%` B1, `-28.6%` B2) | **`-31.6%`** pooled (`-37.3%` B1, `-25.0%` B2) | **`-16.3%`** at `20:1` (`-20.4%` in-only); **`-26.5%`** at `3.6:1` (`-29.9%` in-only). Batch 2 alone: `-6.4%` (`20:1`) / `-18.7%` (`3.6:1`) | **Reliable input/peak cut**; net USD depends strongly on `3.6:1` vs `20:1` ratio |
 | **Claude Code** (Anthropic `sonnet`, opt-in) | `ttl: "1h"` write:read **`20:1`** API / **`40:1`** CLI | `n=3` × 3-tier matrix (`i5`/`i20`/`i40`, `18` runs) + `n=1` 40-issue v1/v2 + `n=1` 4-task DeepSWE | **`-16.4%` to `-30.1%`** | **`-6.9%` to `-21.4%`** | `i20`: **`+26.3%`** CLI (`+11.7%` 1h); `i40`: **`-0.5%`** CLI (`-5.7%` 1h / `-7.5%` 5m); `60k` DeepSWE: **`+13.0%`** CLI (`+10.4%` 1h) | **Headroom only (opt-in)**; `20:1–40:1` write tax erases cost savings |
@@ -84,7 +84,23 @@ Using `bench/ab_commit0_crossover.py --working-set-only` (isolated Forward-Proxy
   - **GLM (`180` turns):** `14.48M → 8.63M` prompt tokens (**`-40.4%`**), `138.6k → 78.7k` peak (**`-43.2%`**), `2` waves (`84` msgs), **`-35.4%`** net weighted input at `r=0.10` (`-39.4%` at `r=0.36`).
 - **Takeaway:** Even after stripping turn-count variance, Working Set delivers `-35%` to `-61%` mechanical input savings on multi-repo marathon builds, prevents native compaction on `Qwen3` (`0` vs `1`), and keeps `GPT-6-Luna` below its `>272k` `2×` price tier.
 
-### 2.4 LongMemEval Coupled Recall (`30` Questions) & SRE 18-Ticket Variance Control (Dec 4–5, 2026)
+### 2.4 `n=3` Commit0 4-Repo `128k` Compaction-Avoidance Replication (`deepseek-chat`, Dec 6, 2026)
+
+Three interleaved replications (`AB / BA / AB`) across all `22` Commit0 milestones (`1,827` checks/run = `5,481` checks/arm) on direct DeepSeek (`deepseek-chat`, `context_length = 131,072`, `10:1` implicit prefix cache, `$0.28/M` miss, `$0.028/M` hit, `$0.42/M` out; actual `/user/balance` delta across all 6 runs: `$0.49` total).
+
+| Rep (Order) | Arm | Pass | Turns | Prompt Tok | Fresh In Tok | Out Tok | Cache Hit | Peak PT | Native Comp | WS Waves | Est. USD (`$0.28/$0.028/$0.42`) | Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Rep 1` (AB) | `baseline` | `1827/1827` | `113` | `7.10M` | `198,263` | `37,613` | `97.2%` | `98,142` | `1` | `0` | `$0.2646` | `569.2s` |
+| | `working_set` | `1827/1827` | `125` | `7.66M` | `125,809` (`-36.5%`) | `33,278` (`-11.5%`) | `98.4%` | `90,287` | **`0`** | `1` | `$0.2601` (`-1.7%`) | `768.2s` |
+| `Rep 2` (BA) | `baseline` | `1823/1827` | `108` | `6.62M` | `281,675` | `64,855` | `95.7%` | `99,995` | `2` | `0` | `$0.2835` | `1403.5s` |
+| | `working_set` | **`1827/1827`** | `113` | `6.90M` | `261,722` (`-7.1%`) | `50,711` (`-21.8%`) | `96.2%` | `97,832` | **`1`** | `1` | `$0.2805` (`-1.1%`) | `1327.1s` |
+| `Rep 3` (AB) | `baseline` | `1827/1827` | `120` | `7.65M` | `269,421` | `58,968` | `96.5%` | `97,073` | `2` | `0` | `$0.3068` | `1146.6s` |
+| | `working_set` | `1827/1827` | `100` | `6.51M` | `184,582` (`-31.5%`) | `38,481` (`-34.7%`) | `97.2%` | `95,630` | **`0`** | `2` | `$0.2448` (`-20.2%`) | `592.2s` |
+| **Mean ± SD (`n=3`)** | **`ws` vs `base`** | **`5481` vs `5477`** | `113` vs `114` | `7.02M` vs `7.12M` (`-1.4%`) | **`190.7k ± 68.2k` vs `249.8k ± 45.0k` (`-23.7%`)** | **`40.8k ± 8.9k` vs `53.8k ± 14.3k` (`-24.1%`)** | `97.3%` vs `96.5%` | `94.6k` vs `98.4k` (`-3.9%`) | **`0.33` vs `1.67` (`-80.0%`)** | `1.33 ± 0.58` | **`$0.2618` vs `$0.2850` (`-8.1%`)** | `895.8s` vs `1039.8s` (`-13.8%`) |
+
+- **Key takeaway (`128k` compaction avoidance):** When constrained to a `128k` (`131,072`) context window, `baseline` repeatedly hit Hermes's native `<CONTEXT_SUMMARY>` compaction (`5` compactions across `3` runs, destroying cached prefixes and forcing full fresh-token re-fills; `1823/1827` on Rep 2). Working Set avoided native compaction on `2/3` runs (`1` total vs `5`, **`-80.0%`**), achieved **`5481/5481` (`100.0%`)** pass parity, and cut fresh input (`-23.7%`), output (`-24.1%`), and list-price USD (`-8.1%`) on **`3/3` replications**.
+
+### 2.5 LongMemEval Coupled Recall (`30` Questions) & SRE 18-Ticket Variance Control (Dec 4–5, 2026)
 
 1. **LongMemEval Tool-Backed (`30` stratified questions, `longmemeval_s_cleaned.json`, `z-ai/glm-5.3-flash`, `eval_longmemeval_ws.py`):**
    - **Layer 1 ingestion (`30/30` fired waves, `60` waves total, `990–993` bodies evicted):** `-49.41%` prompt tokens (`96.95M → 48.92M`), `-53.64%` peak (`128.0k → 59.3k`), **`60.0%` (`27/45`)** of ground-truth answer sessions evicted before the recall turn. Theoretical input deltas ranged from **`-49.41%`** (`1:1` vLLM) and **`-39.45%`** (`5:1` GLM) down to **`-5.22%`** (`40:1` Claude CLI `1h`).
@@ -93,7 +109,7 @@ Using `bench/ab_commit0_crossover.py --working-set-only` (isolated Forward-Proxy
    - **`0` Working Set waves fired** on all 6 `working_set` runs (`glm-5.3-flash` peaked at `47.6k` resident; `gpt-6-luna` peaked at `50.6k` resident on `working_set` via `grep`, vs `389k–391k` on `rep1`/`rep3` `baseline` via `read_file`).
    - Observed `-20.06%` (GLM) and `-66.59%` (Luna) prompt deltas were **100% pure `0`-wave tool-choice variance**, proving why `ws_eviction_waves > 0` must always be audited.
 
-### 2.5 Reverted Experiment: Model-Cooperation Prompts & Eager Boundary Cuts (2026-11-28–29)
+### 2.6 Reverted Experiment: Model-Cooperation Prompts & Eager Boundary Cuts (2026-11-28–29)
 
 Testing prompt-guided cooperation (`inject_prompt`, `AGENTS.md`, `<!-- ws:task-done -->`, eager task-boundary cuts) on Hermes (`10`- and `15`-issue sprints) proved **net negative vs. silent proxy (`none`)** and was reverted:
 - **15-issue Hermes (`run1_0_15`, `15/15` all arms):** silent `none` (`$0.1033`, `149` turns, `31.1k` out, `1` wave, `0` page-ins) beat both `inject` (`$0.1206`, **`+16.7%`**, `41.5k` out `+33.4%`) and `agents` (`$0.1284`, **`+24.3%`**, `49.9k` out `+60.4%`, `3` waves, **`1` `ws_evicted` page-in** — the only page-in observed across all Hermes runs).

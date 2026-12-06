@@ -731,6 +731,8 @@ def prepare_commit0_arm_env(
     model: str | None = None,
     max_turns: int = DEFAULT_MAX_TURNS,
     working_set_only: bool = False,
+    hermes_provider: str | None = None,
+    hermes_context_length: int | None = None,
 ) -> dict[str, Any]:
     """Create isolated per-arm configs, hooks, and env vars for Commit0 crossover."""
     if agent not in AGENTS:
@@ -762,23 +764,44 @@ def prepare_commit0_arm_env(
         resolved_model = (
             model or os.environ.get("TOOLRECALL_AB_MODEL") or base_ab.DEFAULT_LIVE_MODEL
         )
+        resolved_provider = hermes_provider or (
+            "deepseek"
+            if resolved_model in ("deepseek-chat", "deepseek-reasoner")
+            else "openrouter"
+        )
+        resolved_ctx_len = hermes_context_length
+        if resolved_ctx_len is None and resolved_provider == "deepseek":
+            resolved_ctx_len = 131072
         proxy_base_url = f"http://127.0.0.1:{port}/v1"
         hermes_cfg_path = agent_home / "config.yaml"
         cfg_lines = [
             "model:",
             f"  default: {json.dumps(resolved_model)}",
-            '  provider: "openrouter"',
+            f"  provider: {json.dumps(resolved_provider)}",
             f"  base_url: {json.dumps(proxy_base_url)}",
-            "fallback_providers: []",
-            "toolsets:",
-            "  - hermes-cli",
-            "agent:",
-            f"  max_turns: {int(max_turns)}",
-            "plugins:",
-            '  enabled: ["toolrecall-spill"]' if legacy_extras else "  enabled: []",
-            "  disabled: []",
-            "",
         ]
+        if resolved_ctx_len is not None:
+            cfg_lines.append(f"  context_length: {int(resolved_ctx_len)}")
+        if resolved_provider == "deepseek":
+            cfg_lines.extend(
+                [
+                    "  default_headers:",
+                    '    X-Target-Host: "api.deepseek.com"',
+                ]
+            )
+        cfg_lines.extend(
+            [
+                "fallback_providers: []",
+                "toolsets:",
+                "  - hermes-cli",
+                "agent:",
+                f"  max_turns: {int(max_turns)}",
+                "plugins:",
+                '  enabled: ["toolrecall-spill"]' if legacy_extras else "  enabled: []",
+                "  disabled: []",
+                "",
+            ]
+        )
         base_ab._write_text(hermes_cfg_path, "\n".join(cfg_lines))
 
         spill_plugin_staged = False
@@ -1958,6 +1981,8 @@ def run_commit0_crossover(
     save_checkpoint: Path | str | None = None,
     resume_checkpoint: Path | str | None = None,
     start_from_milestone: int | None = None,
+    hermes_provider: str | None = None,
+    hermes_context_length: int | None = None,
 ) -> dict[str, Any]:
     """Run the 2-arm Commit0 continuous-session crossover benchmark."""
     selected_agents = tuple(agents)
@@ -2055,6 +2080,8 @@ def run_commit0_crossover(
                     model=model_map.get(agent),
                     max_turns=max_turns,
                     working_set_only=working_set_only,
+                    hermes_provider=hermes_provider,
+                    hermes_context_length=hermes_context_length,
                 )
                 for rp, ws in workspace_map.items():
                     apply_commit0_gold(rp, ws, commit0_dir=commit0_dir)
@@ -2099,6 +2126,8 @@ def run_commit0_crossover(
                             model=model_map.get(agent),
                             max_turns=max_turns,
                             working_set_only=working_set_only,
+                            hermes_provider=hermes_provider,
+                            hermes_context_length=hermes_context_length,
                         )
                         telemetry, turn_series = _run_hermes_commit0_live(
                             arm_ctx,
@@ -2300,6 +2329,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-dir", default="/tmp/tr-commit0-crossover")
     parser.add_argument("--commit0-dir", default=str(DEFAULT_COMMIT0_DIR))
     parser.add_argument("--hermes-model", default=None)
+    parser.add_argument("--hermes-provider", default=None)
+    parser.add_argument("--hermes-context-length", type=int, default=None)
     parser.add_argument("--claude-model", default=None)
     parser.add_argument("--working-set-only", action="store_true")
     parser.add_argument("--stop-after-milestone", type=int, default=None)
@@ -2339,6 +2370,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             save_checkpoint=args.save_checkpoint,
             resume_checkpoint=args.resume_checkpoint,
             start_from_milestone=args.start_from_milestone,
+            hermes_provider=args.hermes_provider,
+            hermes_context_length=args.hermes_context_length,
         )
     except (ValueError, RuntimeError, FileNotFoundError) as err:
         print(f"ERROR: {err}", file=sys.stderr)
