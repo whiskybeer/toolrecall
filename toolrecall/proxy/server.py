@@ -442,19 +442,27 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         """Upstream (host, path) for this request.
 
         Resolves the real target host from:
-          1. X-Target-Host header (explicit override, for SDK usage)
+          1. X-Target-Host header (explicit override, for SDK usage) — final
           2. Host header (works with curl -H "Host: api.openai.com")
           3. Path-based routing: /v1/chat/completions -> api.openai.com
           4. Authorization header override: API key prefix tells us the real provider
+
+        Steps 3-4 only apply when no X-Target-Host was sent. An explicit
+        X-Target-Host pointing at a loopback server (a local llama.cpp / vLLM /
+        Ollama endpoint, e.g. ``127.0.0.1:8080``) must never be re-routed by path
+        to a cloud provider: that silently sent local-model traffic, prompts and
+        the local API key to api.openai.com.
         """
-        target_host = self.headers.get("X-Target-Host") or self.headers.get("Host", "")
+        explicit_target = (self.headers.get("X-Target-Host") or "").strip()
+        target_host = explicit_target or self.headers.get("Host", "")
         if target_host is None:
             target_host = ""
         target_path = self.path
 
         # Path-based routing fallback: when Host is localhost (SDK redirect),
-        # infer the real API host from the path prefix.
-        if not target_host or target_host.split(":")[0] in ("localhost", "127.0.0.1"):
+        # infer the real API host from the path prefix — never when the caller
+        # named the target explicitly via X-Target-Host.
+        if not explicit_target and (not target_host or target_host.split(":")[0] in ("localhost", "127.0.0.1")):
             for known_host, path_prefix in PATH_ROUTES:
                 if target_path.startswith(path_prefix):
                     target_host = known_host
