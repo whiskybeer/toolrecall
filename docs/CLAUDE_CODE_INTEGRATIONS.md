@@ -102,7 +102,7 @@ explicitly when you want reversible context headroom (a smaller peak prompt). Wh
 this postpones Claude Code's own auto-compaction has not been measured:
 
 ```bash
-export ANTHROPIC_BASE_URL=http://localhost:8569
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com
 export TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=1   # or [forward_proxy] working_set_anthropic = true in toolrecall.toml
 claude
 # Disable per request via X-ToolRecall-No-Working-Set: 1.

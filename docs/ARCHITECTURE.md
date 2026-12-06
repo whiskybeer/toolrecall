@@ -199,7 +199,7 @@ flowchart TB
 - Language-agnostic — any HTTP client can use it
 
 **Forward Proxy** (`toolrecall serve`):
-- Runs on `localhost:8569` — set `OPENAI_BASE_URL=http://localhost:8569/v1`
+- Runs on `localhost:8569` — set `OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1`
 - Forwards API requests to the real provider, caches responses by body hash
 - **Cache hit** -> zero tokens consumed, provider never contacted
 - **Cache miss** -> forward to provider, store response, return it
@@ -909,7 +909,7 @@ toolrecall shim --install
 #   }
 # }
 
-# Forward proxy (set OPENAI_BASE_URL=http://localhost:8569/v1)
+# Forward proxy (set OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1)
 toolrecall serve
 
 # Extra storage backends

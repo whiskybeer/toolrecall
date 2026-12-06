@@ -1,7 +1,8 @@
 """ToolRecall forward proxy — HTTP server and request handler (``:8569``).
 
-Agents reach it by URL redirection (``OPENAI_BASE_URL=http://localhost:8569/v1``,
-``ANTHROPIC_BASE_URL=http://localhost:8569``); no TLS interception, headers
+Agents reach it by URL redirection naming the upstream
+(``OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1``,
+``ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com``); no TLS interception, headers
 and body pass through intact. ``run_forward_proxy`` binds the threaded server;
 the daemon starts it automatically, ``toolrecall serve`` runs it standalone.
 
@@ -149,6 +150,60 @@ def _load_extra_hosts() -> set[str]:
 FORWARD_HOSTS |= _load_extra_hosts()
 
 
+def _is_loopback_host(host: str) -> bool:
+    """True for localhost / 127.x / ::1, with or without a port or IPv6 brackets."""
+    h = host.strip().lower()
+    if h.startswith("["):
+        h = h[1:].split("]", 1)[0]
+    elif h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h in ("localhost", "::1") or h.startswith("127.")
+
+
+URL_TARGET_PREFIX = "/t/"
+
+
+def _split_url_target(path: str) -> tuple[str | None, str]:
+    """Upstream named in the URL: ``/t/<host[:port]>/<rest>`` -> (host, "/<rest>").
+
+    This is how agents that cannot send custom headers name their upstream: the
+    target goes into the base URL they already configure, e.g.
+    ``ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com``. Returns
+    (None, path) when the path carries no target and ("", path) when the target
+    is malformed (refused locally).
+    """
+    if not path.startswith(URL_TARGET_PREFIX):
+        return None, path
+    host, _, rest = path[len(URL_TARGET_PREFIX) :].partition("/")
+    if "?" in host:
+        host, _, query = host.partition("?")
+        rest = rest + "?" + query
+    if not host or not _SSRF_SAFE_HOST.fullmatch(host):
+        return "", path
+    return host, "/" + rest
+
+
+def _implicit_routing_enabled() -> bool:
+    """Legacy SDK-redirect guessing (path / API-key prefix -> cloud host). Default OFF.
+
+    Without it, a request that does not name its upstream via X-Target-Host is
+    answered locally (400) and no outbound connection is opened. Guessing sent
+    local-model traffic to api.openai.com because local servers speak the
+    OpenAI-compatible paths. Opt in with ``[forward_proxy] implicit_routing =
+    true`` or TOOLRECALL_FORWARD_IMPLICIT_ROUTING=1.
+    """
+    env = os.environ.get("TOOLRECALL_FORWARD_IMPLICIT_ROUTING", "").strip().lower()
+    if env:
+        return env in ("1", "true", "yes", "on")
+    try:
+        from toolrecall.config import load_config
+
+        section = load_config().get("forward_proxy", default={})
+        return isinstance(section, dict) and section.get("implicit_routing") is True
+    except Exception:
+        return False
+
+
 def _host_allowed(host: str) -> bool:
     """SSRF guard — only known, trusted LLM API hosts may be forwarded to.
 
@@ -174,7 +229,8 @@ _SSRF_SAFE_HOST = re.compile(r"[a-zA-Z0-9._\[\]:-]+")
 
 
 # Path-based routing: maps distinctive path prefixes to API hosts.
-# Used when the SDK sends Host: localhost (OPENAI_BASE_URL=http://localhost:8569).
+# Legacy guess, only with [forward_proxy] implicit_routing = true, when the SDK sends
+# Host: localhost and no /t/<host> or X-Target-Host names the upstream.
 # Ordered by specificity — more specific paths checked first.
 # /v1beta (Google) must be checked before /v1 to avoid matching /v1/... wrongly.
 PATH_ROUTES: list[tuple[str, str]] = [
@@ -403,6 +459,33 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         target_host, target_path = self._resolve_target()
         target_scheme = "https"
 
+        if not target_host:
+            log.warning(
+                "Refused request without an explicit upstream (%s %s): nothing forwarded",
+                method,
+                target_path,
+            )
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"error":"No upstream named. Put it in the base URL: '
+                b"ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com, "
+                b"OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1 "
+                b"(local server: /t/127.0.0.1:8080/v1), or send X-Target-Host. "
+                b'ToolRecall does not guess a provider unless [forward_proxy] implicit_routing = true."}'
+            )
+            return
+        if self._targets_self(target_host):
+            log.warning("Refused request whose upstream is this proxy itself (%s)", target_host)
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"error":"The upstream named is this proxy itself; name the real provider."}'
+            )
+            return
+
         # SECURITY (py/full-ssrf): target_host is built from caller-controlled
         # headers (Host / X-Target-Host). Enforce the FORWARD_HOSTS allowlist
         # BEFORE any outbound connection so a caller can't use this localhost
@@ -438,14 +521,30 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
 
     # ── _handle phases ──────────────────────────────────
 
+    def _targets_self(self, target_host: str) -> bool:
+        """True when the named upstream is this proxy's own loopback port (a loop)."""
+        if not _is_loopback_host(target_host):
+            return False
+        port = target_host.rsplit("]", 1)[-1].rpartition(":")[2] if ":" in target_host else ""
+        try:
+            own = int(self.server.server_address[1])
+        except Exception:  # noqa: BLE001 - handler built without a server (tests)
+            return False
+        return port.isdigit() and int(port) == own
+
     def _resolve_target(self) -> tuple[str, str]:
         """Upstream (host, path) for this request.
 
         Resolves the real target host from:
+          0. ``/t/<host>`` prefix of the URL path (the base URL names the upstream) — final
           1. X-Target-Host header (explicit override, for SDK usage) — final
           2. Host header (works with curl -H "Host: api.openai.com")
           3. Path-based routing: /v1/chat/completions -> api.openai.com
           4. Authorization header override: API key prefix tells us the real provider
+
+        Steps 3-4 (guessing a cloud host) run only with implicit routing opted in
+        (see ``_implicit_routing_enabled``); otherwise an unnamed target resolves to
+        ``""`` and the request is refused locally, before any connection.
 
         Steps 3-4 only apply when no X-Target-Host was sent. An explicit
         X-Target-Host pointing at a loopback server (a local llama.cpp / vLLM /
@@ -454,15 +553,26 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         the local API key to api.openai.com.
         """
         explicit_target = (self.headers.get("X-Target-Host") or "").strip()
+        target_path = self.path
+        url_target, url_path = _split_url_target(self.path)
+        if url_target is not None:
+            if not url_target or (
+                explicit_target and explicit_target.lower() != url_target.lower()
+            ):
+                return "", target_path  # malformed, or URL and header disagree: refuse
+            explicit_target, target_path = url_target, url_path
         target_host = explicit_target or self.headers.get("Host", "")
         if target_host is None:
             target_host = ""
-        target_path = self.path
 
         # Path-based routing fallback: when Host is localhost (SDK redirect),
         # infer the real API host from the path prefix — never when the caller
         # named the target explicitly via X-Target-Host.
-        if not explicit_target and (not target_host or target_host.split(":")[0] in ("localhost", "127.0.0.1")):
+        implicit = not explicit_target and (not target_host or _is_loopback_host(target_host))
+        if implicit and not _implicit_routing_enabled():
+            # No upstream named: never guess one. _handle answers 400 locally.
+            return "", target_path
+        if implicit:
             for known_host, path_prefix in PATH_ROUTES:
                 if target_path.startswith(path_prefix):
                     target_host = known_host

@@ -423,7 +423,7 @@ def ci_env(port: int = 8569) -> str:
             "# Saves only when the SAME task runs again on the SAME commit with deterministic",
             "# tool output. A new commit changes the first request (no replay). Do not use",
             "# for evals that sample the model: a replayed call returns the earlier answer.",
-            f"export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}",
+            f"export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}/t/api.anthropic.com",
             'export ANTHROPIC_CUSTOM_HEADERS="X-ToolRecall-Canonicalize: claude-code"',
             "export PYTHONHASHSEED=0  # stable set/dict order in Python tool output",
             "# Pin MCP servers: connector tools load asynchronously and change the tool list.",

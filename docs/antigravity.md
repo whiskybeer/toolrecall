@@ -366,7 +366,7 @@ When routing Antigravity LLM calls through ToolRecall's forward proxy (for headl
 The `antigravity` canonicalization profile normalizes all of these deterministically across both OpenAI/Anthropic wire format (`messages`) and Google Gemini wire format (`contents` and `parts`):
 
 ```bash
-export OPENAI_BASE_URL=http://localhost:8569/v1  # or target provider
+export OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1  # or target provider
 export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity
 ```
 

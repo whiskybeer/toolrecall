@@ -396,7 +396,7 @@ For headless repeat runs (CI, regression), route Claude Code through the proxy
 with the `claude-code` canonicalization profile and pinned MCP servers:
 
 ```bash
-export ANTHROPIC_BASE_URL=http://localhost:8569
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com
 export ANTHROPIC_CUSTOM_HEADERS="X-ToolRecall-Canonicalize: claude-code"
 claude -p "..." --strict-mcp-config --mcp-config '{"mcpServers":{}}'
 ```
@@ -408,7 +408,7 @@ Claude Code's own endpoint is Anthropic-shaped, so point `ANTHROPIC_BASE_URL`
 at the same proxy and opt in to request-body dedup:
 
 ```bash
-export ANTHROPIC_BASE_URL=http://localhost:8569
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com
 export TOOLRECALL_FORWARD_DEDUP=1   # or [forward_proxy] dedup = true in toolrecall.toml
 ```
 
@@ -442,7 +442,7 @@ Anthropic provides two distinct client interfaces: the terminal-based **Claude C
 | **Interface** | Terminal CLI agent for autonomous coding | Desktop chat GUI for human conversation |
 | **Layer 3: MCP Multiplexing** | ✅ Yes (`~/.claude.json` / `settings.json`) | ✅ Yes (`claude_desktop_config.json`) |
 | **Local Docs / Skill Search** | ✅ Yes (`docs_search` FTS5 in 0.6ms) | ✅ Yes (`docs_search` FTS5 in 0.6ms) |
-| **Layer 4: Forward Proxy Replay** | ✅ Yes (`ANTHROPIC_BASE_URL=http://localhost:8569`) | ❌ No (closed Electron networking, direct to api.anthropic.com) |
+| **Layer 4: Forward Proxy Replay** | ✅ Yes (`ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com`) | ❌ No (closed Electron networking, direct to api.anthropic.com) |
 | **Test Output Deduplication** | ✅ Yes (normalizes pytest durations/tempdirs) | ❌ N/A (no terminal test runner loop) |
 | **Lifecycle Hooks (Drift Alerts)** | ✅ Yes (`toolrecall hook claude` / `PostToolUse`) | ❌ No (no hook ecosystem) |
 | **File Caching Tools (`cached_read`)** | ❌ **Do NOT use** (causes 2.4× cost increase) | ❌ **Do NOT use** (append-only chat context) |

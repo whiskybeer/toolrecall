@@ -123,6 +123,8 @@ ENV_MAP = {
     "TOOLRECALL_FORWARD_WORKING_SET": ("forward_proxy", "working_set"),
     # Opt-in forward-proxy working-set eviction for Anthropic/Claude (default OFF).
     "TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC": ("forward_proxy", "working_set_anthropic"),
+    # Legacy guess of the cloud host from path / key prefix when no X-Target-Host (default OFF).
+    "TOOLRECALL_FORWARD_IMPLICIT_ROUTING": ("forward_proxy", "implicit_routing"),
     # Forward-proxy default canonicalization profile (proxy.py
     # _canonicalize_default). '' = header opt-in only; e.g. "hermes" applies
     # the profile to headerless requests (session-wide default).
@@ -183,6 +185,7 @@ def _apply_env_overrides(config: dict) -> dict:
             "dedup",
             "working_set",
             "working_set_anthropic",
+            "implicit_routing",
             "allow_symlink_escapes",
             "compact",
             "compact_vacuum",

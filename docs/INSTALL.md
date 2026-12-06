@@ -52,7 +52,7 @@ Pick the access path by what your agent is:
 
 | Agent | Path | Setup |
 |---|---|---|
-| Anything that calls an OpenAI- or Anthropic-compatible API | **Forward proxy** | `OPENAI_BASE_URL=http://localhost:8569/v1` or `ANTHROPIC_BASE_URL=http://localhost:8569` — [Forward Proxy](FORWARD_PROXY.md) |
+| Anything that calls an OpenAI- or Anthropic-compatible API | **Forward proxy** | `OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1` or `ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com` — [Forward Proxy](FORWARD_PROXY.md) |
 | MCP-capable agent (Claude Code, Cursor, Cline, Codex CLI, OpenCode, Windsurf) | **MCP bridge** | `toolrecall setup` registers it; manual config below — [Agent Configs](../configs/README.md) |
 | Python agent with its own venv (Hermes, Google ADK, LangChain, Aider, custom loops) | **`.pth` shim** — transparent `open()` cache | `toolrecall shim --install --venv <path>` (opt-in) |
 | Python code you write | **Python client** | `from toolrecall.client import cached_read` |

@@ -61,7 +61,7 @@ toolrecall daemon &
 toolrecall serve
 
 # Point ADK at the proxy
-export GEMINI_BASE_URL=http://localhost:8569/v1
+export GEMINI_BASE_URL=http://127.0.0.1:8569/t/generativelanguage.googleapis.com
 ```
 
 This works because ADK (like all modern frameworks) respects `GEMINI_BASE_URL` / `OPENAI_BASE_URL` as the API base URL.

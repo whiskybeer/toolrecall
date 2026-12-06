@@ -15,7 +15,7 @@ sticky per-conversation state, decision log). Numbers and their scope:
 - **Automatic disk pruning:** Archived blobs in `~/.toolrecall/ws_evicted/` refresh on re-hit and prune past `7` days, `50 MB`, or `2,000` files (decision logs rotate at `2 MB`).
 - **Related approaches:** See [Related approaches](#related-approaches) below for how this differs from Anthropic's server-side context editing and Headroom.
 
-Active automatically for OpenAI/OpenRouter whenever traffic uses `:8569` (`OPENAI_BASE_URL=http://localhost:8569/v1`). To opt **in** for Anthropic/Claude or opt **out** globally:
+Active automatically for OpenAI/OpenRouter whenever traffic uses `:8569` (`OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1`). To opt **in** for Anthropic/Claude or opt **out** globally:
 
 ```toml
 # ~/.config/toolrecall/toolrecall.toml

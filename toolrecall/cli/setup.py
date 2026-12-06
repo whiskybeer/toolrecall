@@ -1001,6 +1001,38 @@ def _proxy_alive(timeout: float = 3.0) -> bool:
         return False
 
 
+# Documented API endpoints of the providers a Hermes config can name without a
+# base_url. Used by `proxy attach` to write the upstream into the proxy URL.
+_PROVIDER_BASE_URLS = {
+    "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "deepseek": "https://api.deepseek.com/v1",
+    "xai": "https://api.x.ai/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "together": "https://api.together.xyz/v1",
+}
+
+
+def proxy_base_for(upstream_url: str, port: str | int) -> str | None:
+    """ToolRecall proxy base URL that names ``upstream_url`` explicitly (``/t/<host>``).
+
+    ``https://openrouter.ai/api/v1`` -> ``http://127.0.0.1:8569/t/openrouter.ai/api/v1``.
+    None when the proxy could not reproduce the scheme (plain http to a remote host).
+    """
+    from urllib.parse import urlsplit
+
+    u = urlsplit(upstream_url.strip())
+    if not u.netloc or u.scheme not in ("http", "https"):
+        return None
+    host = u.hostname or ""
+    loop = host in ("localhost", "::1") or host.startswith("127.")
+    if (u.scheme == "http") != loop:
+        return None
+    return f"http://127.0.0.1:{port}/t/{u.netloc}{u.path.rstrip('/')}"
+
+
 def _attach_hermes_to_proxy() -> tuple[bool, str]:
     """Point the detected agent's LLM provider at the ToolRecall proxy.
 
@@ -1036,7 +1068,6 @@ def _attach_hermes_to_proxy() -> tuple[bool, str]:
         )
 
     port = os.environ.get("TOOLRECALL_FORWARD_PORT", "8569")
-    proxy_base = f"http://127.0.0.1:{port}/v1"
 
     with open(cfg_path) as f:
         lines = f.readlines()
@@ -1049,6 +1080,7 @@ def _attach_hermes_to_proxy() -> tuple[bool, str]:
     section_idx = None
     target_idx = None
     current_url = ""
+    provider = ""
     for i, line in enumerate(lines):
         stripped = line.strip()
         if any(line.startswith(k) for k in section_keys) and stripped.endswith(":"):
@@ -1059,10 +1091,39 @@ def _attach_hermes_to_proxy() -> tuple[bool, str]:
         if in_llm and line and not line[0].isspace():  # next top-level key
             in_llm = False
             continue
+        if in_llm and stripped.startswith("provider:"):
+            provider = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("'\"").lower()
         if in_llm and stripped.startswith("base_url:"):
             target_idx = i
             current_url = stripped.split(":", 1)[1].strip().strip("'\"")
             break
+
+    if (
+        current_url
+        and f":{port}/" in current_url + "/"
+        and ("127.0.0.1" in current_url or "localhost" in current_url)
+    ):
+        return True, f"Hermes already points at the ToolRecall proxy ({current_url})"
+    if section_idx is None:
+        return False, (
+            "no model:/llm: section in Hermes config — cannot insert a base_url line; set "
+            "OPENAI_BASE_URL=http://127.0.0.1:" + port + "/t/<provider host>/v1 manually"
+        )
+    # The upstream is never guessed: it is the configured base_url, else the
+    # documented endpoint of the configured provider.
+    upstream = current_url or _PROVIDER_BASE_URLS.get(provider, "")
+    if not upstream:
+        return False, (
+            f"no base_url and no known provider ({provider or 'none'}) in Hermes config — set "
+            "base_url to your provider (e.g. https://openrouter.ai/api/v1 or "
+            "http://127.0.0.1:8080/v1), then attach again"
+        )
+    proxy_base = proxy_base_for(upstream, port)
+    if proxy_base is None:
+        return False, (
+            f"cannot route {upstream!r} through the proxy: it forwards to cloud hosts over "
+            "HTTPS and to loopback servers over HTTP only"
+        )
 
     inserted = False
     if target_idx is None:
@@ -1073,7 +1134,9 @@ def _attach_hermes_to_proxy() -> tuple[bool, str]:
         if section_idx is None:
             return False, (
                 "no model:/llm: section in Hermes config — cannot insert a "
-                "base_url line; set OPENAI_BASE_URL=http://127.0.0.1:" + port + "/v1 manually"
+                "base_url line; set OPENAI_BASE_URL=http://127.0.0.1:"
+                + port
+                + "/t/<provider host>/v1 manually"
             )
         indent = "  "
         for line in lines[section_idx + 1 :]:
@@ -1089,8 +1152,6 @@ def _attach_hermes_to_proxy() -> tuple[bool, str]:
             f"{indent}base_url: {proxy_base}  # toolrecall proxy (detach: toolrecall proxy detach)\n",
         )
         inserted = True
-    elif "127.0.0.1" in current_url or "localhost" in current_url:
-        return True, f"Hermes already points at a local proxy ({current_url})"
 
     if not _proxy_alive():
         return False, (

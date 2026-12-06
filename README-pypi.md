@@ -39,8 +39,8 @@ finds. Then pick one or more access paths:
 **1. Forward proxy — any agent that calls an LLM API.** Point it at the proxy:
 
 ```bash
-export OPENAI_BASE_URL=http://localhost:8569/v1
-export ANTHROPIC_BASE_URL=http://localhost:8569      # Anthropic-compatible agents
+export OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com      # Anthropic-compatible agents
 ```
 
 Identical requests replay from the cache and are not billed. Long

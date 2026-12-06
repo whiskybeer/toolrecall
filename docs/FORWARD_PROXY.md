@@ -18,8 +18,8 @@ The proxy's savings are **additive to any provider's prefix caching** — it cac
 
 ## How It Works
 
-1. **Point any SDK** to `http://localhost:8569` (set `base_url` or env var)
-2. Proxy **routes to the correct upstream** by detecting the API key prefix from the `Authorization` header
+1. **Point any SDK** at the proxy with the upstream **named in the base URL**: `http://127.0.0.1:8569/t/<provider host>/...`
+2. Proxy **forwards only to the upstream you named** — it never guesses one from the path or the API key
 3. On **cache miss**: forwards to the real API, stores response, returns it
 4. On **cache hit**: returns cached response directly — no API call, zero tokens
 
@@ -29,8 +29,8 @@ Set these env vars so every tool on the machine routes through the proxy:
 
 ```bash
 # In ~/.profile, ~/.bashrc, or /etc/environment
-export OPENAI_BASE_URL=http://localhost:8569/v1
-export ANTHROPIC_BASE_URL=http://localhost:8569
+export OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com
 ```
 
 Any agent (Hermes, OpenCode, curl) that reads these env vars will transparently route through the proxy. Aider takes the URL as `--openai-api-base` / `AIDER_OPENAI_API_BASE`.
@@ -49,50 +49,43 @@ Any agent (Hermes, OpenCode, curl) that reads these env vars will transparently 
 For **Hermes Agent** specifically:
 
 ```bash
-hermes config set model.base_url http://localhost:8569/v1
+toolrecall proxy attach   # keeps your provider: base_url -> http://127.0.0.1:8569/t/<provider host>/...
 ```
 
-## Intelligent Routing by API Key
+## Naming the upstream (no guessing)
 
-Because multiple providers share the same OpenAPI-compatible path (`/v1/chat/completions`), the proxy determines the real upstream from the **Authorization header**:
+The proxy forwards a request only to an upstream the client named explicitly:
 
-| API Key Prefix | Routes To |
-|----------------|-----------|
-| `Bearer sk-or-*` | `openrouter.ai` |
-| `Bearer sk-ant-*` | `api.anthropic.com` |
-| `Bearer xai-*` | `api.x.ai` |
-| `Bearer sk-*` (real OpenAI key) | `api.openai.com` |
+| How | Example | For |
+|---|---|---|
+| Base URL prefix `/t/<host[:port]>` | `ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com` | any agent: it only needs a base-URL setting |
+| | `OPENAI_BASE_URL=http://127.0.0.1:8569/t/openrouter.ai/api/v1` | OpenRouter (its real `/api/v1` path) |
+| | `OPENAI_BASE_URL=http://127.0.0.1:8569/t/127.0.0.1:8080/v1` | a local llama.cpp / vLLM / Ollama server (add it to `extra_hosts`) |
+| `X-Target-Host` header | `X-Target-Host: api.openai.com` | clients that can send custom headers |
 
-This also works for providers that map to OpenAI by default via path-based routing — the proxy overrides based on the actual key.
+The `/t/<host>` prefix is stripped before forwarding (`/t/api.openai.com/v1/chat/completions` → `api.openai.com/v1/chat/completions`). A named upstream is final: neither the path nor the API-key prefix can redirect it. The host must still be on the allowlist below.
 
-## Path Rewriting
+**Without a named upstream the request is refused locally** with `HTTP 400` and no connection is opened. Local servers speak the same OpenAI-compatible paths (`/v1/chat/completions`) as the cloud providers, so guessing the provider from the path sent local-model traffic and the local API key to `api.openai.com`. The old guess (path → host, `sk-or-` / `sk-ant-` / `xai-` key prefix → host, OpenRouter `/v1` → `/api/v1` rewrite) remains only as an explicit opt-in: `[forward_proxy] implicit_routing = true` or `TOOLRECALL_FORWARD_IMPLICIT_ROUTING=1`.
 
-The proxy automatically rewrites paths for providers that use non-standard API paths:
-
-| Provider | SDK sends | Proxy rewrites to |
-|----------|-----------|-------------------|
-| OpenRouter | `/v1/chat/completions` | `/api/v1/chat/completions` |
-| OpenRouter | `/v1/models` | `/api/v1/models` |
-
-The SDK sends standard OpenAI-compatible paths. The proxy rewrites them before forwarding to the upstream.
+`toolrecall proxy attach` writes the `/t/<host>` form into the Hermes config from its current `base_url` (or from the documented endpoint of its `provider:`), so the provider you configured stays the one you reach.
 
 ## Usage
 
 ### OpenAI-compatible SDKs
 ```bash
-export OPENAI_BASE_URL=http://localhost:8569/v1
+export OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1
 ```
 
 ### Anthropic SDK
 ```bash
-export ANTHROPIC_BASE_URL=http://localhost:8569
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com
 ```
 
 ### Claude Code (headless repeat runs)
 Claude Code streams every request; streaming requests are cached only under a
 canonicalization profile. Without it you get relay and usage logging, but 0 hits.
 ```bash
-export ANTHROPIC_BASE_URL=http://localhost:8569
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com
 export ANTHROPIC_CUSTOM_HEADERS="X-ToolRecall-Canonicalize: claude-code"
 ```
 Pin MCP servers (`--strict-mcp-config`) for stable keys; `toolrecall hook claude
@@ -113,7 +106,7 @@ By default, Claude Code embeds `# gitStatus` (recent commit SHAs, branch) and `#
 Antigravity injects volatile metadata (current local time in `<ADDITIONAL_METADATA>`,
 conversation IDs, and brain UUIDs) into prompts. To replay headless Antigravity runs:
 ```bash
-export OPENAI_BASE_URL=http://localhost:8569/v1  # or provider-specific base URL
+export OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1  # or provider-specific base URL
 # Pass header or set session default:
 export TOOLRECALL_CANONICALIZE_DEFAULT=antigravity
 # or header: X-ToolRecall-Canonicalize: antigravity
@@ -154,19 +147,19 @@ curl -X POST http://localhost:8569/v1/chat/completions \
 
 ## Supported Providers
 
-| Provider | Host | Routing Method | Status |
-|----------|------|----------------|--------|
-| OpenAI | `api.openai.com` | Path + key | ✅ |
-| Anthropic | `api.anthropic.com` | Path + key | ✅ |
-| Google Gemini | `generativelanguage.googleapis.com` | Path | ✅ |
-| DeepSeek | `api.deepseek.com` | Path + key | ✅ |
-| xAI | `api.x.ai` | Path + key | ✅ |
-| Mistral | `api.mistral.ai` | Path + key | ✅ |
-| Groq | `api.groq.com` | Path + key | ✅ |
-| Together | `api.together.xyz` | Path + key | ✅ |
-| OpenRouter | `openrouter.ai` | Key override + path rewrite | ✅ |
+| Provider | Host | Base URL (`http://127.0.0.1:8569` + …) | Status |
+|----------|------|---|--------|
+| OpenAI | `api.openai.com` | `/t/api.openai.com/v1` | ✅ |
+| Anthropic | `api.anthropic.com` | `/t/api.anthropic.com` | ✅ |
+| Google Gemini | `generativelanguage.googleapis.com` | `/t/generativelanguage.googleapis.com` | ✅ |
+| DeepSeek | `api.deepseek.com` | `/t/api.deepseek.com/v1` | ✅ |
+| xAI | `api.x.ai` | `/t/api.x.ai/v1` | ✅ |
+| Mistral | `api.mistral.ai` | `/t/api.mistral.ai/v1` | ✅ |
+| Groq | `api.groq.com` | `/t/api.groq.com/openai/v1` | ✅ |
+| Together | `api.together.xyz` | `/t/api.together.xyz/v1` | ✅ |
+| OpenRouter | `openrouter.ai` | `/t/openrouter.ai/api/v1` | ✅ |
 
-Requests to hosts not in this list are blocked with `HTTP 403 Forbidden` (SSRF guard) unless added to `[forward_proxy].extra_hosts` (or `TOOLRECALL_FORWARD_EXTRA_HOSTS`).
+Named upstreams not in this list are refused with `HTTP 403 Forbidden` (SSRF guard) unless added to `[forward_proxy].extra_hosts` (or `TOOLRECALL_FORWARD_EXTRA_HOSTS`).
 
 ### Content-Length Fix
 

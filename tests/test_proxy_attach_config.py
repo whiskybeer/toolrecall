@@ -18,7 +18,8 @@ import pytest
 
 from toolrecall import cli
 
-PROXY_BASE = "http://127.0.0.1:8569/v1"
+# provider: openrouter -> the proxy URL names its documented endpoint (/t/<host>)
+PROXY_BASE = "http://127.0.0.1:8569/t/openrouter.ai/api/v1"
 
 MODEL_WITHOUT_BASE_URL = """\
 model:
@@ -77,18 +78,29 @@ def test_insert_uses_sibling_indent(tmp_path, monkeypatch):
     assert "    base_url: " + PROXY_BASE in cfg.read_text()
 
 
-def test_insert_into_section_with_no_children(tmp_path, monkeypatch):
-    cfg = _write(tmp_path, "model:\nagent:\n  name: test\n")
+def test_refuses_when_no_upstream_is_named(tmp_path, monkeypatch):
+    """No base_url and no provider: the proxy never guesses, so attach refuses."""
+    original = "model:\nagent:\n  name: test\n"
+    cfg = _write(tmp_path, original)
     monkeypatch.setenv("TOOLRECALL_PROXY_TARGET", str(cfg))
 
-    ok, _ = cli._attach_hermes_to_proxy()
+    ok, msg = cli._attach_hermes_to_proxy()
 
-    assert ok is True
-    assert (
-        cfg.read_text()
-        == "model:\n  base_url: "
-        + PROXY_BASE
-        + "  # toolrecall proxy (detach: toolrecall proxy detach)\nagent:\n  name: test\n"
+    assert ok is False
+    assert "no known provider" in msg
+    assert cfg.read_text() == original
+    assert not os.path.exists(str(cfg) + ".toolrecall-bak")
+
+
+def test_local_server_base_url_is_kept_in_the_proxy_url(tmp_path, monkeypatch):
+    cfg = _write(tmp_path, "model:\n  provider: custom\n  base_url: http://127.0.0.1:8080/v1\n")
+    monkeypatch.setenv("TOOLRECALL_PROXY_TARGET", str(cfg))
+
+    ok, msg = cli._attach_hermes_to_proxy()
+
+    assert ok is True, msg
+    assert _base_url_lines(cfg)[0].startswith(
+        "  base_url: http://127.0.0.1:8569/t/127.0.0.1:8080/v1"
     )
 
 
@@ -104,7 +116,7 @@ def test_updates_existing_base_url_and_records_previous(tmp_path, monkeypatch):
     assert "updated" in msg
     lines = _base_url_lines(cfg)
     assert len(lines) == 1
-    assert lines[0].startswith("  base_url: " + PROXY_BASE)
+    assert lines[0].startswith("  base_url: http://127.0.0.1:8569/t/api.openrouter.ai/api/v1")
     assert "was https://api.openrouter.ai/api/v1" in lines[0]
 
 
