@@ -20,6 +20,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from toolrecall.proxy import ForwardProxyHandler
+from toolrecall.proxy.server import _host_allowed
 
 
 def _resolve(path: str, headers: dict[str, str]) -> tuple[str, str]:
@@ -261,6 +262,29 @@ class TestImplicitRoutingOptIn(unittest.TestCase):
             ),
             ("openrouter.ai", "/api/v1/chat/completions"),
         )
+
+
+class TestForwardOnlyHostsLock(unittest.TestCase):
+    """TOOLRECALL_FORWARD_ONLY_HOSTS must override FORWARD_HOSTS strictly."""
+
+    def tearDown(self):
+        os.environ.pop("TOOLRECALL_FORWARD_ONLY_HOSTS", None)
+
+    def test_only_hosts_allows_listed_and_blocks_cloud_hosts(self):
+        os.environ["TOOLRECALL_FORWARD_ONLY_HOSTS"] = "127.0.0.1:8080, localhost"
+        self.assertTrue(_host_allowed("127.0.0.1:8080"))
+        self.assertTrue(_host_allowed("127.0.0.1"))
+        self.assertTrue(_host_allowed("localhost:11434"))
+        self.assertFalse(_host_allowed("api.openai.com"))
+        self.assertFalse(_host_allowed("openrouter.ai"))
+        self.assertFalse(_host_allowed("api.anthropic.com"))
+        self.assertFalse(_host_allowed("generativelanguage.googleapis.com"))
+
+    def test_unset_only_hosts_preserves_default_allowlist(self):
+        os.environ.pop("TOOLRECALL_FORWARD_ONLY_HOSTS", None)
+        self.assertTrue(_host_allowed("api.openai.com"))
+        self.assertTrue(_host_allowed("openrouter.ai"))
+        self.assertFalse(_host_allowed("169.254.169.254"))
 
 
 if __name__ == "__main__":

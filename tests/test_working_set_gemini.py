@@ -523,6 +523,41 @@ class TestProxyWorkingSetGeminiPolicy(unittest.TestCase):
         with patch.object(tr_cfg, "DEFAULT_PATHS", []):
             cfg_override = ws_policy._load_ws_config(is_gemini=True)
         self.assertEqual(cfg_override["cache_ratio"], 0.15)
+        self.assertFalse(cfg_override["gemini_enabled"])
+
+    def test_gemini_opt_in_default_off(self):
+        import toolrecall.config as tr_cfg
+
+        self.cfg_path.write_text(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "trigger_tokens": 500,
+                    "target_tokens": 100,
+                    "min_batch_tokens": 500,
+                    "protect_last": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        huge_read = "def big_fn():\n    return " + ("z" * 16_000)
+        body = {
+            "contents": [
+                _g_user_text("Inspect big.py."),
+                _g_model_call("read_file", {"Path": "/repo/big.py"}),
+                _g_func_resp("read_file", {"content": huge_read}),
+                _g_model_text("Short answer."),
+                _g_user_text("Continue."),
+            ],
+        }
+        raw = json.dumps(body).encode("utf-8")
+        with patch.object(tr_cfg, "DEFAULT_PATHS", []):
+            out, st = ws_policy._maybe_working_set_body(
+                raw,
+                path="/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
+            )
+        self.assertIsNone(st)
+        self.assertEqual(out, raw)
 
     def test_gemini_payback_gating_sticky_replay_and_envelope_preservation(self):
         import toolrecall.config as tr_cfg
@@ -534,6 +569,7 @@ class TestProxyWorkingSetGeminiPolicy(unittest.TestCase):
             json.dumps(
                 {
                     "enabled": True,
+                    "gemini_enabled": True,
                     "trigger_tokens": 500,
                     "target_tokens": 100,
                     "min_batch_tokens": 500,

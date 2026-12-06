@@ -510,6 +510,18 @@ def build_commit0_milestones(
     return milestones
 
 
+def _extract_tar_bytes(data: bytes, dest: Path) -> None:
+    """Extract a ``git archive`` tar stream using Python's ``tarfile`` (WSL1-safe)."""
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest, filter="data")
+        else:
+            tf.extractall(dest)
+
+
 def prepare_commit0_workspaces(
     arm_dir: Path | str,
     repos: Sequence[str] = DEFAULT_REPOS,
@@ -537,11 +549,7 @@ def prepare_commit0_workspaces(
             capture_output=True,
             check=True,
         )
-        subprocess.run(
-            ["tar", "-xf", "-", "-C", str(dest)],
-            input=arch.stdout,
-            check=True,
-        )
+        _extract_tar_bytes(arch.stdout, dest)
         subprocess.run(["git", "-C", str(dest), "init", "-q"], check=True)
         subprocess.run(
             ["git", "-C", str(dest), "config", "user.email", "bench@toolrecall.local"],
@@ -575,11 +583,7 @@ def apply_commit0_gold(
         capture_output=True,
         check=True,
     )
-    subprocess.run(
-        ["tar", "-xf", "-", "-C", str(workspace_dir)],
-        input=arch.stdout,
-        check=True,
-    )
+    _extract_tar_bytes(arch.stdout, workspace_dir)
 
 
 def grade_commit0_repo(
@@ -733,6 +737,9 @@ def prepare_commit0_arm_env(
     working_set_only: bool = False,
     hermes_provider: str | None = None,
     hermes_context_length: int | None = None,
+    ws_trigger_tokens: int | None = None,
+    ws_target_tokens: int | None = None,
+    ws_min_batch_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Create isolated per-arm configs, hooks, and env vars for Commit0 crossover."""
     if agent not in AGENTS:
@@ -764,34 +771,58 @@ def prepare_commit0_arm_env(
         resolved_model = (
             model or os.environ.get("TOOLRECALL_AB_MODEL") or base_ab.DEFAULT_LIVE_MODEL
         )
-        resolved_provider = hermes_provider or (
-            "deepseek"
-            if resolved_model in ("deepseek-chat", "deepseek-reasoner")
-            else "openrouter"
-        )
-        resolved_ctx_len = hermes_context_length
-        if resolved_ctx_len is None and resolved_provider == "deepseek":
-            resolved_ctx_len = 131072
+        local_llm = os.environ.get("TR_LOCAL_LLM", "").strip()
         proxy_base_url = f"http://127.0.0.1:{port}/v1"
         hermes_cfg_path = agent_home / "config.yaml"
-        cfg_lines = [
-            "model:",
-            f"  default: {json.dumps(resolved_model)}",
-            f"  provider: {json.dumps(resolved_provider)}",
-            f"  base_url: {json.dumps(proxy_base_url)}",
-        ]
-        if resolved_ctx_len is not None:
-            cfg_lines.append(f"  context_length: {int(resolved_ctx_len)}")
-        if resolved_provider == "deepseek":
-            cfg_lines.extend(
-                [
-                    "  default_headers:",
-                    '    X-Target-Host: "api.deepseek.com"',
-                ]
+        if local_llm:
+            local_ctx = int(
+                hermes_context_length
+                if hermes_context_length is not None
+                else os.environ.get("TR_LOCAL_CTX", "131072")
             )
+            cfg_lines = [
+                "model:",
+                f"  default: {json.dumps(resolved_model)}",
+                '  provider: "local"',
+                "providers:",
+                "  local:",
+                f"    api: {json.dumps(proxy_base_url)}",
+                "    key_env: OPENROUTER_API_KEY",
+                "    transport: chat_completions",
+                f"    context_length: {local_ctx}",
+                "    extra_headers:",
+                f"      X-Target-Host: {json.dumps(local_llm)}",
+                "fallback_providers: []",
+                "model_catalog:",
+                "  enabled: false",
+            ]
+        else:
+            resolved_provider = hermes_provider or (
+                "deepseek"
+                if resolved_model in ("deepseek-chat", "deepseek-reasoner")
+                else "openrouter"
+            )
+            resolved_ctx_len = hermes_context_length
+            if resolved_ctx_len is None and resolved_provider == "deepseek":
+                resolved_ctx_len = 131072
+            cfg_lines = [
+                "model:",
+                f"  default: {json.dumps(resolved_model)}",
+                f"  provider: {json.dumps(resolved_provider)}",
+                f"  base_url: {json.dumps(proxy_base_url)}",
+            ]
+            if resolved_ctx_len is not None:
+                cfg_lines.append(f"  context_length: {int(resolved_ctx_len)}")
+            if resolved_provider == "deepseek":
+                cfg_lines.extend(
+                    [
+                        "  default_headers:",
+                        '    X-Target-Host: "api.deepseek.com"',
+                    ]
+                )
+            cfg_lines.append("fallback_providers: []")
         cfg_lines.extend(
             [
-                "fallback_providers: []",
                 "toolsets:",
                 "  - hermes-cli",
                 "agent:",
@@ -799,6 +830,7 @@ def prepare_commit0_arm_env(
                 "plugins:",
                 '  enabled: ["toolrecall-spill"]' if legacy_extras else "  enabled: []",
                 "  disabled: []",
+                *(["  auto_update_check_hours: 0"] if local_llm else []),
                 "",
             ]
         )
@@ -891,6 +923,20 @@ def prepare_commit0_arm_env(
             "TOOLRECALL_CANONICALIZE_DEFAULT": "hermes" if legacy_extras else "",
             "TOOLRECALL_USAGE_LOG": str(proxy_csv),
         }
+        if any(v is not None for v in (ws_trigger_tokens, ws_target_tokens, ws_min_batch_tokens)):
+            ws_cfg_overrides: dict[str, Any] = {}
+            if ws_trigger_tokens is not None:
+                ws_cfg_overrides["trigger_tokens"] = int(ws_trigger_tokens)
+            if ws_target_tokens is not None:
+                ws_cfg_overrides["target_tokens"] = int(ws_target_tokens)
+            if ws_min_batch_tokens is not None:
+                ws_cfg_overrides["min_batch_tokens"] = int(ws_min_batch_tokens)
+            ws_cfg_path = tr_data / "working_set.json"
+            base_ab._write_text(ws_cfg_path, json.dumps(ws_cfg_overrides, indent=2) + "\n")
+            daemon_env["TOOLRECALL_WORKING_SET_CONFIG"] = str(ws_cfg_path)
+        if local_llm:
+            daemon_env["TOOLRECALL_FORWARD_EXTRA_HOSTS"] = local_llm
+            daemon_env["TOOLRECALL_FORWARD_ONLY_HOSTS"] = local_llm
         base_ab.assert_hermetic_isolation(common_env, port)
         base_ab.assert_hermetic_isolation(daemon_env, port)
         return {
@@ -1475,23 +1521,28 @@ def _retarget_state_db_for_fork(
     *,
     new_port: int,
     new_repos_root: Path | str,
+    old_repos_root: Path | str | None = None,
 ) -> None:
-    """Rewrite checkpointed ``base_url`` port and ``cwd`` across Hermes ``state.db`` metadata tables."""
+    """Rewrite checkpointed ``base_url`` port, ``cwd``, and repo paths across Hermes ``state.db``."""
     db_path = Path(state_db)
     if not db_path.is_file():
         return
     new_base = f"http://127.0.0.1:{int(new_port)}/v1"
-    new_cwd = str(new_repos_root)
+    new_cwd = str(new_repos_root).rstrip("/")
+    old_cwd = str(old_repos_root).rstrip("/") if old_repos_root else ""
     url_re = re.compile(r"http://127\.0\.0\.1:\d+/v1")
     skip_prefixes = ("messages", "sqlite_")
     con = sqlite3.connect(str(db_path))
     try:
-        tables = [
+        all_tables = [
             r[0]
             for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            if not any(r[0].startswith(p) for p in skip_prefixes)
+            if not r[0].startswith("sqlite_")
         ]
-        for tbl in tables:
+        for tbl in all_tables:
+            is_msg_tbl = any(tbl.startswith(p) for p in skip_prefixes)
+            if is_msg_tbl and not (old_cwd and old_cwd != new_cwd):
+                continue
             cols = [r[1] for r in con.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
             if not cols:
                 continue
@@ -1502,9 +1553,13 @@ def _retarget_state_db_for_fork(
                 for col, val in zip(cols, row[1:]):
                     if not isinstance(val, str):
                         continue
-                    updated = url_re.sub(new_base, val)
-                    if col in ("cwd", "git_repo_root") and val:
-                        updated = new_cwd
+                    updated = val
+                    if not is_msg_tbl:
+                        updated = url_re.sub(new_base, updated)
+                        if col in ("cwd", "git_repo_root") and updated:
+                            updated = new_cwd
+                    if old_cwd and old_cwd != new_cwd and old_cwd in updated:
+                        updated = updated.replace(old_cwd, new_cwd)
                     if updated != val:
                         updates[col] = updated
                 if updates:
@@ -1514,6 +1569,61 @@ def _retarget_state_db_for_fork(
                         [*updates.values(), rowid],
                     )
         con.commit()
+    finally:
+        con.close()
+
+
+def _rehome_hermes_policy_credentials(state_db: Path | str, new_home: Path | str) -> None:
+    """Re-home Hermes ``state_meta`` ``gateway.local_policy.v1:*`` credential bindings after fork.
+
+    Newer Hermes versions stamp frozen sessions with a ``config_secret_ref`` containing
+    the original ``home``/``profile`` path and SHA-256 ``bound`` endpoint digests. Without
+    recomputing ``bound`` after port/home retargeting, ``hermes --resume`` fails with
+    ``launch_credentials_unavailable``.
+    """
+    db_path = Path(state_db)
+    if not db_path.is_file():
+        return
+    new_home_str = str(new_home).rstrip("/")
+    rehome_script = os.environ.get("TR_REHOME_SCRIPT", "").strip()
+    if rehome_script:
+        hermes_py = os.environ.get("TR_HERMES_PY", sys.executable)
+        subprocess.run([hermes_py, "-I", rehome_script, str(db_path), new_home_str], check=True)
+        return
+
+    # Built-in re-home when Hermes's gateway.session_policy_credentials is available.
+    con = sqlite3.connect(str(db_path))
+    try:
+        has_meta = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_meta'"
+        ).fetchone()
+        if not has_meta:
+            return
+        rows = con.execute(
+            "SELECT key, value FROM state_meta WHERE key LIKE 'gateway.local_policy.v1:%'"
+        ).fetchall()
+        if not rows:
+            return
+        try:
+            from gateway.session_policy_credentials import PREFIX, _binding
+        except ImportError:
+            return
+        changed = False
+        for key, val in rows:
+            pol = json.loads(val)
+            ref = pol.get("policy", {}).get("config_secret_ref") or ""
+            if not ref.startswith(PREFIX):
+                continue
+            src = json.loads(ref[len(PREFIX) :])
+            src["home"] = new_home_str
+            src["profile"] = new_home_str
+            cfg = json.loads(pol["policy"]["config_json"])
+            src["bound"] = [[p, _binding(cfg, tuple(p))] for p, _ in src.get("bound", [])]
+            pol["policy"]["config_secret_ref"] = PREFIX + json.dumps(src, sort_keys=True)
+            con.execute("UPDATE state_meta SET value=? WHERE key=?", (json.dumps(pol), key))
+            changed = True
+        if changed:
+            con.commit()
     finally:
         con.close()
 
@@ -1528,6 +1638,7 @@ def _run_hermes_commit0_live(
     max_turns: int = DEFAULT_MAX_TURNS,
     milestone_timeout: int = DEFAULT_MILESTONE_TIMEOUT,
     milestone_indices: Sequence[int] | None = None,
+    checkpoint_repos_root: Path | str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     hermes_bin = base_ab._find_hermes_bin()
     if not hermes_bin:
@@ -1541,15 +1652,29 @@ def _run_hermes_commit0_live(
             arm_ctx["state_db"],
             new_port=int(arm_ctx["proxy_port"]),
             new_repos_root=repos_root,
+            old_repos_root=checkpoint_repos_root,
         )
+        _rehome_hermes_policy_credentials(
+            arm_ctx["state_db"],
+            os.path.dirname(str(arm_ctx["state_db"])),
+        )
+        fork_alias = os.environ.get("TR_FORK_ALIAS", "").strip()
+        if fork_alias:
+            if os.path.islink(fork_alias):
+                os.unlink(fork_alias)
+            if os.path.exists(fork_alias):
+                raise RuntimeError(f"TR_FORK_ALIAS {fork_alias} exists and is not a symlink")
+            os.symlink(str(repos_root), fork_alias)
+            print(f"[fork] {fork_alias} -> {repos_root}", flush=True)
 
     env = sprint._sanitize_hermes_env(os.environ, arm_ctx["env"], api_key)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["no_proxy"] = "127.0.0.1,localhost"
 
     t_boot0 = time.monotonic()
+    pm_cmd = ["true"] if os.environ.get("TR_LOCAL_LLM", "").strip() else [hermes_bin, "pm", "repair"]
     boot_proc = subprocess.run(
-        [hermes_bin, "pm", "repair"],
+        pm_cmd,
         env=env,
         capture_output=True,
         text=True,
@@ -1983,6 +2108,9 @@ def run_commit0_crossover(
     start_from_milestone: int | None = None,
     hermes_provider: str | None = None,
     hermes_context_length: int | None = None,
+    ws_trigger_tokens: int | None = None,
+    ws_target_tokens: int | None = None,
+    ws_min_batch_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Run the 2-arm Commit0 continuous-session crossover benchmark."""
     selected_agents = tuple(agents)
@@ -2043,6 +2171,7 @@ def run_commit0_crossover(
             arm_dir.mkdir(parents=True, exist_ok=True)
 
             effective_start = start_from_milestone
+            ckpt_repos_root: str | None = None
             if resume_checkpoint:
                 state_dest = arm_dir / "hermes_home" / "state.db" if agent == "hermes" else None
                 repos_root, workspace_map, ckpt_meta = restore_commit0_checkpoint(
@@ -2051,6 +2180,7 @@ def run_commit0_crossover(
                     selected_repos=selected_repos,
                     state_db_dest=state_dest,
                 )
+                ckpt_repos_root = ckpt_meta.get("checkpoint_repos_root")
                 if effective_start is None:
                     effective_start = int(ckpt_meta.get("stop_after_milestone") or 0) + 1
             else:
@@ -2082,6 +2212,9 @@ def run_commit0_crossover(
                     working_set_only=working_set_only,
                     hermes_provider=hermes_provider,
                     hermes_context_length=hermes_context_length,
+                    ws_trigger_tokens=ws_trigger_tokens,
+                    ws_target_tokens=ws_target_tokens,
+                    ws_min_batch_tokens=ws_min_batch_tokens,
                 )
                 for rp, ws in workspace_map.items():
                     apply_commit0_gold(rp, ws, commit0_dir=commit0_dir)
@@ -2128,6 +2261,9 @@ def run_commit0_crossover(
                             working_set_only=working_set_only,
                             hermes_provider=hermes_provider,
                             hermes_context_length=hermes_context_length,
+                            ws_trigger_tokens=ws_trigger_tokens,
+                            ws_target_tokens=ws_target_tokens,
+                            ws_min_batch_tokens=ws_min_batch_tokens,
                         )
                         telemetry, turn_series = _run_hermes_commit0_live(
                             arm_ctx,
@@ -2138,6 +2274,7 @@ def run_commit0_crossover(
                             max_turns=max_turns,
                             milestone_timeout=milestone_timeout,
                             milestone_indices=milestone_indices,
+                            checkpoint_repos_root=ckpt_repos_root,
                         )
                 else:
                     arm_ctx = prepare_commit0_arm_env(
@@ -2331,6 +2468,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--hermes-model", default=None)
     parser.add_argument("--hermes-provider", default=None)
     parser.add_argument("--hermes-context-length", type=int, default=None)
+    parser.add_argument("--ws-trigger", type=int, default=None)
+    parser.add_argument("--ws-target", type=int, default=None)
+    parser.add_argument("--ws-min-batch", type=int, default=None)
     parser.add_argument("--claude-model", default=None)
     parser.add_argument("--working-set-only", action="store_true")
     parser.add_argument("--stop-after-milestone", type=int, default=None)
@@ -2372,6 +2512,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             start_from_milestone=args.start_from_milestone,
             hermes_provider=args.hermes_provider,
             hermes_context_length=args.hermes_context_length,
+            ws_trigger_tokens=args.ws_trigger,
+            ws_target_tokens=args.ws_target,
+            ws_min_batch_tokens=args.ws_min_batch,
         )
     except (ValueError, RuntimeError, FileNotFoundError) as err:
         print(f"ERROR: {err}", file=sys.stderr)

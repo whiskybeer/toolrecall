@@ -48,6 +48,7 @@ log = logging.getLogger("toolrecall.proxy")
 _DEFAULTS: dict[str, Any] = {
     "enabled": True,
     "anthropic_enabled": False,
+    "gemini_enabled": False,
     "trigger_tokens": 60_000,
     "target_tokens": 20_000,
     "min_batch_tokens": 25_000,
@@ -435,6 +436,19 @@ def _working_set_anthropic_enabled() -> bool:
         return False
 
 
+def _working_set_gemini_enabled() -> bool:
+    """Read ``[forward_proxy] working_set_gemini`` (default OFF; opt in via ``true``)."""
+    try:
+        from toolrecall.config import load_config
+
+        val = load_config().get("forward_proxy", "working_set_gemini", default=False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+    except Exception:
+        return False
+
+
 def _resolve_config_path() -> Path:
     explicit = os.environ.get("TOOLRECALL_WORKING_SET_CONFIG")
     if explicit:
@@ -473,6 +487,7 @@ def _load_ws_config(
 ) -> dict[str, Any]:
     cfg = dict(_DEFAULTS)
     cfg["anthropic_enabled"] = _working_set_anthropic_enabled()
+    cfg["gemini_enabled"] = _working_set_gemini_enabled()
     if is_anthropic and is_1h_ttl:
         profile = "anthropic_1h"
     elif is_anthropic:
@@ -1148,6 +1163,8 @@ def _maybe_working_set_body(
             "cache_ratio": ratio_val,
             "cache_ratio_scope": ratio_scope,
         }
+        if is_gemini and not cfg.get("gemini_enabled"):
+            return body_bytes, None
         pin_enabled = bool(cfg.get("pin_anthropic_breakpoint", True))
         state_path = _resolve_state_path()
         target_raw = cfg.get("target_tokens")

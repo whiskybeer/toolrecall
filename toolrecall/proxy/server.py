@@ -214,8 +214,17 @@ def _host_allowed(host: str) -> bool:
     X-Target-Host), so every outbound connection must be checked against this
     allowlist first. This prevents using the localhost proxy as a relay to
     cloud-metadata endpoints or internal services (py/full-ssrf).
+
+    When ``TOOLRECALL_FORWARD_ONLY_HOSTS`` is set (comma-separated hosts),
+    forwarding is strictly restricted to that list and all default cloud
+    ``FORWARD_HOSTS`` are denied — useful for air-gapped / local-only runs.
     """
-    return host.split(":", 1)[0] in FORWARD_HOSTS
+    bare = host.split(":", 1)[0].lower().rstrip(".")
+    only = os.environ.get("TOOLRECALL_FORWARD_ONLY_HOSTS", "").strip()
+    if only:
+        allowed = {h.strip().split(":", 1)[0].lower().rstrip(".") for h in only.split(",") if h.strip()}
+        return bare in allowed
+    return bare in FORWARD_HOSTS
 
 
 # Sink-level SSRF barrier (CodeQL py/full-ssrf): the _host_allowed() helper
