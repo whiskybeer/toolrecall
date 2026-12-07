@@ -26,7 +26,8 @@
 | **Hermes — Non-Sweet-Spot Controls** (LongMemEval & SRE `0`-wave) | `5:1` (`GLM`), `10:1` (`Luna`) | LongMemEval `30`q (`30/30` waves); SRE 18-ticket `n=3` (`0` waves) | `-53.6%` (LongMemEval L1) | `-49.4%` L1; `+66.4%` L2 recall turn | LongMemEval recall: `14/30` vs `17/30` (`p=0.453`), `53.3%` page-ins; SRE `0`-wave `-20%`/`-67%` = **pure model variance** | **Do not use for episodic recall**; always audit `ws_waves > 0` |
 | **Google ADK** (LiteLLM / OpenRouter / DeepSeek) | `1.0×` write; repriced at `20:1` vs `3.6:1` | `n=6` clean/arm across two `3×3` DeepSWE batches | **`-35.5%`** pooled (`-41.5%` B1, `-28.6%` B2) | **`-31.6%`** pooled (`-37.3%` B1, `-25.0%` B2) | **`-16.3%`** at `20:1` (`-20.4%` in-only); **`-26.5%`** at `3.6:1` (`-29.9%` in-only). Batch 2 alone: `-6.4%` (`20:1`) / `-18.7%` (`3.6:1`) | **Reliable input/peak cut**; net USD depends strongly on `3.6:1` vs `20:1` ratio |
 | **Claude Code** (Anthropic `sonnet`, opt-in) | `ttl: "1h"` write:read **`20:1`** API / **`40:1`** CLI | `n=3` × 3-tier matrix (`i5`/`i20`/`i40`, `18` runs) + `n=1` 40-issue v1/v2 + `n=1` 4-task DeepSWE | **`-16.4%` to `-30.1%`** | **`-6.9%` to `-21.4%`** | `i20`: **`+26.3%`** CLI (`+11.7%` 1h); `i40`: **`-0.5%`** CLI (`-5.7%` 1h / `-7.5%` 5m); `60k` DeepSWE: **`+13.0%`** CLI (`+10.4%` 1h) | **Headroom only (opt-in)**; `20:1–40:1` write tax erases cost savings |
-| **Antigravity (`agy` BYOK)** (Native Gemini) | `10:1–20:1` implicit cache (`95.8%–98.2%` baseline hit up to `385k`, `0` compactions) | Live Pilot 2 (`n=2`, `30k`) + Track A Chain 1 (`5` tasks `--resume`, `60k`) on `gemini-4-hydrogen` | **`-17.6%` to `-46.7%`** | **`-4.7%` to `-22.3%`** | **`+9.0%` to `+18.9%`** input-only (`+5.7%` to `+23.4%` total) | **Do not enable by default; opt-in only** |
+| **Antigravity (`agy` BYOK)** (Native Gemini, opt-in) | `10:1–20:1` implicit cache (`95.8%–98.2%` baseline hit up to `385k`, `0` compactions) | Live Pilot 2 (`n=2`, `30k`) + Track A Chain 1 (`5` tasks `--resume`, `60k`) on `gemini-4-hydrogen` | **`-17.6%` to `-46.7%`** | **`-4.7%` to `-22.3%`** | **`+9.0%` to `+18.9%`** input-only (`+5.7%` to `+23.4%` total) | **Opt-in (`working_set_gemini = false`)** |
+| **Local `llama.cpp` (ROCm)** (Hermes + Qwen4-35B-A3B, `128k`–`192k`) | Positional KV prefix cache (`95–97%` hit; hybrid checkpoints) | Zero-variance 94-turn timing/policy replay + R1/R2/V1 Commit0 (`tinydb`+`simpy`) | `-9.1k` to `-23.5k` avg depth | — | **Wave costs `120–150s` re-prefill; decode flat (`22→19 t/s`).** Net `+3%` to `+11%` slower unless it avoids a `4–8 min` compaction (`R1`: `~2–3%` net) | **Do not enable on KV-cached `llama.cpp` unless compaction-aware** |
 | **Live Mixed Traffic (B3)** (Hermes + Claude, 1 box) | `97.6%` provider `cache_read` on real daily traffic | 7-day rolling window (`5,378` reqs, post-`0d25f63` plumbing fix) | — | — | **`-1.2%` to `-1.6%`** of weekly bill (`$0.0458–$0.0746` avoided on `$3.71–$4.49`) | **Reality check:** hot provider caching leaves single-digit headroom in ordinary mixed traffic |
 
 ---
@@ -216,7 +217,29 @@ When Gemini's implicit prefix cache already achieves **`98.2%` cache hits** (`30
 
 ---
 
-## 6. Real-World Live Traffic Context (B3 — One Box, Mixed Sessions)
+## 6. Local `llama.cpp` (ROCm / Qwen4-35B-A3B) Timing & Policy Study (Dec 6–7, 2026)
+
+Tested locally on Windows/WSL1 with Hermes v0.23.6 and Qwen4-35B-A3B on `llama.cpp` ROCm (`128k` and `192k` context, `95.2%–96.8%` KV prefix cache hit).
+
+### 6.1 Zero-Variance 94-Turn Eviction-Policy Timing Replay (`22k → 135k` tokens, `llama-server`)
+
+Replaying a recorded Phase-2 `baseline` window (`~50k` evictable tokens: `read_file` `32k`, `terminal` `18k`) turn-by-turn against `llama-server` with a measured decode curve (`22 t/s @ 20k → 19 t/s @ 130k`, trigger `40k/15k/20k`):
+
+| Policy | Waves | Wave Prefill | Total Prefill | Decode | Total Wall | Avg Depth |
+|---|---:|---:|---:|---:|---:|---:|
+| `none` (baseline) | `0` | `0 s` | `450 s` | `2096 s` | **`2546 s`** | `81.5k` |
+| `oldest` (current WS) | `1` | `149 s` | `579 s` | `2064 s` | `2643 s` (`+3.8%`) | `72.4k` |
+| `newest-first` | `1` | `134 s` | `564 s` | `2064 s` | `2628 s` (`+3.2%`) | `72.2k` |
+| `oldest, evict all` | `1` | `143 s` | `572 s` | `2063 s` | `2636 s` (`+3.5%`) | `71.5k` |
+| `rolling` (evict leaving tail) | `51` | `657 s` | `820 s` | `2004 s` | `2824 s` (`+10.9%`) | `58.0k` |
+
+- **Local hardware physics:** Decode speed on Qwen4 ROCm is nearly flat with depth (`27.0 t/s @ 7k → 24 t/s @ 77k`), so shrinking context saves only `~30–90s` over 94 turns. Because hybrid checkpoints lag the divergence point, every mid-history WS wave forces a cold re-prefill of `~120–150s` (`146–208s` at `192k`).
+- **Compaction-avoidance is the ONLY local payoff:** Hermes's native compaction takes `4–8 min` (`140–500s` summary decode + `~40s` cold re-prefill) at `128k` and `650–750s` at `192k`. In live run **R1** (`128k`, Hermes threshold `0.90`), WS cut compactions `3 → 1` (`2` waves, `~155s` = `2–3%` net mechanical advantage — far below `±35%` trajectory variance). In **R2** (`192k`), `2` waves (`146s`, `208s`) did not prevent compaction (`2` vs `2`) and were pure cost.
+- **Methodology lesson:** Do **not** run multi-hour `n=1–3` live local A/Bs to chase a `2–5%` effect against `±35%` trajectory noise; use Layer-1 timing replay as primary proof and Layer-2 live runs strictly as integration/non-inferiority guards.
+
+---
+
+## 7. Real-World Live Traffic Context (B3 — One Box, Mixed Sessions)
 
 To anchor controlled benchmarks against everyday usage, ToolRecall measured 7-day rolling billed traffic on one production box running mixed **Hermes + Claude Code** sessions over OpenRouter/DeepSeek with provider prompt caching active (`2026-11-26` → `12-03`, `5,378` requests):
 
@@ -225,25 +248,27 @@ To anchor controlled benchmarks against everyday usage, ToolRecall measured 7-da
 
 ---
 
-## 7. When Working Set Should Be Used (Opt-In Policy)
+## 8. When Working Set Should Be Used (Opt-In Policy)
 
-Based on the measured evidence across all four harnesses, **Working Set eviction should be opt-in (default OFF) for high-cache frontier providers (Gemini & Anthropic) — or opt-in globally** — and explicitly documented for the four regimes where it reliably pays off:
+Based on the measured evidence across all four harnesses and local `llama.cpp`, **Working Set is opt-in (default OFF) for high-cache frontier providers (`working_set_anthropic = false`, `working_set_gemini = false`)** and **not recommended on KV-cached `llama.cpp` unless compaction-aware**, while remaining ON by default for OpenAI/OpenRouter/DeepSeek/uncached endpoints:
 
-1. **Self-hosted / local / uncached endpoints** (`vLLM`, `Ollama`, `llama.cpp`, `1:1`–`4:1` gateways) where `rebuild_premium` is small or `$0` — **caveat for `llama.cpp` KV prefix caching:** when `llama.cpp` skips unchanged prefixes, a mid-history wave trades one-time re-prefill time against faster post-wave decode (`tok/s`), so validate with a local wall-clock replay first (`docs/EVAL_METHODOLOGY.md` §5).
-2. **Long unattended endurance & multi-module coding agents hitting `128k–200k+` ceilings or price cliffs** (Commit0 4-repo builds, OpenRouter/DeepSeek/GLM/Luna marathon sessions) where completed modules stay completed (`0` page-ins) and staying below native compaction or `>272k` 2× tiers dominates.
+1. **Uncached / low-discount API endpoints (`1:1`–`5:1`, e.g., OpenRouter Qwen3 `1:1`, GLM `5:1`, DeepSeek `3.6:1–10:1`)** where `rebuild_premium` is small or `$0`.
+2. **Long unattended endurance & multi-module coding agents hitting `128k–200k+` ceilings or price cliffs** (Commit0 4-repo builds, DeepSeek `128k` compaction avoidance `-80%`, `GPT-6-Luna` `>272k` `2×` price tier avoidance).
 3. **Heavy read-once ephemeral tool outputs** (`kubectl logs`, large test/build dumps, DOM snapshots, SQL results) where evicted payloads are rarely re-read.
 4. **Strict TPM rate-limited tiers** where shrinking active prompt size reduces `HTTP 429` stalls even when cached tokens are cheap in dollars.
 
 **Where NOT to use Working Set:**
 - **High-cache frontier APIs below compaction walls** (`agy` BYOK `gemini-4-hydrogen` at `95.8%–98.2%` implicit cache; Claude Code `ttl: "1h"` `20:1–40:1`).
+- **Local `llama.cpp` with KV prefix caching** where decode speed is flat with context and waves trigger `120–150s` cold re-prefills without guaranteeing compaction avoidance.
 - **Episodic memory / needle-in-haystack recall (`LongMemEval`)** where arbitrary past sessions must remain immediately recallable without `53%` page-in churn.
 - **Interactive CLIs/IDEs on short sessions (`< 60k`):** ToolRecall's primary value there is **MCP multiplexing (`--multiplexer-only`), lifecycle hooks (WAF/drift), and `$0` CI/eval replay**.
 
 ---
 
-## 8. Explicit Scope & Non-Claims
+## 9. Explicit Scope & Non-Claims
 
-- **No claim of cost reduction on Gemini or Anthropic `1h` cache:** Measured live runs show `+9.0%` to `+18.9%` input-only cost on `gemini-4-hydrogen` (`95.8%–98.2%` baseline cache hit) and `+8%` to `+26.3%` on Claude Code (`i20` / `60k` DeepSWE).
+- **No claim of cost reduction on Gemini or Anthropic `1h` cache:** Measured live runs show `+9.0%` to `+18.9%` input-only cost on `gemini-4-hydrogen` (`95.8%–98.2%` baseline cache hit) and `+8%` to `+26.3%` on Claude Code (`i20` / `60k` DeepSWE). Both are opt-in OFF by default (`working_set_gemini = false`, `working_set_anthropic = false`).
+- **No claim of wall-time speedup on KV-cached local `llama.cpp`:** Zero-variance 94-turn timing replay on Qwen4-35B-A3B ROCm showed `+3.2%` to `+10.9%` slower total time when waves do not prevent a native compaction (`+2–3%` mechanical advantage only when avoiding `4–8 min` compactions).
 - **No claim of ADK output-token (`-21%`) or wall-time (`-31%`) speedup:** Neither replicated in Batch 2 (`+1.3%` output, `8.44s → 7.88s` LLM wait); Hermes `n=3` also showed flat output (`+3.5%`) and wall time (`-0.5% ± 35.2%`).
 - **No claim of pass-rate improvement:** All pass counts (`59/60`, `19/24`, `32.7/40`, `2/5`) are exact-count non-inferiority guards; `evict_tool_inputs = true` caused stub imitation on Hermes DeepSWE and a `-2.33` pass drop on Claude `i40`, and remains OFF by default.
 - **No claim on short `< 60k` tasks:** At `60k/20k/25k`, short tasks emit `0` waves by design.

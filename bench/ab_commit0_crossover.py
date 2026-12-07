@@ -586,6 +586,21 @@ def apply_commit0_gold(
     _extract_tar_bytes(arch.stdout, workspace_dir)
 
 
+_PYTEST_SUMMARY_RE = re.compile(
+    r"\b\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed)\b.*\bin\s+\d",
+    re.IGNORECASE,
+)
+
+
+def _extract_pytest_summary(combined: str) -> str:
+    """Return the pytest summary line even when trailing stderr warnings follow it."""
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if _PYTEST_SUMMARY_RE.search(ln):
+            return ln
+    return lines[-1] if lines else ""
+
+
 def grade_commit0_repo(
     repo: str,
     workspace_dir: Path,
@@ -662,6 +677,7 @@ def grade_commit0_repo(
         else:
             raise ValueError(f"Unsupported Commit0 repo for grading: {repo!r}")
 
+        hung_files: list[str] = []
         try:
             proc = subprocess.run(
                 cmd,
@@ -674,20 +690,52 @@ def grade_commit0_repo(
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
             rc = proc.returncode
         except subprocess.TimeoutExpired:
+            # Per-file fallback: isolate hanging test files instead of scoring 0/N.
+            base_cmd = cmd[:-1]
+            ignored_names = {
+                Path(arg.split("=", 1)[1]).name
+                for arg in base_cmd
+                if arg.startswith("--ignore=")
+            }
+            test_files = sorted(
+                p for p in (grade_dir / "tests").rglob("test_*.py") if p.name not in ignored_names
+            )
+            p_tot = f_tot = e_tot = s_tot = 0
+            per_file_to = max(15, min(45, timeout // max(1, len(test_files))))
+            for tf in test_files:
+                rel_tf = str(tf.relative_to(grade_dir))
+                try:
+                    fp = subprocess.run(
+                        [*base_cmd, rel_tf],
+                        cwd=str(grade_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=per_file_to,
+                    )
+                    fsum = _extract_pytest_summary((fp.stdout or "") + "\n" + (fp.stderr or ""))
+                    p_tot += _pytest_count(fsum, "passed")
+                    f_tot += _pytest_count(fsum, "failed")
+                    e_tot += _pytest_count(fsum, "errors?")
+                    s_tot += _pytest_count(fsum, "skipped")
+                except subprocess.TimeoutExpired:
+                    hung_files.append(rel_tf)
+                    e_tot += 1
+            denom = max(1, expected_total, p_tot + f_tot + e_tot)
             return {
                 "repo": repo,
-                "passed": 0,
-                "failed": expected_total,
-                "errors": 1,
-                "skipped": 0,
-                "expected_total": expected_total,
-                "pass_pct": 0.0,
-                "collection_error": True,
+                "passed": p_tot,
+                "failed": max(f_tot, denom - p_tot - e_tot),
+                "errors": e_tot,
+                "skipped": s_tot,
+                "expected_total": denom,
+                "pass_pct": round(100.0 * p_tot / denom, 2),
+                "collection_error": p_tot == 0 and e_tot > 0,
                 "timed_out": True,
+                "hung_files": hung_files,
             }
 
-    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-    summary = lines[-1] if lines else ""
+    summary = _extract_pytest_summary(combined)
     passed = _pytest_count(summary, "passed")
     failed = _pytest_count(summary, "failed")
     errors = _pytest_count(summary, "errors?")
@@ -937,6 +985,9 @@ def prepare_commit0_arm_env(
         if local_llm:
             daemon_env["TOOLRECALL_FORWARD_EXTRA_HOSTS"] = local_llm
             daemon_env["TOOLRECALL_FORWARD_ONLY_HOSTS"] = local_llm
+            daemon_env["TOOLRECALL_FORWARD_TIMEOUT"] = os.environ.get(
+                "TOOLRECALL_FORWARD_TIMEOUT", "600"
+            )
         base_ab.assert_hermetic_isolation(common_env, port)
         base_ab.assert_hermetic_isolation(daemon_env, port)
         return {
@@ -1628,6 +1679,64 @@ def _rehome_hermes_policy_credentials(state_db: Path | str, new_home: Path | str
         con.close()
 
 
+def _stop_isolated_hermes_gateway(agent_home: Path | str, *, wait_s: float = 10.0) -> None:
+    """Terminate an auto-started Hermes gateway belonging to ``agent_home`` via ``gateway.lock``.
+
+    ``hermes gateway stop`` does not stop auto-started gateways, allowing timed-out turns to
+    keep running into subsequent milestones, during grading, or into the next arm.
+    """
+    import signal
+
+    home_path = Path(agent_home)
+    pids: set[int] = set()
+    for fname in ("gateway.lock", "gateway.pid"):
+        p = home_path / fname
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+            for tok in re.findall(r"\b\d+\b", raw):
+                pid = int(tok)
+                if pid > 1:
+                    pids.add(pid)
+        except OSError:
+            continue
+
+    home_bytes = str(home_path).encode("utf-8", errors="ignore")
+    verified: list[int] = []
+    for pid in pids:
+        proc_dir = Path("/proc") / str(pid)
+        if not proc_dir.is_dir():
+            continue
+        try:
+            cmd_b = (proc_dir / "cmdline").read_bytes()
+            env_b = (proc_dir / "environ").read_bytes()
+            if home_bytes in cmd_b or home_bytes in env_b:
+                verified.append(pid)
+        except OSError:
+            continue
+
+    for pid in verified:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + wait_s
+    while verified and time.monotonic() < deadline:
+        alive = [pid for pid in verified if (Path("/proc") / str(pid)).is_dir()]
+        if not alive:
+            return
+        time.sleep(0.25)
+
+    for pid in verified:
+        if (Path("/proc") / str(pid)).is_dir():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def _run_hermes_commit0_live(
     arm_ctx: Mapping[str, Any],
     milestones: Sequence[MilestoneSpec],
@@ -1735,6 +1844,7 @@ def _run_hermes_commit0_live(
                 elapsed = round(time.monotonic() - t_i0, 3)
                 if timed_out:
                     timeouts += 1
+                    _stop_isolated_hermes_gateway(arm_ctx["agent_home"])
                 per_milestone_wall_s.append(elapsed)
                 print(
                     f"[hermes:{arm}] milestone {global_idx + 1}/{len(milestones)} {ms.milestone_id} "
@@ -1752,6 +1862,7 @@ def _run_hermes_commit0_live(
                 )
             except Exception as exc:
                 logging.getLogger(__name__).debug("hermes gateway stop failed: %s", exc)
+            _stop_isolated_hermes_gateway(arm_ctx["agent_home"])
 
     usage = base_ab.parse_proxy_usage_csv(Path(arm_ctx["proxy_usage_csv"]))
     turn_series = extract_hermes_turn_series(Path(arm_ctx["proxy_usage_csv"]))

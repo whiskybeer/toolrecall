@@ -1447,7 +1447,9 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             )
         try:
             if is_loopback:
-                conn = http.client.HTTPConnection(host, timeout=_FORWARD_TIMEOUT)
+                conn = http.client.HTTPConnection(
+                    host, timeout=max(_FORWARD_TIMEOUT, _FORWARD_STREAM_TIMEOUT)
+                )
             else:
                 # Forwarding upstream is this module's job. No context argument = the
                 # stdlib default context: certificate and hostname verification ON.
