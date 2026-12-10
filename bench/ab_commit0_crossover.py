@@ -720,18 +720,48 @@ def grade_commit0_repo(
                     s_tot += _pytest_count(fsum, "skipped")
                 except subprocess.TimeoutExpired:
                     hung_files.append(rel_tf)
-                    e_tot += 1
+                    try:
+                        co = subprocess.run(
+                            [*base_cmd[:3], "--co", "-q", rel_tf],
+                            cwd=str(grade_dir),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        n_collected = sum(
+                            1 for ln in (co.stdout or "").splitlines() if "::" in ln
+                        )
+                    except subprocess.TimeoutExpired:
+                        n_collected = 0
+                    if n_collected > 0:
+                        f_tot += n_collected
+                    else:
+                        e_tot += 1
+            if not hung_files and not any((p_tot, f_tot, e_tot, s_tot)):
+                return {
+                    "repo": repo,
+                    "passed": 0,
+                    "failed": expected_total,
+                    "errors": 1,
+                    "skipped": 0,
+                    "expected_total": expected_total,
+                    "pass_pct": 0.0,
+                    "collection_error": True,
+                    "timed_out": True,
+                    "hung_files": hung_files,
+                }
             denom = max(1, expected_total, p_tot + f_tot + e_tot)
             return {
                 "repo": repo,
                 "passed": p_tot,
-                "failed": max(f_tot, denom - p_tot - e_tot),
+                "failed": f_tot,
                 "errors": e_tot,
                 "skipped": s_tot,
                 "expected_total": denom,
                 "pass_pct": round(100.0 * p_tot / denom, 2),
                 "collection_error": p_tot == 0 and e_tot > 0,
-                "timed_out": True,
+                "timed_out": bool(hung_files),
                 "hung_files": hung_files,
             }
 
@@ -1679,62 +1709,70 @@ def _rehome_hermes_policy_credentials(state_db: Path | str, new_home: Path | str
         con.close()
 
 
-def _stop_isolated_hermes_gateway(agent_home: Path | str, *, wait_s: float = 10.0) -> None:
-    """Terminate an auto-started Hermes gateway belonging to ``agent_home`` via ``gateway.lock``.
+def _hermes_gateway_pid(agent_home: Path | str) -> int | None:
+    """Return the verified PID of the auto-started Hermes gateway for ``agent_home``, or ``None``."""
+    home_path = Path(agent_home)
+    try:
+        info = json.loads((home_path / "gateway.lock").read_text(encoding="utf-8"))
+        pid = int(info.get("pid"))
+        if info.get("kind") != "hermes-gateway":
+            return None
+        if Path(str(info.get("hermes_home") or "")).resolve() != home_path.resolve():
+            return None
+        cmdline = (Path("/proc") / str(pid) / "cmdline").read_bytes().replace(b"\0", b" ")
+        return pid if b"gateway" in cmdline else None
+    except (OSError, ValueError, TypeError):
+        return None
 
-    ``hermes gateway stop`` does not stop auto-started gateways, allowing timed-out turns to
-    keep running into subsequent milestones, during grading, or into the next arm.
-    """
+
+def _hermes_pending_prompts(agent_home: Path | str) -> int:
+    """Count prompts received by the Hermes gateway but not yet answered (from ``agent.log``)."""
+    try:
+        text = (Path(agent_home) / "logs" / "agent.log").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return 0
+    return text.count("gateway.run: inbound message:") - text.count("gateway.run: response ready:")
+
+
+def _wait_hermes_idle(
+    agent_home: Path | str, timeout_s: float, *, poll_s: float = 5.0
+) -> tuple[bool, float]:
+    """Wait until no prompt is pending or the gateway is gone. Returns ``(idle, waited_s)``."""
+    t0 = time.monotonic()
+    while True:
+        if _hermes_gateway_pid(agent_home) is None or _hermes_pending_prompts(agent_home) <= 0:
+            return True, round(time.monotonic() - t0, 1)
+        if time.monotonic() - t0 >= timeout_s:
+            return False, round(time.monotonic() - t0, 1)
+        time.sleep(poll_s)
+
+
+def _stop_isolated_hermes_gateway(agent_home: Path | str, *, wait_s: float = 30.0) -> bool:
+    """SIGTERM the arm's verified Hermes gateway, SIGKILL after ``wait_s``. True if gone."""
     import signal
 
-    home_path = Path(agent_home)
-    pids: set[int] = set()
-    for fname in ("gateway.lock", "gateway.pid"):
-        p = home_path / fname
-        if not p.is_file():
-            continue
-        try:
-            raw = p.read_text(encoding="utf-8", errors="ignore").strip()
-            for tok in re.findall(r"\b\d+\b", raw):
-                pid = int(tok)
-                if pid > 1:
-                    pids.add(pid)
-        except OSError:
-            continue
-
-    home_bytes = str(home_path).encode("utf-8", errors="ignore")
-    verified: list[int] = []
-    for pid in pids:
-        proc_dir = Path("/proc") / str(pid)
-        if not proc_dir.is_dir():
-            continue
-        try:
-            cmd_b = (proc_dir / "cmdline").read_bytes()
-            env_b = (proc_dir / "environ").read_bytes()
-            if home_bytes in cmd_b or home_bytes in env_b:
-                verified.append(pid)
-        except OSError:
-            continue
-
-    for pid in verified:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+    pid = _hermes_gateway_pid(agent_home)
+    if pid is None:
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
 
     deadline = time.monotonic() + wait_s
-    while verified and time.monotonic() < deadline:
-        alive = [pid for pid in verified if (Path("/proc") / str(pid)).is_dir()]
-        if not alive:
-            return
-        time.sleep(0.25)
+    while time.monotonic() < deadline:
+        if not (Path("/proc") / str(pid)).exists():
+            return True
+        time.sleep(0.5)
 
-    for pid in verified:
-        if (Path("/proc") / str(pid)).is_dir():
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    time.sleep(1.0)
+    return not (Path("/proc") / str(pid)).exists()
 
 
 def _run_hermes_commit0_live(
@@ -1841,10 +1879,24 @@ def _run_hermes_commit0_live(
                     idx=global_idx,
                     task_id=ms.milestone_id,
                 )
+                _hh = Path(arm_ctx["agent_home"])
+                _grace = float(os.environ.get("TR_HERMES_IDLE_GRACE_S", "900"))
+                _idle, _waited = _wait_hermes_idle(_hh, _grace if timed_out else 0.0)
+                if not _idle:
+                    _stopped = _stop_isolated_hermes_gateway(_hh)
+                    print(
+                        f"[hermes:{arm}] turn still running {_waited:.0f}s after CLI timeout -> "
+                        f"gateway interrupted (stopped={_stopped})",
+                        flush=True,
+                    )
+                elif timed_out:
+                    print(
+                        f"[hermes:{arm}] CLI timed out; gateway finished the turn {_waited:.0f}s later",
+                        flush=True,
+                    )
                 elapsed = round(time.monotonic() - t_i0, 3)
                 if timed_out:
                     timeouts += 1
-                    _stop_isolated_hermes_gateway(arm_ctx["agent_home"])
                 per_milestone_wall_s.append(elapsed)
                 print(
                     f"[hermes:{arm}] milestone {global_idx + 1}/{len(milestones)} {ms.milestone_id} "
@@ -1852,6 +1904,18 @@ def _run_hermes_commit0_live(
                     flush=True,
                 )
         finally:
+            _hh = Path(arm_ctx["agent_home"])
+            _grace = float(os.environ.get("TR_HERMES_IDLE_GRACE_S", "900"))
+            _idle, _waited = _wait_hermes_idle(_hh, _grace)
+            _stopped = _stop_isolated_hermes_gateway(_hh)
+            print(
+                f"[hermes:{arm}] arm end: idle={_idle} after {_waited:.0f}s, gateway stopped={_stopped}",
+                flush=True,
+            )
+            if not _stopped:
+                raise RuntimeError(
+                    f"hermes gateway for {arm} still running; refusing to grade a moving target"
+                )
             try:
                 subprocess.run(
                     [hermes_bin, "gateway", "stop"],
@@ -1862,7 +1926,6 @@ def _run_hermes_commit0_live(
                 )
             except Exception as exc:
                 logging.getLogger(__name__).debug("hermes gateway stop failed: %s", exc)
-            _stop_isolated_hermes_gateway(arm_ctx["agent_home"])
 
     usage = base_ab.parse_proxy_usage_csv(Path(arm_ctx["proxy_usage_csv"]))
     turn_series = extract_hermes_turn_series(Path(arm_ctx["proxy_usage_csv"]))
