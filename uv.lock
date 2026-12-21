@@ -1704,7 +1704,7 @@ wheels = [
 
 [[package]]
 name = "toolrecall"
-version = "0.8.29"
+version = "0.8.30"
 source = { editable = "." }
 
 [package.optional-dependencies]

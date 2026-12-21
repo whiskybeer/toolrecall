@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [0.8.30] — 2026-12-21
+
+### Added
+- **Savings-fit audit command (`toolrecall fit`).** Reports whether ToolRecall pays off on your live proxy traffic, pricing cache-read and fresh-input regimes separately with list-price overlays. Tests: tests/test_cli_fit.py (8).
+- **Provider-scoped and live-observed `cache_ratio` for Working Set eviction.** Replaces the fixed `0.10` scalar default with explicit provider-scoped resolution (`deepinfra`/`deepseek`: `0.03`, `anthropic_5m`/`anthropic_1h`: `0.10`, `openai`/`google_gemini`/`xai`: `0.25`, `default_openai_compat`: `0.10`), config/env overrides (`provider_cache_ratios`, `TOOLRECALL_WORKING_SET_CACHE_RATIO`), and a pure-stdlib 3x3 ridge-regression learner (`observed:<provider>:<model>`) fed by OpenRouter `usage.cost` once >= 8 varied turns fit cleanly. Every decision logs `cache_ratio` and `cache_ratio_scope`. Tests: tests/test_working_set_cache_ratio.py (4).
+- **Opt-in per-session ON/OFF Working Set switchback.** Setting `TOOLRECALL_WORKING_SET_SWITCHBACK_SALT` (or `switchback_salt` in `working_set.json`) deterministically splits sessions 50/50 and logs `ws_switchback=on|off` (default `""` / disabled); analyze with `bench/stats_ab.py --switchback`. Tests: tests/test_working_set_switchback.py (4).
+- **Shared path-provenance classifier (`toolrecall/provenance.py`) and stub-funnel telemetry.** Unifies provenance lists across shim, tracker, and telemetry, and records why repeat reads were served in full. Tests: tests/test_provenance_parity.py (4), tests/test_provenance_source_and_telemetry.py (5), tests/test_stub_funnel.py (11).
+- **Scoped proxy override for Claude Remote Control (`toolrecall doctor`).** Keeps Remote Control working alongside forward-proxy routing. Tests: tests/test_doctor_proxy_scope.py (8).
+- **Fork-checkpoint A/B harness, `$0` local-execution suite, and verified Dec 2026 summary bundles.** Adds `bench/ab_fork_checkpoint.py` (`--provider` pin, `--preflight-only` real editable build, eviction-wave tracking), `bench/bench_local_execution.py` (fan-out + MCP pooling), `bench/stats_ab.py`, and `bench/verify_benchmark_bundle.py`. Tests: tests/test_ab_fork_checkpoint.py (7), tests/test_bench_stats_ab.py (2), tests/test_bench_local_execution.py (1), tests/test_replay_working_set_db.py (4).
+
+### Fixed
+- **`toolrecall stop --help` and `toolrecall setup --help` no longer execute side effects.** Both now print usage and return cleanly when `-h` or `--help` is passed. Tests: tests/test_cli_help_guards.py (2).
+- **Proxy `api_cache` isolation, redaction, and mutating-method safety.** Hardens credential scoping, redacts sensitive headers before storage, and restricts caching to non-mutating requests. Tests: tests/test_proxy_security_hardening.py (7).
+- **Working Set snapshot archiving, post-edit clean re-reads, and wave cooldown.** Archives evicted file snapshots, treats `latest_read > latest_write` as clean again, and enforces per-session cooldowns. Tests: tests/test_working_set_lossless_and_guards.py (5).
+- **Counter, tracker, and telemetry tier labeling.** Separates `(local I/O)` execution-layer hits from wire-verified LLM savings across `status`, `agent`, `dedup-stats`, and `stats` JSON, and resolves `access_log` prune deadlocks and counter inflation. Tests: tests/test_counter_and_tracker_integrity.py (8).
+
+### Changed
+- **A per-test cache-DB init is ~2× cheaper on a loaded machine, and `load_config()` ~30× cheaper per call** (`_db._init`, `config._parse_toml_cached`). The suite pins a fresh `TOOLRECALL_CACHE_DB` per test and `tests/conftest.py` calls `_init()` eagerly, so the full schema script plus ~20 `PRAGMA table_info`/`ALTER TABLE` migration checks ran ~2,800 times per gate, each one committing with SQLite's default durability. On a loaded machine that made per-test setup 109–134 ms; on an idle box it is ~31 ms, which is where the statements themselves land.
+  - `_init` lowers `synchronous` while the schema script and the migration ladder are written and restores it in `finally`. That state is *derived*: a crash part-way leaves a fresh, re-initialisable database, so the per-commit fsync bought nothing — and the fsync, not the statements, is what a loaded machine turns into 100 ms. The restoration also runs when the script raises, which is pinned by a test, because a durability setting left off would be a production bug rather than a test annoyance.
+  - `load_config()` re-parsed the package `config.toml` plus the user config on every call, and `_db()` calls it whenever `TOOLRECALL_CACHE_DB` changes — once or twice per test. The parse is now memoised on `(mtime_ns, size, inode)` and handed out as a deep copy, since `_deep_merge` and `_expand_paths` mutate in place; env overrides, the merge and the unknown-key warning still run per load, and a malformed file still fails open loudly. Cold load 16.6 ms → 0.54 ms repeat.
+  - Measured on a 200-test fixture probe with the old code restored from git `HEAD`: per-test setup 130/134 ms → 78/71 ms at load 5–6. On an idle box both arms sit at ~31 ms — what this removes is the wait, not the work, so an idle gate gets the `load_config` saving only.
+  - **Rejected deliberately:** a `PRAGMA user_version` "already initialised, skip the ladder" fast path. It takes a repeat init from 27 ms to 0.2 ms and is unsound — the ladder is what heals a database whose tables were replaced or last written by an older build, and a stamp cannot tell that apart from a database that is still current. It broke `test_gc_counter_wipe` (a legacy bank table re-created inside an initialised DB stopped gaining its column); that behaviour is now pinned in `tests/test_db_init_durability.py`.
+  - Remaining lever, not taken here: creating 44 schema objects per test. A session-scoped template DB seeded into an absent file measured ~5 ms/test on the probe, but it needs a conftest seeding contract and its prototype still failed 2 of 25 real DB tests, so it wants its own change.
+  - Tests: tests/test_db_init_durability.py (4), tests/test_config_toml_cache.py (5).
+
 ## [0.8.29] — 2026-12-01
 
 ### Added
