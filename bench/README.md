@@ -67,7 +67,7 @@ cd ~/toolrecall && /tmp/bench-env/bin/python3 bench/analyze.py
 
 ## Output
 
-All results go to `~/.toolrecall/benchmark.db` (SQLite), isolated from the live daemon's cache.
+All results go to `~/.toolrecall/benchmark.db` (SQLite), isolated from the live daemon's cache. Note that summary markdown files in `bench/results/` (such as `HERMES_DJANGO_SUMMARY.md`) may reference raw `.json`/`.csv` run logs that are kept outside git.
 
 After running, `analyze.py` generates:
 - `fig1_context_growth.png` — context tokens per turn (all arms)
