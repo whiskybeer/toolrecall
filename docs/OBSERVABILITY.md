@@ -43,7 +43,16 @@ gives nothing to measure. `toolrecall status --week` / `--month` / `--total` wid
 works, and `p` cycles it in `top`). `toolrecall status --details` adds the
 per-cache and per-agent counters. `toolrecall stats` returns everything as
 JSON, including `context_flow`, `shim_timeouts`, `prefix_busts`,
-`non_replayable` and the chars/4 estimates the summary leaves out.
+`non_replayable` and the chars/4 estimates the summary leaves out. Across
+`status`, `top`, `lane_savings`, and `trend`, savings are broken out per
+mechanism (Working Set eviction, proxy inline dedup, agent-provenance read
+stubs, and API cache replays) using unified `provenance.classify()` exclusions
+(`/.claude/`, `/.codex/`, `/.cursor/`, `/.gemini/`, `/tr-arms/`) and
+`access_log.source` filtering (excluding `shim` rows from agent-context reporting).
+To avoid conflating local disk/subprocess I/O with model prompt savings, `toolrecall status`
+labels read hit-ratios `(local I/O)`, `toolrecall agent` / `stats --by-agent` label
+`io_tokens_saved` vs `agent_read_est`, `toolrecall dedup-stats` labels `LLM tok (est.)`, and
+`toolrecall stats` JSON exposes per-category `savings_scope` and a top-level `metric_tiers` legend.
 
 Counters are cumulative since install. `toolrecall reset-stats` starts a new
 window; the old counts move into banked lifetime totals instead of being
@@ -104,7 +113,7 @@ file_ttls = { "~/.hermes/webui/sessions/*" = 0 }
 
 ### Notes
 
-- **Data source / retention:** computed at query time from the `access_log` rolling window (`access_log_keep`, default 50k rows) plus `access_log_banked`, the per-day/per-path rollup that dropped rows are moved into rather than deleted. Nothing scheduled, no extra state. Days older than the live window are still counted from the rollup; only days older than that are out of reach — and the `coverage` block says so.
+- **Data source / retention:** computed at query time from the `access_log` rolling window (`access_log_keep`, default 50k rows) plus `access_log_banked`, the per-day/per-path rollup that dropped rows are moved into rather than deleted. Non-`CONTEXT` paths (`provenance.classify()`) and `source="shim"` rows are excluded when computing agent-context read and stub metrics. Nothing scheduled, no extra state. Days older than the live window are still counted from the rollup; only days older than that are out of reach — and the `coverage` block says so.
 - **Read-only, daemon-free:** the CLI opens the cache DB read-only (WAL-safe); it neither needs nor touches the running daemon.
 - **`--json`** for scripting/observers: `{"trend": [...], "miss_classes": [...], "coverage": {...}}`.
 - **`--days N`** limits the daily table to the most recent N days (default 7).

@@ -53,7 +53,10 @@ provider just never bills for the copies after the first.
 - Scope: POST bodies ending in `/chat/completions` (OpenAI format) or `/messages` (Anthropic format), any allowlisted host — OpenRouter's `/api/v1/...` included. Bodies that aren't JSON, have no `messages` list, or contain no stubbable duplicate pass through unchanged.
 - Each stub event is logged: `DEDUP: stubbed N duplicate block(s), saved ~X chars`.
 - **Per-tool attribution:** Run `toolrecall dedup-stats` to view which tools'
-  outputs are being stubbed and the breakdown of saved tokens per tool. See
+  outputs are being stubbed and the breakdown of saved tokens per tool (Anthropic
+  `tool_use` / `tool_result` blocks are attributed to their matching tool name via
+  `tool_use_id`, not bucketed under `user`, and `api_cache` HIT replays do not
+  double-count `dedup_stats`). See
   [CLI Reference](CLI.md#toolrecall-dedup-stats).
 
 ## Knobs

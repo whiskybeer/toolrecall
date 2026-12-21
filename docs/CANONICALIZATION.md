@@ -10,11 +10,14 @@
 
 ## What it is
 
-The forward proxy's `api_cache` keys are the SHA-256 of the **entire request body**.
-That guarantee — only byte-identical requests share a cache entry — is the safest
-possible design, but agent harnesses make byte-identical requests nearly impossible:
-every session injects volatile fields (run UUIDs, timestamps, environment snapshots)
-that are irrelevant to the model's answer but unique per session.
+The forward proxy's `api_cache` keys are bound by caller credential scope (`SHA-256`
+digest of auth headers and `?key=` query credentials) plus the SHA-256 of the
+request metadata and **entire request body** so different credentials never share
+cached responses. Within the same credential scope, that byte-identical guarantee is
+the safest possible design, but agent harnesses make byte-identical requests nearly
+impossible: every session injects volatile fields (run UUIDs, timestamps,
+environment snapshots) that are irrelevant to the model's answer but unique per
+session.
 
 Canonicalization computes the cache key over a **normalized copy** of the body instead.
 Volatile fields are replaced with fixed placeholders before hashing, so two requests
@@ -144,8 +147,9 @@ same prompt from another checkout dir → 0 hits; source edit visible in `git st
 output containing it; other model → 0 hits; Pass@1 6/6 fresh vs 8/8 replay arm.
 An audit of all 79 replayed calls across every experiment found only intended
 differences (test durations), 0 false matches. Known collision risks (different
-accounts share entries because `metadata` is dropped; timing-sensitive work;
-semantic UUIDs/timestamps) and details: [RESULTS.md](../bench/claude_code_replay/RESULTS.md).
+credentials no longer share entries because `api_cache` keys include a one-way
+SHA-256 auth digest; remaining risks are timing-sensitive work and semantic
+UUIDs/timestamps) and details: [RESULTS.md](../bench/claude_code_replay/RESULTS.md).
 
 Same caveat as every profile: replay serves the **earlier answer** — use it for
 CI re-runs and regression runs, never for evals that sample the model.

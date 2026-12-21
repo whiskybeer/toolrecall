@@ -98,13 +98,13 @@ The MCP bridge calls `context_get_hint` after every tool call (except context to
   - /tmp/cache.py
 ```
 
-The hint only appears when there's data to report — empty dirty/clean lists produce no hint. The hint is best-effort: if the daemon isn't running, the MCP bridge silently skips it.
+The hint only appears when there's data to report — empty dirty/clean lists produce no hint. Hint paths are sanitized (control characters stripped), sensitive paths are excluded, and each list is capped (`20` paths max, showing an overflow count). The hint is best-effort: if the daemon isn't running, the MCP bridge silently skips it.
 
 The daemon also includes `_agent_hint` in the `context_get_dirty` response directly, so agents that call `context_get_dirty` explicitly get the same guidance.
 
 ### ctx_dropped_tokens — Measuring Context Savings
 
-The Context Tracker estimates how many tokens the agent saved by dropping clean files. Every time `get_dirty()` or `get_hint()` returns a list of clean files, their size is estimated (file bytes / 4) and accumulated in `ctx_dropped_tokens`.
+The Context Tracker estimates how many tokens the agent saved by dropping clean files. Every time `get_dirty()` or `get_hint()` returns a list of clean files, their size is estimated (file bytes / 4) and accumulated in `ctx_dropped_tokens` (while `dirty` stays checkpoint-scoped, `clean` and `ctx_dropped_tokens` exclude both files edited since their last read with `write_seq > read_seq` and `externally_modified` files).
 
 Additionally, on `set_checkpoint()`, files that were read since the last checkpoint but never dirtied are automatically accumulated — capturing context savings from files the agent read without modifying.
 
@@ -156,7 +156,7 @@ Only reads tagged `source="agent_tool"` count toward either context metric. The 
 | Shim reads of library/infra trees (`site-packages`, `/.hermes/`, `/.toolrecall/`, sessions) | `shim` | ❌ No | Gateway/config/cache files — never in any LLM context |
 | Untagged / internal daemon reads | *(none)* | ❌ No | Healthchecks, TUI, cron scripts |
 
-The gate lives in `daemon.py::_handle_read` (only `agent_tool` calls `mark_read`) and in `cache.py` (`context_tokens` counted only on `agent_tool` hits). Restore-path defense: persisted tracker snapshots are re-filtered through the ignore prefixes, so pre-gate poison cannot resurrect across restarts (85f3dc2).
+The gate lives in `daemon.py::_handle_read` (only `agent_tool` calls `mark_read`) and in `cache.py` (`context_tokens` counted only on `agent_tool` hits), and `access_log` records the caller's `source` column (`agent_tool` vs `shim`). Harness metadata directories (`/.claude/`, `/.codex/`, `/.cursor/`, `/.gemini/`, `/tr-arms/`) are classified as non-context by `toolrecall/provenance.py`. Restore-path defense: persisted tracker snapshots are re-filtered through the ignore prefixes, so pre-gate poison cannot resurrect across restarts (85f3dc2).
 
 **Known boundary case:** a gateway process that carries `HERMES_*` env tags its own reads `agent_tool` — but its config/cache reads under `~/.hermes/` are excluded by the library-path gate in `shim.py::_tag_source_for` (`/.hermes/` is a library marker), so they stay out of both context metrics. Gateway self-reads of files *outside* `~/.hermes/` (rare) would count; that is the honest boundary of the current design.
 

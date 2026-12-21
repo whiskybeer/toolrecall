@@ -6,12 +6,49 @@ the method, the per-run data and the caveats behind them.
 
 | Part | Workload | Agents | Status |
 |---|---|---|---|
+| [0](#preview-savings-on-your-own-statedb-0-offline-replay) | `$0` offline counterfactual replay on your own `~/.hermes/state.db` | Hermes | runnable |
 | [1](#part-1--three-arm-context-efficiency-benchmark) | Three-arm controlled benchmark: context growth, endurance, cache layer, billed cost | Hermes | measured |
 | [2](#part-2--real-agent-debug-loop-early-n1) | Edit-heavy debug loop | Hermes | early, n=1 |
 | [3](#part-3--swe-bench-lite-sprints-hermes-antigravity-claude-code) | SWE-bench Lite continuous sprints, Working Set + spill | Hermes, Antigravity, Claude Code | measured |
 | [4](#part-4--commit0-long-horizon-crossover-tinydb--simpy) | Commit0 long-horizon crossover | Hermes, Claude Code | measured |
 | [5](#part-5--factorial-protocol-all-context-levers-together) | Factorial protocol for all levers together | — | protocol |
 | [6](#part-6--pre-registered-ab-plan-exploration-isolation--write-time-spill) | A/B plan: exploration isolation, write-time spill | — | pre-registered plan |
+
+---
+
+## Preview Savings on Your Own `state.db` ($0 Offline Replay)
+
+Before enabling ToolRecall or spending any API budget, you can replay your existing local Hermes transcripts read-only (`?mode=ro`) to see what Working Set eviction would have saved across OpenRouter (`w=1.00`), Anthropic 5m (`w=1.25`), and Anthropic 1h (`w=2.00`) cache-write regimes:
+
+```bash
+PYTHONPATH="$PWD" python3 bench/replay_working_set_db.py \
+  --state-db ~/.hermes/state.db \
+  --top-sessions 15 \
+  --min-gap 6 \
+  --strategies baseline,working_set_files_only,working_set_extended
+```
+
+- Reads only `active = 1` messages from `~/.hermes/state.db` (`?mode=ro`) — never modifies your database.
+- Accounts for exact prefix-cache invalidation (`cache_write` tokens rewritten on each eviction wave) and reports net billing-weighted input tokens `r * cache_read + w * cache_write` (`r = 0.10`) alongside `lossless_recovery_failures`.
+- Once ToolRecall is running, use [`toolrecall fit`](CLI.md#toolrecall-fit) to measure realized vs. potential savings on your live proxy logs.
+
+### Latest Verified Bundles (Dec 2026)
+
+- **Paired Fork-Checkpoint A/B — `DeepInfra`-Pinned (`n=20`, `max_turns=120`, `deepseek/deepseek-v4.1-flash-1214`, `$2.5249` total spend):**
+  [SUMMARY.md](../bench/results/2026-12-19-fork-ws-sig/SUMMARY.md) · [manifest.json](../bench/results/2026-12-19-fork-ws-sig/manifest.json) · [preregistration.md](../bench/results/2026-12-19-fork-ws-sig/preregistration.md).
+  Result: **`3,565/3,565` rows `DeepInfra`**, `cost_usd` median **`+3.6%`** (`95% CI [−6.7%, +17.7%]`, Wilcoxon `p=0.2774`), `prompt_tokens` median `−0.0%` (`95% CI [−9.5%, +7.8%]`, `p=0.9854`), `peak_prompt` median `−6.1%` (`95% CI [−10.9%, +0.7%]`, `p=0.08255`), `fresh`/`cache_write` `+7.8%` (`p=0.1893`), total arm spend `$1.1607` vs `$1.1020` (`+5.3%`), solve rate `5.0%` (`1/20`, timeouts `14`) vs `10.0%` (`2/20`, timeouts `11`; impacted by cached-venv build errors), `7` waves / `112` msgs / `213k` saved, `reopen_rate=0.00% (0/112)`, `stub_imitation_count=0`, `cache_bust_tokens=0`. On `33:1` write:read prefix caching (`DeepInfra`), single-wave eviction buys headroom rather than cost savings, motivating provider-scoped `cache_ratio` gating.
+- **Paired Fork-Checkpoint Long-Session (`n=10`, `max_turns=120`, `deepseek/deepseek-v4.1-flash-1214`, `$2.4831` total spend, unpinned):**
+  [SUMMARY.md](../bench/results/2026-12-18-fork-ws-long/SUMMARY.md) · [manifest.json](../bench/results/2026-12-18-fork-ws-long/manifest.json) · [preregistration.md](../bench/results/2026-12-18-fork-ws-long/preregistration.md).
+  Result: **26 eviction waves / 273 msgs evicted / `909k` saved**, `reopen_rate=0.00% (0/273)`, `stub_imitation_count=0`, `cache_bust_tokens=0`; `prompt_tokens` median `−15.5%` (`p=0.625`), `peak_prompt` `−12.5%` (`p=0.375`), `cost_usd` `+8.7%` (`p=0.2754` — **confounded** by a 6× mid-run OpenRouter provider-routing rate shift from `$0.002–$0.003` to `$0.014–$0.018/Mtok`).
+- **Paired Fork-Checkpoint A/B — Working Set Isolated (`n=18`, DeepSWE, `deepseek/deepseek-v4.1-flash-1214`, `$2.2735` total spend):**
+  [SUMMARY.md](../bench/results/2026-12-18-fork-ws-full/SUMMARY.md) · [manifest.json](../bench/results/2026-12-18-fork-ws-full/manifest.json) · [preregistration.md](../bench/results/2026-12-18-fork-ws-full/preregistration.md).
+  Result: median `cost_usd` `−1.0%` (`95% CI [−12.4%, +9.1%]`, Wilcoxon `p=0.3692`), median `prompt_tokens` `−3.6%` (`p=0.0737`), median `peak_prompt` `−5.8%` (`p=0.0385`), total arm spend `$0.9298` vs `$1.0044` (`−7.4%`), `stub_imitation_count=0`, `reopen_rate=0.00%` (only 6 eviction waves fired across 18 `armB` tasks under `max_turns=50`).
+- **Paired Fork-Checkpoint Pilot (`n=6`, `$0.6516` total spend):**
+  [SUMMARY.md](../bench/results/2026-12-18-fork-ws-pilot/SUMMARY.md) — median `cost_usd` `−27.8%` (`p=0.1562`), `prompt_tokens` `−35.0%`, `stub_imitation_count=0`.
+- **`$0` Local Execution Layer (strictly separate from LLM tokens):**
+  [LOCAL_EXECUTION_SUMMARY.md](../bench/results/2026-12-17-local-exec/LOCAL_EXECUTION_SUMMARY.md) — slow-tool fan-out (`K=8`: `24 -> 3` live calls, `87.5%` hit rate, `p50 181.0 -> 8.2 ms`) and MCP multiplexer pooling (`N=12`: `24 -> 2` procs, `488.1 -> 56.2 MB` VmRSS, `120 -> 25` FDs, `10214.4 -> 1348.7 ms`).
+
+---
 
 
 ## Part 1 — Three-Arm Context-Efficiency Benchmark
@@ -84,9 +121,9 @@ Both naive and prefix exhaust at ~17-19 turns (128K context limit). ToolRecall s
 ### Cross-Domain & Django Endurance (published suite)
 
 The eight-domain non-coding suite and the endurance runs are published on
-[toolrecall.dev/benchmark.html](https://toolrecall.dev/benchmark.html). The Django runs ship with
-their raw data in this repo (`bench/results/HERMES_DJANGO_SUMMARY.md`); the public-trajectory
-suite does not.
+[toolrecall.dev/benchmark.html](https://toolrecall.dev/benchmark.html). `bench/results/HERMES_DJANGO_SUMMARY.md`
+ships the aggregated Django summary tables in this repo, while the raw `.json`/`.csv` run
+artifacts referenced there and the public-trajectory raw data are not committed in this repository.
 
 **Django 5.1.4 — 20 sequential bug fixes in one continuous session** (Hermes, `deepseek-v4.1-flash-1017`,
 `temperature=0`, 0 prefix-cache busts, 3 seeds, `offset`/`limit` vs `--full-reads`):

@@ -108,6 +108,14 @@ claude
 # Disable per request via X-ToolRecall-No-Working-Set: 1.
 ```
 
+Keep that export **per-shell**: an `ANTHROPIC_BASE_URL` override in
+`~/.claude/settings.json` is *global* and silently disables `claude remote-control`,
+which refuses any base URL other than `api.anthropic.com` and exits at once. For
+Remote Control, pass `--settings` **after** the verb — `toolrecall hook claude
+rc-settings --out <file>` writes the overlay — and keep hooks/MCP, because
+`--settings` merges rather than replaces. Sessions spawned that way use the
+official endpoint, so they are not cache-replayed; the bridge is Anthropic-mediated.
+
 - **TTL-aware triggers (`30k` for 5m vs `60k` for `ttl: "1h"`):**
   - Standard Anthropic `5m` TTL uses `trigger=30,000`, `target=10,000`, `min_batch=15,000`.
   - When `ttl: "1h"` blocks are detected (Claude Code's prompt-cache mode), opted-in defaults

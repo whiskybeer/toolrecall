@@ -17,17 +17,18 @@ pipx install toolrecall && toolrecall setup
 
 ## Is it for you?
 
-What it does depends on how your agent manages its context:
+ToolRecall has **two separate layers** — don't conflate them:
 
-| Your agent | What ToolRecall does | Typical result |
+- **LLM token & cost layer (Forward Proxy `:8569` + read stubs):** Cuts what reaches the model via Working Set eviction, input dedup, read stubs/diffs, and API response replay.
+- **Local execution layer (Daemon + Shim + MCP Multiplexer):** Speeds up slow/rate-limited tools, pools MCP servers across agents, and enables deterministic fork-tree replay (`toolrecall replay`). **Local caching alone does not cut LLM tokens.**
+
+| Your agent | Best fit | Typical payoff |
 |---|---|---|
-| **Runs its own message loop** — Hermes, Google ADK (via LiteLLM), LangChain / LangGraph, Aider, custom Python loops | Working Set eviction, Context Tracker, input dedup, file and terminal cache | −31 % billed on a 450-turn bugfix workload; −44.5 % on 4 long DeepSWE tasks (n=1) |
-| **Keeps its own state** — Claude Code, Cursor, Codex CLI, OpenCode, Cline, Antigravity — used interactively | Shared MCP server pool, security gate, hooks and auditors; opt-in context headroom on marathon sessions | ~0 % tokens on short sessions — the value is not token savings |
-| **Runs the same task again** — CI, evals, headless `claude -p` | Forward proxy replays identical LLM calls | identical rerun $0; −72 % cumulative after 4 runs |
+| **Own message loop** — Hermes, ADK, LangChain, Aider, custom Python | **LLM layer** | −24.6 % ADK DeepSWE (`n=3`); −31 % scripted 450-turn bugfix; ~neutral (`+3.6 %`) on `DeepInfra`-pinned `n=20` |
+| **Stateful IDE / CLI** — Claude Code, Cursor, Codex, OpenCode, Cline | **Local layer** | Shared MCP pool, slow-tool cache, policy gate (~0 % tokens on short sessions) |
+| **Repeated runs** — CI, evals, fan-out, headless `claude -p` | **Both** | Identical LLM rerun **$0** (−72 % over 4 runs); skips slow tool/MCP re-runs |
 
-Not sure? Run `toolrecall doctor claude`. Every number, with its workload and
-sample size: [Results](https://github.com/whiskybeer/toolrecall/blob/main/docs/RESULTS.md). Per-agent details:
-[Agent Compatibility](https://github.com/whiskybeer/toolrecall/blob/main/docs/AGENT_COMPATIBILITY.md).
+Not sure? Run `toolrecall doctor claude` or `toolrecall fit`. Details: [Results](https://github.com/whiskybeer/toolrecall/blob/main/docs/RESULTS.md) · [Agent Compatibility](https://github.com/whiskybeer/toolrecall/blob/main/docs/AGENT_COMPATIBILITY.md).
 
 ## Quickstart
 
@@ -54,8 +55,7 @@ OpenAI/OpenRouter sessions get Working Set eviction automatically.
 
 → [MCP Multiplexer](https://github.com/whiskybeer/toolrecall/blob/main/docs/MCP_MULTIPLEXER.md)
 
-**3. Python shim — Python agents with their own venv.** Caches file reads
-transparently, opt-in:
+**3. Python shim — Python agents with their own venv.** Caches repeated reads locally (I/O) and, for agent-tool reads, can emit unchanged-file stubs to keep repeat reads out of the model prompt (opt-in):
 
 ```bash
 toolrecall shim --install --venv ~/path/to/agent/venv
@@ -73,42 +73,30 @@ allowed_paths = ["~/projects"]   # default-deny: an empty list reads nothing
 
 ## Features
 
-| Feature | What it does | Default | Docs |
+| Area | What it does | Default | Docs |
 |---|---|---|---|
-| **Forward proxy & replay** | Caches LLM responses by request; an identical request is answered without calling the provider | on (`:8569`) | [Forward Proxy](https://github.com/whiskybeer/toolrecall/blob/main/docs/FORWARD_PROXY.md) |
-| **Working Set eviction** | Replaces old finished tool output in long sessions with pointers to archived copies | on for OpenAI/OpenRouter, opt-in for Anthropic | [Working Set](https://github.com/whiskybeer/toolrecall/blob/main/docs/WORKING_SET.md) |
-| **Input dedup** | Sends repeated blocks once; later copies become a short reference | opt-in | [Input Dedup](https://github.com/whiskybeer/toolrecall/blob/main/docs/DEDUP.md) |
-| **Context Tracker** | Tells stateless agents which files they only read and can drop from context | MCP tools | [Context Tracker](https://github.com/whiskybeer/toolrecall/blob/main/docs/CONTEXT_TRACKER.md) |
-| **Recall tier & spill** | Moves large or one-shot output out of context, restorable on demand | opt-in | [Recall](https://github.com/whiskybeer/toolrecall/blob/main/docs/RECALL_TIER.md) · [Spill](https://github.com/whiskybeer/toolrecall/blob/main/docs/SPILL_OUTPUT.md) |
-| **File, terminal & MCP cache** | Serves repeated reads, allowlisted commands and MCP results from cache | on | [How It Works](https://github.com/whiskybeer/toolrecall/blob/main/docs/HOW_IT_WORKS.md) |
-| **MCP multiplexer** | One shared pool of MCP servers for all agents and sessions | configure servers | [MCP Multiplexer](https://github.com/whiskybeer/toolrecall/blob/main/docs/MCP_MULTIPLEXER.md) |
-| **Security gate** | Path allowlist, terminal policy, sensitive-file blocklist, injection checks | on, default-deny | [Security](https://github.com/whiskybeer/toolrecall/blob/main/SECURITY.md) |
-| **Egress guard** | Blocks or redacts API keys and private keys in outgoing prompts and MCP calls | opt-in | [Egress Guard](https://github.com/whiskybeer/toolrecall/blob/main/docs/EGRESS_GUARD.md) |
-| **Replay mode & fork tree** | Records sessions and replays them deterministically in CI; branches share a prefix | CLI | [Replay Mode](https://github.com/whiskybeer/toolrecall/blob/main/docs/REPLAY_MODE.md) |
-| **Shared cache & attribution** | One cache for all local agents, statistics per agent | on | [Agent Tracking](https://github.com/whiskybeer/toolrecall/blob/main/docs/AGENT_TRACKING.md) |
-| **Network daemon** | One warm cache for a team over TCP with HMAC auth and TLS | opt-in | [Network Daemon](https://github.com/whiskybeer/toolrecall/blob/main/docs/NETWORK_DAEMON.md) |
-| **Knowledge DB** | Full-text search over skills, memories and docs (`docs_search`) | on | [Knowledge DB](https://github.com/whiskybeer/toolrecall/blob/main/docs/KNOWLEDGE_DB.md) |
-| **Failure ledger** | Records recurring tool failures and their fixes across agents | on | [Failure Ledger](https://github.com/whiskybeer/toolrecall/blob/main/docs/FAILURE_LEDGER.md) |
-| **Agent hooks** | Claude Code and Antigravity hooks: output compaction, auditors, WAF | opt-in | [Claude Code](https://github.com/whiskybeer/toolrecall/blob/main/docs/CLAUDE_CODE_INTEGRATIONS.md) · [Compaction](https://github.com/whiskybeer/toolrecall/blob/main/docs/COMPACTION_AND_ISOLATION.md) |
-| **Framework adapters** | ADK, LangChain, LangGraph, Langfuse, LiteLLM, GEPA, OpenEvolve, herdr, Odysseus, Warp | import | [Adapters](https://github.com/whiskybeer/toolrecall/blob/main/toolrecall/adapters/README.md) |
-| **Observability** | Health check, hit rates, daily trend, live dashboard, replay-miss tracing | CLI | [Observability](https://github.com/whiskybeer/toolrecall/blob/main/docs/OBSERVABILITY.md) |
+| **Proxy & replay** | *LLM layer:* Caches LLM responses per credential scope (`$0` identical reruns) | on (`:8569`) | [Forward Proxy](https://github.com/whiskybeer/toolrecall/blob/main/docs/FORWARD_PROXY.md) |
+| **Context trimming** | *LLM layer:* Working Set eviction, input dedup, Context Tracker, recall/spill | WS on (OpenAI/OR) | [Working Set](https://github.com/whiskybeer/toolrecall/blob/main/docs/WORKING_SET.md) · [Dedup](https://github.com/whiskybeer/toolrecall/blob/main/docs/DEDUP.md) |
+| **Tool & MCP cache** | *Local layer:* Caches file reads, allowlisted commands, and MCP results (not LLM tokens) | on | [How It Works](https://github.com/whiskybeer/toolrecall/blob/main/docs/HOW_IT_WORKS.md) |
+| **MCP multiplexer** | *Local layer:* One shared MCP server pool across agents and sessions | configure | [MCP Multiplexer](https://github.com/whiskybeer/toolrecall/blob/main/docs/MCP_MULTIPLEXER.md) |
+| **Replay & fork tree** | *Local layer:* Records and deterministically replays tool calls in CI/evals | CLI | [Replay Mode](https://github.com/whiskybeer/toolrecall/blob/main/docs/REPLAY_MODE.md) |
+| **Security & egress** | Path allowlist, terminal policy, injection checks, secret redaction | on, default-deny | [Security](https://github.com/whiskybeer/toolrecall/blob/main/SECURITY.md) · [Egress](https://github.com/whiskybeer/toolrecall/blob/main/docs/EGRESS_GUARD.md) |
+| **Shared state** | Cross-agent cache, attribution, network daemon (HMAC/TLS), knowledge DB, failure ledger | on (net opt-in) | [Agent Tracking](https://github.com/whiskybeer/toolrecall/blob/main/docs/AGENT_TRACKING.md) · [Network](https://github.com/whiskybeer/toolrecall/blob/main/docs/NETWORK_DAEMON.md) |
+| **Integrations & telemetry** | Hooks, framework adapters, healthcheck, `status`, `trend`, `fit`, `top` | opt-in / CLI | [Adapters](https://github.com/whiskybeer/toolrecall/blob/main/toolrecall/adapters/README.md) · [Observability](https://github.com/whiskybeer/toolrecall/blob/main/docs/OBSERVABILITY.md) |
 
 ## Results at a glance
 
-Negative = cheaper. "Billed" = from the provider's own usage data. Full
-scope and caveats for each line: [Results](https://github.com/whiskybeer/toolrecall/blob/main/docs/RESULTS.md).
+**LLM prompt & billing impact only** (local I/O hits are reported separately in CLI/JSON). Negative = cheaper. Full CIs, caveats, and raw methodology: [Results](https://github.com/whiskybeer/toolrecall/blob/main/docs/RESULTS.md) · [Benchmarks](https://github.com/whiskybeer/toolrecall/blob/main/docs/BENCHMARK.md).
 
 | Workload | Result |
 |---|---|
-| Claude Code headless reruns, 5 SWE-bench Lite tasks | identical rerun **$0**; **−45 % / −72 %** cumulative after 2 / 4 runs |
-| Hermes + Working Set, 4 DeepSWE tasks (n=1, baseline had timeouts) | **−44.5 %** billed, **−50.4 %** prompt tokens |
-| Google ADK + Working Set, 4 DeepSWE tasks (n=3 per arm) | **−24.6 %** billed, **−37 %** prompt tokens, same pass rate |
-| Hermes + Context Tracker, scripted 450-turn bugfix | **−31 %** billed, **−46 %** prompt tokens |
-| Input dedup, 8-turn SWE-bench Lite script | **−32.3 %** prompt tokens, **−30 %** billed |
-| Claude Code + Working Set (opt-in), 40 issues (n=1) | **−30.1 %** peak context, but **+4.5 %** CLI cost |
-| Interactive Claude Code, Cursor, Codex — short sessions | **~0 %** tokens |
-
-All write-ups: [Benchmarks](https://github.com/whiskybeer/toolrecall/blob/main/docs/BENCHMARK.md).
+| Headless Claude Code reruns (5 SWE-bench Lite tasks) | **$0** rerun; **−45 % / −72 %** after 2 / 4 runs |
+| Hermes + Working Set (`DeepInfra`-pinned, `n=20`, `--no-dedup`) | **+3.6 %** median billed (n.s.), **−6.1 %** peak prompt |
+| Google ADK + Working Set (4 DeepSWE tasks, `n=3`) | **−24.6 %** billed, **−37 %** prompt tokens |
+| Hermes + Context Tracker (scripted 450-turn bugfix) | **−31 %** billed, **−46 %** prompt tokens |
+| Input dedup (8-turn SWE-bench Lite script) | **−30 %** billed, **−32.3 %** prompt tokens |
+| Claude Code + Working Set (opt-in, 40 issues, `n=1`) | **−30.1 %** peak context, **+4.5 %** CLI cost |
+| Interactive Claude Code / Cursor / Codex (short sessions) | **~0 %** LLM tokens |
 
 ## How it works
 
@@ -148,6 +136,7 @@ client, Go client `tr` — sharing one cache and one security gate.
 ```
 toolrecall setup        One-time: config, autostart service, daemon, agent integration
 toolrecall status       What it did for you in the last 24h (--details: hit rates)
+toolrecall fit          Does ToolRecall pay off on your live proxy traffic?
 toolrecall trend        Daily hit rate and the path classes that miss
 toolrecall top          Live dashboard
 toolrecall doctor       Diagnose an agent's integration (claude, antigravity, …)

@@ -173,6 +173,8 @@ All `TOOLRECALL_*` env vars override their corresponding config.toml key. List v
 | `TOOLRECALL_POST_COMPACTION_WINDOW` | `tracker.post_compaction_window` | `TOOLRECALL_POST_COMPACTION_WINDOW=10` |
 | `TOOLRECALL_FORWARD_WORKING_SET` | `forward_proxy.working_set` | `TOOLRECALL_FORWARD_WORKING_SET=0` (batched reversible proxy eviction for OpenAI/OpenRouter, **default `true`**; opt out via `0`/`false`) |
 | `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC` | `forward_proxy.working_set_anthropic` | `TOOLRECALL_FORWARD_WORKING_SET_ANTHROPIC=1` (opt-in Working Set for Anthropic `/messages` / Claude Code, **default `false`**) |
+| `TOOLRECALL_WORKING_SET_CACHE_RATIO` | `working_set.json: provider_cache_ratios` / `cache_ratio` | Explicit override of the provider-scoped cache-read price ratio `r` (e.g. `0.03` for `33:1` providers like DeepInfra/DeepSeek). Precedence: env var > `provider_cache_ratios` map > scalar `cache_ratio` > live observed fit (`observed:<provider>:<model>`, 3×3 ridge regression over OpenRouter `usage.cost` once `≥ 8` varied turns fit cleanly) > built-in provider scope (`deepinfra`/`deepseek`: `0.03`, `anthropic_5m`/`anthropic_1h`: `0.10`, `openai`/`google_gemini`/`xai`: `0.25`, `default_openai_compat`: `0.10`). Logged per decision with `cache_ratio_scope`. |
+| `TOOLRECALL_WORKING_SET_SWITCHBACK_SALT` | `working_set.json: switchback_salt` | Non-empty salt enables opt-in deterministic 50/50 per-session ON/OFF switchback evaluation (`ws_switchback=on\|off` logged in `working_set_decisions.jsonl`; **default `""` / disabled**). Analyze with `bench/stats_ab.py --switchback`. |
 | `TOOLRECALL_STABILIZE_PREFIX` | `forward_proxy.stabilize_prefix` | `TOOLRECALL_STABILIZE_PREFIX=1` (wire prefix stabilization, default `true`) |
 | `TOOLRECALL_SPILL_ENABLED` | `spill.enabled` | `TOOLRECALL_SPILL_ENABLED=true` |
 | `TOOLRECALL_SPILL_MAX_BYTES` / `TOOLRECALL_SPILL_TTL` / `TOOLRECALL_SPILL_COMPACT` | `spill.max_bytes` / `spill.ttl` / `spill.compact` | |
@@ -375,7 +377,7 @@ view and the savings reports aggregate. Three keys govern it:
 |-----|---------|---------|
 | `access_log_keep` | `50000` | Rows kept in the live work window (all categories except the money tier). What the prune drops is **banked** into `access_log_banked` (day/category/path counts) — a move, not a discard — so per-day history outlives the window. |
 | `access_log_prune_interval` | `60` | Seconds between prunes. Each prune does at most 2,000 rows of banking+dropping, so a cache read never stalls behind bookkeeping. |
-| `access_log_money_keep_days` | `30` | Retention for the wire-verified money tier (`mcp_dedup`, `mcp_delta`, `incremental_reads`). These rows are **not** subject to the row cap: they are ~10-200 events/day and are the evidence a savings figure rests on. |
+| `access_log_money_keep_days` | `30` | Retention for the wire-verified money tier (`mcp_dedup`, `mcp_delta`, `incremental_reads`, `spill`). These rows are **not** subject to the row cap (`_prune_access_log()` queries/prunes non-money rows directly so large money-tier volumes never stall pruning): they are ~10-200 events/day and are the evidence a savings figure rests on. |
 
 `toolrecall stats` reports the live coverage under `access_log`
 (`window_start_ts`, `money_window_start_ts`, `banked_days`). If a day's rows are

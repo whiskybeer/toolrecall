@@ -22,6 +22,7 @@ The dispatcher in `cli/__init__.py` maps the first argument to a `cmd_*` functio
 | `toolrecall status` | `cmd_status()` | `toolrecall/cli/stats.py` |
 | `toolrecall stats` | `cmd_stats()` | `toolrecall/cli/stats.py` |
 | `toolrecall trend` | `cmd_trend()` | `toolrecall/cli/stats.py` |
+| `toolrecall fit` | `cmd_fit()` | `toolrecall/cli/fit.py` |
 | `toolrecall invalidate` | `cmd_invalidate()` | `toolrecall/cli/stats.py` |
 | `toolrecall reset-stats` | `cmd_reset_stats()` | `toolrecall/cli/stats.py` |
 | `toolrecall dedup-stats` | `cmd_dedup_stats()` | `toolrecall/cli/stats.py` |
@@ -147,6 +148,17 @@ Most commands accept `--help` / `-h` for per-command usage and options
 - **Flags:** `--days N` (default 7), `--json` (machine-readable: `{"trend", "miss_classes", "coverage"}`).
 - **No daemon:** opens the cache DB read-only (WAL-safe); works even when the daemon is down. Not in `_DAEMON_REQUIRED`.
 - **Stateless:** no background aggregation and no cache — `access_log` (live window) plus `access_log_banked` (durable rollup) are both read directly at query time.
+
+### `toolrecall fit`
+
+- **File:** `cli/fit.py : cmd_fit()`
+- **Purpose:** workload-fit audit — answers *"would ToolRecall pay off on THIS traffic?"* from a copy of real traffic instead of from a published percentage. Reads only `proxy_usage.csv` (billed truth) and the access ledger (`access_log`); it never re-prices a request.
+- **Tokens:** repeat-read pool (same path within `--window-seconds`, default 300), how many of those tokens were already kept off the wire as stubs, and how many repeats stayed unconverted — with repeat density, distinct files and average repeated-read size.
+- **Savings:** two dollar figures at **list price**: *realized* (tokens already stubbed) and *potential* (if every unconverted repeat converted), plus the conversion rate and the declines split by rail (`first_send`, `floor`, `stale:ttl`, `armor`, …). `first_send` is the first read of a file and is never counted as a loss.
+- **Provider cache is an overlay, not the verdict:** a separate line shows what the same potential is worth under the deployment's actual prefix-cache share. It is a property of the provider and the plan, not of the workload, so it never decides whether the traffic is a fit. The verdict compares the list-price potential against the list-price cost of that traffic, which is the same basis the benchmark arms use — that makes a fit share and a benchmark number comparable.
+- **Flags:** `--proxy-log PATH`, `--cache-db PATH`, `--days N` (default 7), `--window-seconds N` (default 300), `--json`.
+- **No daemon:** opens the CSV and the cache DB read-only (WAL-safe); not in `_DAEMON_REQUIRED`.
+- **Not a claim:** the output describes one deployment's traffic. Do not quote it as ToolRecall's savings; use it to qualify whether a deployment is a fit at all.
 
 ### `toolrecall invalidate`
 

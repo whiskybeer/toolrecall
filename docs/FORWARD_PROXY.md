@@ -35,6 +35,17 @@ export ANTHROPIC_BASE_URL=http://localhost:8569
 
 Any agent (Hermes, OpenCode, curl) that reads these env vars will transparently route through the proxy. Aider takes the URL as `--openai-api-base` / `AIDER_OPENAI_API_BASE`.
 
+> **Keep this per-shell — never in Claude's settings files.** Setting
+> `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json` (or a project
+> `.claude/settings.json`) makes the override *global*: it applies to every Claude
+> Code invocation and disables features that require the official endpoint.
+> `claude remote-control` exits immediately with *"Remote Control is only available
+> when using Claude via api.anthropic.com"*. Use the `export` above; for Remote
+> Control pass a scoped overlay to the verb instead
+> (`toolrecall hook claude rc-settings --out ~/.config/toolrecall/claude-rc.settings.json`,
+> then `claude remote-control --settings <file> …` — the flag must come **after**
+> the verb). `toolrecall doctor claude` flags a settings-file override.
+
 For **Hermes Agent** specifically:
 
 ```bash
@@ -165,9 +176,12 @@ Note: Streaming responses (SSE) are relayed chunk-by-chunk and do not get `Conte
 
 ## Cache Key
 
-Cache key = `SHA256(method + host + path + SHA256(body))`
+Cache key = `SHA256(method + host + path + SHA256(body) + "\x00auth:" + auth_scope)`
 
-Same request body + same endpoint = same cache key. A different request always produces a different key and hits the provider.
+`auth_scope` is a mandatory one-way `SHA256` digest computed from normalized caller credentials — auth headers (`Authorization`, `x-api-key`, `api-key`, `x-goog-api-key`, `Cookie`) and sensitive query params (`key`, `api_key`, `apikey`, `token`, `access_token`, `auth`, `secret`) — or `"anonymous"` when none are supplied (direct 4-arg callers to `api_request_hash()` without `auth_scope` stay byte-identical). Different credentials never share `api_cache` entries (no opt-out). Within the same credential scope, the same request body and endpoint produce the same key; a different request misses and forwards upstream.
+
+- **Mutating, stateful & Gemini streaming requests:** `PUT`, `DELETE`, `PATCH`, stateful endpoints (`/batches`, `/files`, `/uploads`, `/assistants`, `/threads`, `/runs`, `/fine_tuning`, `/operations`, `/jobs`, `/moderations`, `/realtime`), and Gemini SSE streaming (`:streamGenerateContent` or `?alt=sse`) always bypass `api_cache` and stream teeing, while still enforcing SSRF host allowlisting and (for `POST`/`PUT`/`PATCH`) Egress Guard scanning.
+- **Unknown canonicalization profiles:** An unrecognized `X-ToolRecall-Canonicalize` value falls back to the raw body and clears `canonical_profile` so streaming requests are not tee'd under an invalid profile.
 
 ## Token Savings
 
@@ -267,12 +281,17 @@ summarise the 24h traffic per agent and provider (`agent_activity.collect`, whic
 provider never measured counts 0 there) — `sent` (billed prompt
 tokens, replays excluded), `kept off wire` (wave `saved_tokens` for `provider=anthropic`),
 `share_pct = evicted / (sent + evicted)`, plus `replays`/`replay_tokens` for requests answered from
-`api_cache` without touching the provider. Treat it as context headroom, not a dollar saving: 1h
-cache writes cost 20:1 against reads.
+`api_cache` without touching the provider. Across `status`, `top`, `lane_savings`, and `trend`,
+Working Set eviction, proxy inline dedup, agent-provenance read stubs, and API cache replays are
+reported as separate mechanisms. `HIT` rows record `cost_usd = 0.0` and `cache_discount_usd = 0.0`
+and skip `dedup_stats` so replays never double-count; sensitive query parameters (`?key=`, `?token=`,
+etc.) are redacted to `REDACTED` in `proxy_usage.csv`, `api_cache` metadata, and proxy logs while
+forwarding the raw path upstream. Treat Working Set on Anthropic as context headroom, not a dollar
+saving: 1h cache writes cost 20:1 against reads.
 
 ## Outbound Egress Credential Guard (opt-in)
 
-Configured via `[security] egress_mode` (`off | warn | redact | block`, default `off`, env `TOOLRECALL_EGRESS_MODE`) and `[security] egress_allow_rules` (`TOOLRECALL_EGRESS_ALLOW_RULES`). Scans outbound POST proxy payloads and multiplexed MCP arguments against anchored credential patterns (API keys, GitHub PATs, AWS access keys, PEM private keys, Slack tokens) without storing matched secrets. In `block` mode, proxy requests return HTTP `400` and MCP calls return a security error; all findings record an `egress_guard` event.
+Configured via `[security] egress_mode` (`off | warn | redact | block`, default `off`, env `TOOLRECALL_EGRESS_MODE`) and `[security] egress_allow_rules` (`TOOLRECALL_EGRESS_ALLOW_RULES`). Scans outbound `POST`, `PUT`, and `PATCH` proxy payloads and multiplexed MCP arguments against anchored credential patterns (API keys, GitHub PATs, AWS access keys, PEM private keys, Slack tokens) without storing matched secrets. In `block` mode, proxy requests return HTTP `400` and MCP calls return a security error; all findings record an `egress_guard` event.
 
 ## Starting
 
@@ -289,4 +308,6 @@ toolrecall serve --port 9000     # custom port
 - Binds to `127.0.0.1` only — no network exposure
 - Never falls back to plaintext HTTP for known API hosts
 - Authorization headers are preserved and forwarded to the real API
+- `api_cache` keys include a mandatory one-way SHA-256 credential digest (`_auth_scope`), so separate API keys/cookies never share cache entries and plaintext credentials are never persisted
+- Sensitive query parameters (`?key=`, `?token=`, etc.) are scrubbed to `REDACTED` in proxy logs, `proxy_usage.csv`, and `api_cache` metadata (only the upstream forward receives the raw query)
 - Cache database (`~/.toolrecall/cache.db`) is chmod 600
