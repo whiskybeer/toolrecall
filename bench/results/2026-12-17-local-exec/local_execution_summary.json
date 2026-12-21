@@ -1,0 +1,98 @@
+{
+  "created_at": "2026-12-17T23:00:24.547026+00:00",
+  "quick": false,
+  "total_trials": 13,
+  "fanout": [
+    {
+      "workers": 1,
+      "reps": 3,
+      "wall_s_A_mean": 5.6942,
+      "wall_s_B_mean": 0.4922,
+      "p50_ms_A": 5657.41,
+      "p95_ms_A": 5930.83,
+      "p99_ms_A": 5955.13,
+      "p50_ms_B": 488.76,
+      "p95_ms_B": 506.44,
+      "p99_ms_B": 508.01,
+      "live_calls_A": 3,
+      "live_calls_B": 3,
+      "cache_hit_rate_B": 0.0
+    },
+    {
+      "workers": 4,
+      "reps": 3,
+      "wall_s_A_mean": 7.1884,
+      "wall_s_B_mean": 0.6537,
+      "p50_ms_A": 223.18,
+      "p95_ms_A": 7972.61,
+      "p99_ms_A": 9172.23,
+      "p50_ms_B": 6.4,
+      "p95_ms_B": 689.17,
+      "p99_ms_B": 728.57,
+      "live_calls_A": 12,
+      "live_calls_B": 3,
+      "cache_hit_rate_B": 0.75
+    },
+    {
+      "workers": 8,
+      "reps": 3,
+      "wall_s_A_mean": 5.34,
+      "wall_s_B_mean": 0.5622,
+      "p50_ms_A": 180.97,
+      "p95_ms_A": 5387.35,
+      "p99_ms_A": 5473.55,
+      "p50_ms_B": 8.18,
+      "p95_ms_B": 498.46,
+      "p99_ms_B": 612.13,
+      "live_calls_A": 24,
+      "live_calls_B": 3,
+      "cache_hit_rate_B": 0.875
+    }
+  ],
+  "mcp_pooling": [
+    {
+      "sessions": 1,
+      "unpooled_procs": 2,
+      "pooled_procs": 2,
+      "unpooled_rss_mb": 40.48,
+      "pooled_rss_mb": 56.59,
+      "unpooled_fds": 10,
+      "pooled_fds": 24,
+      "unpooled_attach_ms": 705.17,
+      "pooled_attach_ms": 719.81
+    },
+    {
+      "sessions": 4,
+      "unpooled_procs": 8,
+      "pooled_procs": 2,
+      "unpooled_rss_mb": 162.42,
+      "pooled_rss_mb": 59.44,
+      "unpooled_fds": 40,
+      "pooled_fds": 26,
+      "unpooled_attach_ms": 2752.16,
+      "pooled_attach_ms": 1806.37
+    },
+    {
+      "sessions": 8,
+      "unpooled_procs": 16,
+      "pooled_procs": 2,
+      "unpooled_rss_mb": 325.16,
+      "pooled_rss_mb": 56.22,
+      "unpooled_fds": 80,
+      "pooled_fds": 25,
+      "unpooled_attach_ms": 6034.26,
+      "pooled_attach_ms": 1276.62
+    },
+    {
+      "sessions": 12,
+      "unpooled_procs": 24,
+      "pooled_procs": 2,
+      "unpooled_rss_mb": 488.14,
+      "pooled_rss_mb": 56.24,
+      "unpooled_fds": 120,
+      "pooled_fds": 25,
+      "unpooled_attach_ms": 10214.35,
+      "pooled_attach_ms": 1348.74
+    }
+  ]
+}

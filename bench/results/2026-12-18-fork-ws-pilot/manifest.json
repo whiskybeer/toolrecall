@@ -1,0 +1,26 @@
+{
+  "git_sha": "3fbaa639794c051e40535136289efca9474d7387",
+  "dirty": true,
+  "dry_run": false,
+  "model": "deepseek/deepseek-v4.1-flash-1214",
+  "trigger_tokens": 60000,
+  "with_dedup": false,
+  "seed": 42,
+  "no_cache_expected": true,
+  "expected_run_ids": [
+    "cattrs-partial-structuring-recovery_armA",
+    "cattrs-partial-structuring-recovery_armB",
+    "bandit-incremental-cache-control_armB",
+    "bandit-incremental-cache-control_armA",
+    "aiomonitor-task-snapshots-diff_armA",
+    "aiomonitor-task-snapshots-diff_armB",
+    "bandit-interprocedural-taint-checks_armB",
+    "bandit-interprocedural-taint-checks_armA",
+    "returns-validated-error-accumulation_armA",
+    "returns-validated-error-accumulation_armB",
+    "adaptix-name-mapping-aliases_armB",
+    "adaptix-name-mapping-aliases_armA"
+  ],
+  "total_spend_usd": 0.651608,
+  "created_at": "2026-12-18T12:13:59.836506+00:00"
+}

@@ -5,6 +5,7 @@
 - **Repo:** Django 5.1.4 (20 sequential bug fixes in one continuous session)
 - **Arms:** `baseline` (no ToolRecall) vs `tr_delta_dedup` (`tr_optin`: `incremental_reads`, `mcp_delta`, `mcp_dedup`, `stabilize_prefix`, clean-file eviction)
 - **Prefix-cache busts (`cache_bust_tokens`):** `0` across all 12 runs
+- **Artifact scope:** This file holds the aggregated summary tables only; the raw `.json` and `.csv` paths named below are external run artifacts not committed to this repository.
 
 ## Option A — Realistic `offset`/`limit` Reads (`bench/results/django_endurance_20261116T105841Z.json`)
 
