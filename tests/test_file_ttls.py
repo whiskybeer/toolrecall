@@ -43,7 +43,13 @@ class _FileTtlEnv(unittest.TestCase):
 
         def fake_get(*keys, default=None):
             if keys and keys[0] == "cache":
-                return self.cache_cfg
+                val = self.cache_cfg
+                for k in keys[1:]:
+                    if isinstance(val, dict) and k in val:
+                        val = val[k]
+                    else:
+                        return self._orig_get(*keys, default=default)
+                return val
             return self._orig_get(*keys, default=default)
 
         cache_mod.config.get = fake_get

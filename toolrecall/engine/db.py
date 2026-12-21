@@ -320,7 +320,8 @@ CREATE TABLE IF NOT EXISTS access_log (
     tokens INTEGER DEFAULT 0,
     cached_at REAL NOT NULL,
     client TEXT DEFAULT '',
-    agent_id TEXT DEFAULT NULL
+    agent_id TEXT DEFAULT NULL,
+    source TEXT DEFAULT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_access_log_time ON access_log(cached_at DESC);
 -- Compacted remainders of access_log windows that reset_stats() moved aside.

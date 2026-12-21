@@ -64,6 +64,16 @@ _MIN_CHARS = 800  # same floor as request-dedup min_chars
 _lock = threading.Lock()
 _instance: FileStubSession | None = None
 
+# Decline ledger batching: a declined repeat is far more frequent than a stub
+# (every repeat the rails withhold), so it must not cost a daemon round-trip
+# per read. Same shape as the shim's local-hit batcher: flush at N entries or
+# after a short delay, whichever comes first. Best-effort by design.
+_DECLINE_FLUSH_AT = 16
+_DECLINE_FLUSH_DELAY_S = 2.0
+_decline_lock = threading.Lock()
+_decline_pending: list[dict] = []
+_decline_timer: threading.Timer | None = None
+
 
 def _agent_for_counter() -> str:
     """Identity for the measured-tier counter: env first, then shim detection.
@@ -103,6 +113,55 @@ def _counter(tokens: int, path: str, note: str = "") -> None:
     if who:
         payload["agent_id"] = who
     _tc(_dp).send(payload, timeout=2.0)
+
+
+def _decline(reason: str, path: str, tokens: int) -> None:
+    """Queue one declined repeat read (funnel loss side). Never raises."""
+    if not path or tokens <= 0:
+        return
+    batch = None
+    try:
+        entry = {"path": path, "reason": reason, "tokens": int(tokens)}
+        who = _agent_for_counter()
+        if who:
+            entry["agent_id"] = who
+        with _decline_lock:
+            global _decline_timer
+            _decline_pending.append(entry)
+            if len(_decline_pending) >= _DECLINE_FLUSH_AT:
+                batch = list(_decline_pending)
+                _decline_pending.clear()
+            elif _decline_timer is None:
+                timer = threading.Timer(_DECLINE_FLUSH_DELAY_S, _decline_flush_pending)
+                timer.daemon = True
+                _decline_timer = timer
+                timer.start()
+    except Exception:  # noqa: BLE001
+        return
+    if batch:
+        _decline_flush(batch)
+
+
+def _decline_flush_pending() -> None:
+    global _decline_timer
+    with _decline_lock:
+        _decline_timer = None
+        if not _decline_pending:
+            return
+        batch = list(_decline_pending)
+        _decline_pending.clear()
+    _decline_flush(batch)
+
+
+def _decline_flush(batch: list[dict]) -> None:
+    """Send a decline batch. Best-effort: never raises, never retries."""
+    try:
+        from toolrecall.transport import DEFAULT_PATH as _dp
+        from toolrecall.transport import TransportClient as _tc
+
+        _tc(_dp).send({"cmd": "stub_declined", "entries": batch}, timeout=2.0)
+    except Exception:
+        log.debug("stub decline batch failed", exc_info=True)
 
 
 def _resolve_ttl() -> float:
@@ -190,6 +249,7 @@ def instance() -> FileStubSession:
             min_chars=_MIN_CHARS,
             note_fn=note_agent,
             counter_fn=_counter,
+            decline_fn=_decline,
         )
     # Outermost window: set the re-entrancy guard while resolving config so
     # any open() inside load_config() short-circuits cleanly without deadlocking.
@@ -209,6 +269,7 @@ def instance() -> FileStubSession:
                 min_chars=_MIN_CHARS,
                 note_fn=note_agent,
                 counter_fn=_counter,
+                decline_fn=_decline,
             )
     return _instance
 
@@ -243,3 +304,13 @@ def reset_path(path: str) -> None:
 
 def reset_all() -> None:
     instance().reset_all()
+
+
+# A short-lived process can exit before the decline timer fires; flush what is
+# pending at interpreter teardown so the funnel's loss side is not silently lost.
+try:  # pragma: no cover - interpreter teardown
+    import atexit as _atexit
+
+    _atexit.register(_decline_flush_pending)
+except Exception:  # pragma: no cover
+    log.debug("atexit register failed", exc_info=True)

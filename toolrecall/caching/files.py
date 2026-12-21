@@ -207,6 +207,7 @@ def cached_read(
             context_tokens=context_tokens,
             client=client,
             agent_id=agent_id,
+            source=source or None,
         )
         # LRU key == DB row key for the common local caller (ns == ""); a
         # namespaced caller's own-ns row hashes the same way (A6-7). The rare
@@ -286,6 +287,7 @@ def cached_read(
             context_tokens=context_tokens,
             client=client,
             agent_id=agent_id,
+            source=source or None,
         )
         _bump_file_hits(matched_hash)
         # lossless derivation mirrors the memory-hit path: row["size"] holds
@@ -302,7 +304,14 @@ def cached_read(
     # stagnation: ~28% of all reads were never-cacheable session transcripts
     # recorded as misses, capping the global rate at ~71%).
     if not never_cache:
-        _record("file_cache", hit=False, path=path, client=client, agent_id=agent_id)
+        _record(
+            "file_cache",
+            hit=False,
+            path=path,
+            client=client,
+            agent_id=agent_id,
+            source=source or None,
+        )
     # Count tokens_read_from_disk only for truly new content:
     # - brand new file (never in SQLite) → row is None
     # - file was modified (mtime changed) → row exists but stale
@@ -460,7 +469,12 @@ def cached_skill(
     with _skill_cache_lock:
         mem = _skill_cache.get(skill_name)
         if mem and _fresh(mem.get("cached_at"), mem.get("file_count")):
-            _record("skill_cache", hit=True, agent_id=agent_id)
+            _record(
+                "skill_cache",
+                hit=True,
+                io_tokens_saved=_estimate_tokens(mem.get("content", "")),
+                agent_id=agent_id,
+            )
             return {
                 "cached": True,
                 "content": mem["content"],
@@ -485,7 +499,12 @@ def cached_skill(
                 "cached_at": row["cached_at"],
                 "file_count": row["file_count"],
             }
-        _record("skill_cache", hit=True, agent_id=agent_id)
+        _record(
+            "skill_cache",
+            hit=True,
+            io_tokens_saved=_estimate_tokens(row["content"]),
+            agent_id=agent_id,
+        )
         return {
             "cached": True,
             "content": row["content"],
@@ -582,7 +601,7 @@ def cached_write(path: str, content: str, ns: str = "", client: str = "") -> dic
         try:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
-            _file_cache.remove(mem_key)
+            invalidate_file(path, ns=ns)
             _record("write_cache", hit=False, path=path, client=client)
             return {"cached": False, "path": path, "size": len(content)}
         except Exception as e:
@@ -599,7 +618,7 @@ def cached_write(path: str, content: str, ns: str = "", client: str = "") -> dic
         try:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(content)
-            _file_cache.remove(mem_key)
+            invalidate_file(path, ns=ns)
             _record("write_cache", hit=False, path=path, client=client)
             return {"cached": False, "path": path, "size": len(content)}
         except Exception as e:
@@ -628,8 +647,13 @@ def cached_write(path: str, content: str, ns: str = "", client: str = "") -> dic
         return {"error": str(e), "path": path}
 
     if current_bytes == content_bytes:
-        _record("write_cache", hit=True, path=path, client=client)
-        _record_tokens_read_from_disk("write_cache", _estimate_tokens(content))
+        _record(
+            "write_cache",
+            hit=True,
+            path=path,
+            io_tokens_saved=_estimate_tokens(content),
+            client=client,
+        )
         return {"unchanged": True, "path": path}
 
     # Content differs — write
@@ -708,13 +732,18 @@ def cached_patch(
     #   - new_string may legitimately occur EARLIER in the file (boilerplate, a
     #     sibling function), which suppressed a real patch.
     if new_string and old_string not in content and new_string in content:
-        _record("patch_cache", hit=True)
-        _record_tokens_read_from_disk("patch_cache", _estimate_tokens(new_string))
+        _record(
+            "patch_cache",
+            hit=True,
+            path=path,
+            io_tokens_saved=_estimate_tokens(new_string),
+            client=client,
+        )
         return {"unchanged": True, "reason": "already_applied", "path": path}
 
     # Check: is old_string present at all?
     if old_string not in content:
-        _record("patch_cache", hit=True)
+        _record("patch_cache", hit=False, path=path, client=client)
         return {"unchanged": True, "reason": "not_found", "path": path}
 
     # Apply the patch

@@ -185,6 +185,7 @@ class FileStubSession:
         min_chars: int = 800,
         note_fn=None,
         counter_fn=None,
+        decline_fn=None,
         max_calls: int | None = None,
         max_tokens: int | None = None,
         diff_ratio: float = DEFAULT_DIFF_RATIO,
@@ -198,6 +199,7 @@ class FileStubSession:
         self.diff_ratio = max(0.0, float(diff_ratio))
         self._note_fn = note_fn or note_agent
         self._counter_fn = counter_fn
+        self._decline_fn = decline_fn
         self._lock = threading.Lock()
         # key -> {"digest", "full_sent_at", "consecutive", "base",
         #         "at_call", "at_tokens"}
@@ -317,21 +319,33 @@ class FileStubSession:
 
     # ── internals ──
 
-    def _fresh(self, state: dict, now: float) -> bool:
-        """True while the agent can be assumed to still hold the full copy."""
-        if now - state["full_sent_at"] > self.ttl_s:
-            return False
+    def _fresh_reason(self, state: dict, now: float) -> str | None:
+        """Why the agent can no longer be assumed to hold the full copy.
+
+        None = still fresh (a stub is legitimate). The axis names are stable:
+        they are what the decline ledger reports, so the funnel can say WHICH
+        rail ate a repeat instead of lumping every loss into 'not stubbed'.
+        """
+        lease_start = state.get("last_served_at", state["full_sent_at"])
+        if now - lease_start > self.ttl_s:
+            return "ttl"
         if self.max_calls is not None and self._calls - state["at_call"] > self.max_calls:
-            return False
+            return "calls"
         if self.max_tokens is not None and self._tokens - state["at_tokens"] > self.max_tokens:
-            return False
-        return True
+            return "tokens"
+        return None
 
     def _arm(self, key: str, content: str, digest: str, now: float) -> None:
         """Register a FULL send: the agent now holds exactly ``content``."""
         self._session[key] = {
             "digest": digest,
             "full_sent_at": now,
+            # Sliding lease: the TTL runs from the last time the agent was told
+            # the file (full send OR stub), not from the full send. A session
+            # that keeps touching a file every few minutes must not re-send it
+            # merely because the first send is old; the armor counter still
+            # forces a periodic full send.
+            "last_served_at": now,
             "consecutive": 0,
             "base": content if len(content) <= MAX_DIFF_BASE_BYTES else None,
             "at_call": self._calls,
@@ -341,35 +355,43 @@ class FileStubSession:
     def _view(self, key, content, *, allow_diff, min_chars, note_fn):
         """Shared decision: None = serve full content, else the replacement body."""
         if self.ttl_s <= 0:  # 0 = stubbing disabled (see module docstring)
+            self._decline("disabled", key, content)
             return None
         if not key:
+            self._decline("nokey", key, content)
             return None
         # Empty content is never a saving: the stub note would COST more tokens
         # than the empty body it replaces.
         if not content or len(content) < min_chars:
+            self._decline("floor", key, content)
             return None
 
         digest = content_digest(content)
         now = time.time()
         with self._lock:
             state = self._session.get(key)
-            if state is None or not self._fresh(state, now):
+            stale = None if state is None else self._fresh_reason(state, now)
+            if state is None or stale is not None:
                 # First sight, file changed, or the freshness window lapsed:
                 # full send, and restart the window AND the streak — a streak
                 # that predates the gap says nothing about what the agent
                 # holds now.
+                self._decline("first_send" if state is None else f"stale:{stale}", key, content)
                 self._arm(key, content, digest, now)
                 return None
             if state["consecutive"] >= self.max_consecutive:
                 # Compaction armor: force one full send before more suppression.
+                self._decline("armor", key, content)
                 self._arm(key, content, digest, now)
                 return None
             if state["digest"] == digest:
                 state["consecutive"] += 1
+                state["last_served_at"] = now
                 body = {"unchanged": True, "note": note_fn(state["full_sent_at"])}
             elif allow_diff and state["base"] is not None:
                 diff = _unified_diff(state["base"], content)
                 if not diff or len(diff) > self.diff_ratio * len(content):
+                    self._decline("rewrite", key, content)
                     # No base to diff from, or a rewrite the agent could not
                     # usefully patch: re-send the file. NOTE the state is
                     # advanced to the NEW content here — that IS the copy the
@@ -380,6 +402,7 @@ class FileStubSession:
                 # the harness applied this diff is unknowable, so the next diff
                 # is computed from the same last FULL copy (see module docstring).
                 state["consecutive"] += 1
+                state["last_served_at"] = now
                 header = (
                     f"# delta from {state['digest'][:12]} "
                     "(apply with context; pass bypass_cache=true for full file)\n"
@@ -393,6 +416,7 @@ class FileStubSession:
                     "diff_tokens": len(diff) // _TOKEN_DIVISOR,
                 }
             else:
+                self._decline("rewrite", key, content)
                 self._arm(key, content, digest, now)
                 return None
 
@@ -403,6 +427,26 @@ class FileStubSession:
         if tokens > 0:
             self._count_measured(tokens, key, body.get("note", ""), kind=body.get("kind", "stub"))
         return body
+
+    def _decline(self, reason: str, key: str, content: str) -> None:
+        """Report a repeat read served in full — the loss side of the funnel.
+
+        Only reads that reached the decision get here, so 'first_send' is the
+        honest name for "this process had no copy yet" (one per path per
+        process), and every other reason is a rail that withheld a stub.
+        Best-effort by construction: a reporting hook must never break a read.
+        """
+        if self._decline_fn is None:
+            return
+        tokens = len(content or "") // _TOKEN_DIVISOR
+        if tokens <= 0:
+            return
+        try:
+            self._decline_fn(reason, key, tokens)
+        except Exception:  # noqa: BLE001 — decline reporting never breaks a read
+            log.debug(
+                "stub decline reporting failed (path=%s, reason=%s)", key, reason, exc_info=True
+            )
 
     def _count_measured(self, tokens: int, path: str, note: str = "", kind: str = "stub") -> None:
         """Fire-and-forget daemon counter (measured mcp_dedup tier).

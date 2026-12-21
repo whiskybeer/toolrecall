@@ -86,20 +86,20 @@
     },
     "anthropic_tool_results::both": {
       "dd_stats": null,
-      "len": 1181,
-      "len_after_ws": 1181,
+      "len": 1312,
+      "len_after_ws": 1312,
       "len_raw": 39103,
-      "sha256": "170ec0951ed982efd8d80c84d9aa831bb426ee1be9f6698ae1e4fd11f368a5a0",
+      "sha256": "1752babff06f0af1fa60a384c49ea238bbe80cc76a5697a997cf18fc3dad03f4",
       "ws_stats": {
         "cache_ttl": "5m",
         "evicted_messages": 2,
         "model": "claude-sonnet-4-6",
         "provider": "anthropic",
-        "reason": "evict 2 clean body/bodies (9,025 tokens)",
-        "resident_after": 139,
+        "reason": "evict 2 clean body/bodies (8,943 tokens)",
+        "resident_after": 172,
         "resident_before": 9046,
-        "saved_tokens": 9025,
-        "tail_tokens": 21
+        "saved_tokens": 8874,
+        "tail_tokens": 103
       }
     },
     "anthropic_tool_results::dedup_chunks": {
@@ -136,20 +136,20 @@
     },
     "anthropic_tool_results::ws_only": {
       "dd_stats": null,
-      "len": 1184,
-      "len_after_ws": 1184,
+      "len": 1318,
+      "len_after_ws": 1318,
       "len_raw": 39103,
-      "sha256": "93c67c5163acd2366c640c2f8cf4e972604f55e601ca88c441a5f5dff635a472",
+      "sha256": "558c589f660bef70308213e9a5ce1e618d6694e15dd04426c4cb11076c307ffc",
       "ws_stats": {
         "cache_ttl": "5m",
         "evicted_messages": 2,
         "model": "claude-sonnet-4-6",
         "provider": "anthropic",
-        "reason": "evict 2 clean body/bodies (9,025 tokens)",
-        "resident_after": 140,
+        "reason": "evict 2 clean body/bodies (8,943 tokens)",
+        "resident_after": 174,
         "resident_before": 9046,
-        "saved_tokens": 9025,
-        "tail_tokens": 21
+        "saved_tokens": 8873,
+        "tail_tokens": 103
       }
     },
     "chat_chunk::both": {
@@ -522,19 +522,19 @@
     },
     "chat_tool_input::both": {
       "dd_stats": null,
-      "len": 1369,
-      "len_after_ws": 1369,
+      "len": 1493,
+      "len_after_ws": 1493,
       "len_raw": 42159,
-      "sha256": "f0fbc9a87cb372ac5f34d56326347b5ceccb753b8930daef1af84d8ba3e819db",
+      "sha256": "2ab332cb6f5b66180c1a4b2d95a9cf424cb96c6acb1b22862248487970dc9ab6",
       "ws_stats": {
         "evicted_messages": 3,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 3 clean body/bodies (9,195 tokens)",
-        "resident_after": 243,
+        "reason": "evict 3 clean body/bodies (9,072 tokens)",
+        "resident_after": 274,
         "resident_before": 9865,
-        "saved_tokens": 9195,
-        "tail_tokens": 668
+        "saved_tokens": 8980,
+        "tail_tokens": 791
       }
     },
     "chat_tool_input::dedup_chunks": {
@@ -571,36 +571,36 @@
     },
     "chat_tool_input::ws_only": {
       "dd_stats": null,
-      "len": 1375,
-      "len_after_ws": 1375,
+      "len": 1502,
+      "len_after_ws": 1502,
       "len_raw": 42159,
-      "sha256": "4c26fffde0d24eeca6d4e41da15d07cd89a509081233dcf989aeb3af3d5ded4b",
+      "sha256": "a0574b84f6d6e28821125372b2ec9d555331db043bdde4086de156d8d6cdf841",
       "ws_stats": {
         "evicted_messages": 3,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 3 clean body/bodies (9,195 tokens)",
-        "resident_after": 245,
+        "reason": "evict 3 clean body/bodies (9,072 tokens)",
+        "resident_after": 277,
         "resident_before": 9865,
-        "saved_tokens": 9195,
-        "tail_tokens": 668
+        "saved_tokens": 8977,
+        "tail_tokens": 791
       }
     },
     "hermes_mixed::both": {
       "dd_stats": null,
-      "len": 1411,
-      "len_after_ws": 1411,
+      "len": 1532,
+      "len_after_ws": 1532,
       "len_raw": 10441,
-      "sha256": "0c62372e1e3f5b7e7dd53cd192288c08cd4c06d350b3c9c380efa096b2e12f01",
+      "sha256": "456f6c4e7cc77d362718b4b273a3943070d798419fb0fcc2414ae30762f0fbc8",
       "ws_stats": {
         "evicted_messages": 3,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 3 clean body/bodies (2,252 tokens)",
-        "resident_after": 249,
+        "reason": "evict 3 clean body/bodies (2,129 tokens)",
+        "resident_after": 279,
         "resident_before": 2430,
-        "saved_tokens": 2252,
-        "tail_tokens": 173
+        "saved_tokens": 2040,
+        "tail_tokens": 296
       }
     },
     "hermes_mixed::dedup_chunks": {
@@ -637,19 +637,19 @@
     },
     "hermes_mixed::ws_only": {
       "dd_stats": null,
-      "len": 1417,
-      "len_after_ws": 1417,
+      "len": 1541,
+      "len_after_ws": 1541,
       "len_raw": 10441,
-      "sha256": "6724f09ad3ae1309318332dc599187ebf9fb70a0ebf8f1bc004342c01374de45",
+      "sha256": "1332402e0ad44ca4f45503d36af7de2965446227ebc1dbf9bb9b6de4ac978735",
       "ws_stats": {
         "evicted_messages": 3,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 3 clean body/bodies (2,252 tokens)",
-        "resident_after": 251,
+        "reason": "evict 3 clean body/bodies (2,129 tokens)",
+        "resident_after": 282,
         "resident_before": 2430,
-        "saved_tokens": 2252,
-        "tail_tokens": 173
+        "saved_tokens": 2037,
+        "tail_tokens": 296
       }
     },
     "ws_below_trigger::both": {
@@ -710,11 +710,11 @@
         "evicted_messages": 2,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 2 clean body/bodies (2,550 tokens)",
+        "reason": "evict 2 clean body/bodies (2,494 tokens)",
         "resident_after": 128,
         "resident_before": 2712,
-        "saved_tokens": 2550,
-        "tail_tokens": 160
+        "saved_tokens": 2428,
+        "tail_tokens": 216
       }
     },
     "ws_ephemeral::dedup_chunks": {
@@ -759,28 +759,28 @@
         "evicted_messages": 2,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 2 clean body/bodies (2,550 tokens)",
+        "reason": "evict 2 clean body/bodies (2,494 tokens)",
         "resident_after": 130,
         "resident_before": 2712,
-        "saved_tokens": 2550,
-        "tail_tokens": 160
+        "saved_tokens": 2426,
+        "tail_tokens": 216
       }
     },
     "ws_superseded_file::both": {
       "dd_stats": null,
-      "len": 1502,
-      "len_after_ws": 1502,
+      "len": 1883,
+      "len_after_ws": 1883,
       "len_raw": 105992,
-      "sha256": "e8055788d070506f2359aa57d0b9fc4c8335a0143ce6395ea9f37941fd7d41e3",
+      "sha256": "7a4621d5a245803a47c3668d161419c7ad43ceb3c88a7e3f168b96b2f411b488",
       "ws_stats": {
         "evicted_messages": 3,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 3 clean body/bodies (23,250 tokens)",
-        "resident_after": 228,
+        "reason": "evict 3 clean body/bodies (23,110 tokens)",
+        "resident_after": 324,
         "resident_before": 24849,
-        "saved_tokens": 23250,
-        "tail_tokens": 1569
+        "saved_tokens": 23014,
+        "tail_tokens": 1709
       }
     },
     "ws_superseded_file::dedup_chunks": {
@@ -817,19 +817,19 @@
     },
     "ws_superseded_file::ws_only": {
       "dd_stats": null,
-      "len": 1502,
-      "len_after_ws": 1502,
+      "len": 1892,
+      "len_after_ws": 1892,
       "len_raw": 105992,
-      "sha256": "e8055788d070506f2359aa57d0b9fc4c8335a0143ce6395ea9f37941fd7d41e3",
+      "sha256": "feeb81849139e8d4361ada6f95f0f81b5a2311beb7ec30e5683513f5a4463ddf",
       "ws_stats": {
         "evicted_messages": 3,
         "model": "test-model",
         "provider": "openai",
-        "reason": "evict 3 clean body/bodies (23,250 tokens)",
-        "resident_after": 228,
+        "reason": "evict 3 clean body/bodies (23,110 tokens)",
+        "resident_after": 326,
         "resident_before": 24849,
-        "saved_tokens": 23250,
-        "tail_tokens": 1569
+        "saved_tokens": 23012,
+        "tail_tokens": 1709
       }
     }
   }

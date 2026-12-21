@@ -246,3 +246,44 @@ class TestMCPBridgeIncrementalIntegration(unittest.TestCase):
         resp2 = {"result": {"content": c2, "cached": False, "path": path}}
         p2 = self.bridge._present_read({"path": path}, resp2)
         self.assertFalse(p2.get("result", {}).get("incremental", False))
+
+    def test_bridge_incremental_syncs_stubs_on_tail(self):
+        path = "/tmp/bridge_inc_sync.log"
+        c1 = "hello world\n" * 50
+        c2 = c1 + "appended tail\n" * 10
+
+        p1 = self.bridge._present_read(
+            {"path": path}, {"result": {"content": c1, "cached": False, "path": path}}
+        )
+        self.assertEqual(p1.get("result", {}).get("content"), c1)
+
+        p2 = self.bridge._present_read(
+            {"path": path}, {"result": {"content": c2, "cached": False, "path": path}}
+        )
+        self.assertTrue(p2.get("result", {}).get("incremental"))
+
+        # Third read with unchanged full content must see _stubs synced to c2 (unchanged stub)
+        p3 = self.bridge._present_read(
+            {"path": path}, {"result": {"content": c2, "cached": True, "path": path}}
+        )
+        self.assertTrue(p3.get("result", {}).get("unchanged"))
+        self.assertFalse(p3.get("result", {}).get("changed", False))
+
+    def test_bridge_incremental_arms_on_first_read_even_when_daemon_cached(self):
+        path = "/tmp/bridge_cached_first.log"
+        c1 = "cached line\n" * 50
+        c2 = c1 + "fresh tail\n" * 10
+
+        # Read #1 was already cached in the daemon, so full content is sent and arms incremental
+        p1 = self.bridge._present_read(
+            {"path": path}, {"result": {"content": c1, "cached": True, "path": path}}
+        )
+        self.assertEqual(p1.get("result", {}).get("content"), c1)
+
+        # Read #2 sees an append -> immediately emits incremental tail
+        p2 = self.bridge._present_read(
+            {"path": path}, {"result": {"content": c2, "cached": False, "path": path}}
+        )
+        res2 = p2.get("result", {})
+        self.assertTrue(res2.get("incremental"))
+        self.assertEqual(res2.get("tail"), "fresh tail\n" * 10)

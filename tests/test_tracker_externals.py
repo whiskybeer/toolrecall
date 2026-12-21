@@ -62,7 +62,7 @@ class TestExternallyModified(unittest.TestCase):
         res = self.tr.get_dirty()
         self.assertIn(p, res["externally_modified"])
         self.assertEqual(res["total_externally_modified"], 1)
-        self.assertIn(p, res["clean"])  # legacy field unchanged (contract)
+        self.assertNotIn(p, res["clean"])
 
     def test_native_write_surfaces_in_get_stale(self):
         p = _make_file(self.tmpdir, "b.py")

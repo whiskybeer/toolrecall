@@ -455,7 +455,24 @@ def db_sync() -> bool:
 
 
 def _init(schema: str = ""):
-    """Initialize DB schema. Pass SCHEMA from cache.py."""
+    """Initialize DB schema. Pass SCHEMA from cache.py.
+
+    The schema script and the migration ladder are *derived* state: a crash
+    part-way through leaves a fresh, re-initialisable database, so the
+    per-commit fsync SQLite performs by default buys nothing here. The test
+    suite pays this function once per test (``tests/conftest.py`` pins a new
+    DB and calls ``_init`` eagerly), where that fsync — not the statements —
+    was what made setup cost 109-134 ms on a loaded machine versus ~31 ms
+    idle.
+
+    So: ``synchronous`` is lowered for the duration and restored in
+    ``finally`` (also when the script raises — leaving durability off would be
+    a production bug). The statements, their order and the resulting schema are
+    unchanged; only their durability is. Deliberately NO "already initialised,
+    skip the ladder" fast path: the ladder is what heals a database whose
+    tables were replaced or written by an older build, and a stamp cannot tell
+    that apart from a database that is still current.
+    """
 
     def _add_column(conn, table: str, ddl: str) -> None:
         """Idempotent ADD COLUMN — checks PRAGMA table_info instead of
@@ -479,117 +496,131 @@ def _init(schema: str = ""):
             conn.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
 
     with _db() as conn:
-        if schema:
-            conn.executescript(schema)
-            conn.commit()
-        # Migration: v0.3.x → v0.4.0 — rename tokens_intercepted to tokens_read_from_disk
-        existing_cache_stats = {row[1] for row in conn.execute("PRAGMA table_info(cache_stats)")}
-        if "tokens_intercepted" in existing_cache_stats:
-            try:
-                conn.execute(
-                    "ALTER TABLE cache_stats RENAME COLUMN tokens_intercepted TO tokens_read_from_disk"
-                )
-            except sqlite3.OperationalError as e:
-                warnings.warn(f"ToolRecall: cache_stats column rename failed: {e}")
-        # Migration: v0.8.x → v0.8.20 — recall_cache.expires_at (GC purges
-        # expired recall entries; DBs created before the column existed made
-        # every GC run fail with "no such column", which also skipped VACUUM)
-        # NOTE: kept FIRST among table-specific migrations — it only depends
-        # on recall_cache existing, so it lands even on partial legacy DBs
-        # where later migrations (stderr/cwd on terminal_cache etc.) would
-        # abort on a missing table.
-        _add_column(conn, "recall_cache", "expires_at REAL")
-        # Migration: v0.7.5 → v0.8.0 — add tokens_saved column. Renamed to
-        # io_tokens_saved below; skipped when the post-rename column is
-        # already present (fresh DBs carry it from the schema).
-        _cs_cols = {row[1] for row in conn.execute("PRAGMA table_info(cache_stats)")}
-        if "io_tokens_saved" not in _cs_cols:
-            _add_column(conn, "cache_stats", "tokens_saved INTEGER DEFAULT 0")
-        # Migration: v0.9.0 — add tokens_read_uncacheable (ttl=0 reads, which
-        # no cache could ever serve; previously they inflated the
-        # tokens_read_from_disk denominator and produced bogus "2% savings")
-        _add_column(conn, "cache_stats", "tokens_read_uncacheable INTEGER DEFAULT 0")
-        # Migration: v0.8.x → v0.9.0 — add updated_at column for cache_stats freshness
-        _add_column(conn, "cache_stats", "updated_at REAL DEFAULT 0")
-        # Migration: v0.9.4 → v0.10.0 — add context_tokens_saved column
-        # (renamed to tokens_saved_to_llm below; same skip rule as above).
-        if "tokens_saved_to_llm" not in _cs_cols:
-            _add_column(conn, "cache_stats", "context_tokens_saved INTEGER DEFAULT 0")
-        # Migration: 2026-09-26 — split the ambiguous "tokens_saved" into the
-        # two concepts the ledger actually needs, named the same in the DB as
-        # in the stats JSON:
-        #   io_tokens_saved     — IO offload: disk/subprocess work avoided.
-        #   tokens_saved_to_llm — tokens that never entered the LLM context.
-        # SQLite RENAME COLUMN keeps the accumulated values in place.
-        _rename_column(conn, "cache_stats", "tokens_saved", "io_tokens_saved")
-        _rename_column(conn, "cache_stats", "context_tokens_saved", "tokens_saved_to_llm")
-        # Migration: v0.8.21 → v0.8.22 — MEASURED not-sent tokens (bridge
-        # dedup stubs; wire-verified, never an estimate)
-        _add_column(conn, "cache_stats", "tokens_not_sent_measured INTEGER DEFAULT 0")
-        # Migration: v0.x → v0.y — add stderr column to terminal_cache
-        _add_column(conn, "terminal_cache", "stderr TEXT NOT NULL DEFAULT ''")
-        # Migration: v0.8.x → v0.9.0 — add cwd column to terminal_cache
-        # (cwd-scoped terminal cache keys; see toolrecall.cache.cached_terminal)
-        _add_column(conn, "terminal_cache", "cwd TEXT DEFAULT ''")
-        # Migration: v0.10.x → v0.11.0 — add embedding column for vector search (libSQL)
-        _add_column(conn, "file_cache", "embedding BLOB")
-        _add_column(conn, "terminal_cache", "embedding BLOB")
-        # Migration: v0.11.x → v0.12.0 — hit_streak columns for adaptive TTL
-        # (hit-streak tracking; see toolrecall.ttl_policy.adaptive_ttl)
-        _add_column(conn, "terminal_cache", "hit_streak INTEGER DEFAULT 0")
-        _add_column(conn, "mcp_cache", "hit_streak INTEGER DEFAULT 0")
-        _add_column(conn, "api_cache", "hit_streak INTEGER DEFAULT 0")
-        # Migration: v0.12.x — mcp_cache.etag: HTTP validator for conditional
-        # revalidation (If-None-Match). NULL/'' = row is not ETag-validated;
-        # revalidation treats it as a plain expired row (live refetch).
-        _add_column(conn, "mcp_cache", "etag TEXT")
-        # Migration: A6-7 (2026-09-13) — access_log.client: which identity
-        # performed the cached operation (NULL/'' = local/unknown). Remote
-        # requests stamp their token-id; enables "who wrote this entry"
-        # audit on shared network daemons (SECURITY.md §9.4).
-        _add_column(conn, "access_log", "client TEXT DEFAULT ''")
-        # A6-7: write provenance + namespacing on file_cache. `client` =
-        # last writer identity ('' = local); `ns` = scope-namespace hash
-        # ('' = global ns). Both default '' so legacy rows and local
-        # traffic keep their keys/hits untouched.
-        _add_column(conn, "file_cache", "client TEXT DEFAULT ''")
-        _add_column(conn, "file_cache", "ns TEXT DEFAULT ''")
-        # Migration: 2026-10-22 — bank tokens_saved_to_llm alongside
-        # io_tokens_saved. The GC resets both columns for idle categories, but
-        # only four of them had a bank column, so every reset dropped io to 0
-        # while tokens_saved_to_llm kept accumulating: the display then showed
-        # MORE context savings than IO offload (ctx > io), which is impossible
-        # because context savings are a subset of IO offload. Reproduced live
-        # (ctx 74.2M vs io 65.0M). Guarded on the table's existence because
-        # _init(schema="") can run before any table exists.
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cache_stats_banked'"
-        ).fetchone():
-            _add_column(conn, "cache_stats_banked", "tokens_saved_to_llm INTEGER DEFAULT 0")
-            # Migration: 2026-10-22 — reset_stats() moves ALL seven counter
-            # columns (it zeroes the whole row), so the bank needs the two the
-            # GC deliberately leaves alone. Without them a reset would drop the
-            # measured bridge-stub total and the uncacheable denominator from
-            # the lifetime view — the same silent-loss class as above.
-            _add_column(conn, "cache_stats_banked", "tokens_read_uncacheable INTEGER DEFAULT 0")
-            _add_column(conn, "cache_stats_banked", "tokens_not_sent_measured INTEGER DEFAULT 0")
-        # Migration: add agent_cache_stats table
+        # Derived state: no fsync needed for it. `synchronous` is
+        # per-connection, restored in `finally`, and the real commit happens
+        # inside this window.
+        _prev_sync = int(conn.execute("PRAGMA synchronous").fetchone()[0])
+        conn.execute("PRAGMA synchronous = OFF")
         try:
-            conn.execute("""CREATE TABLE IF NOT EXISTS agent_cache_stats (
-                agent_id TEXT NOT NULL,
-                category TEXT NOT NULL,
-                hits INTEGER DEFAULT 0,
-                misses INTEGER DEFAULT 0,
-                tokens_read_from_disk INTEGER DEFAULT 0,
-                tokens_saved INTEGER DEFAULT 0,
-                context_tokens_saved INTEGER DEFAULT 0,
-                updated_at REAL DEFAULT 0,
-                PRIMARY KEY (agent_id, category)
-            )""")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_agent_stats_agent ON agent_cache_stats(agent_id)"
-            )
-        except (sqlite3.OperationalError, ValueError, Exception):
-            pass
-        # Migration: add agent_id column to access_log (nullable, backward compat)
-        _add_column(conn, "access_log", "agent_id TEXT DEFAULT NULL")
+            if schema:
+                conn.executescript(schema)
+                conn.commit()
+            # Migration: v0.3.x → v0.4.0 — rename tokens_intercepted to tokens_read_from_disk
+            existing_cache_stats = {
+                row[1] for row in conn.execute("PRAGMA table_info(cache_stats)")
+            }
+            if "tokens_intercepted" in existing_cache_stats:
+                try:
+                    conn.execute(
+                        "ALTER TABLE cache_stats RENAME COLUMN tokens_intercepted TO tokens_read_from_disk"
+                    )
+                except sqlite3.OperationalError as e:
+                    warnings.warn(f"ToolRecall: cache_stats column rename failed: {e}")
+            # Migration: v0.8.x → v0.8.20 — recall_cache.expires_at (GC purges
+            # expired recall entries; DBs created before the column existed made
+            # every GC run fail with "no such column", which also skipped VACUUM)
+            # NOTE: kept FIRST among table-specific migrations — it only depends
+            # on recall_cache existing, so it lands even on partial legacy DBs
+            # where later migrations (stderr/cwd on terminal_cache etc.) would
+            # abort on a missing table.
+            _add_column(conn, "recall_cache", "expires_at REAL")
+            # Migration: v0.7.5 → v0.8.0 — add tokens_saved column. Renamed to
+            # io_tokens_saved below; skipped when the post-rename column is
+            # already present (fresh DBs carry it from the schema).
+            _cs_cols = {row[1] for row in conn.execute("PRAGMA table_info(cache_stats)")}
+            if "io_tokens_saved" not in _cs_cols:
+                _add_column(conn, "cache_stats", "tokens_saved INTEGER DEFAULT 0")
+            # Migration: v0.9.0 — add tokens_read_uncacheable (ttl=0 reads, which
+            # no cache could ever serve; previously they inflated the
+            # tokens_read_from_disk denominator and produced bogus "2% savings")
+            _add_column(conn, "cache_stats", "tokens_read_uncacheable INTEGER DEFAULT 0")
+            # Migration: v0.8.x → v0.9.0 — add updated_at column for cache_stats freshness
+            _add_column(conn, "cache_stats", "updated_at REAL DEFAULT 0")
+            # Migration: v0.9.4 → v0.10.0 — add context_tokens_saved column
+            # (renamed to tokens_saved_to_llm below; same skip rule as above).
+            if "tokens_saved_to_llm" not in _cs_cols:
+                _add_column(conn, "cache_stats", "context_tokens_saved INTEGER DEFAULT 0")
+            # Migration: 2026-09-26 — split the ambiguous "tokens_saved" into the
+            # two concepts the ledger actually needs, named the same in the DB as
+            # in the stats JSON:
+            #   io_tokens_saved     — IO offload: disk/subprocess work avoided.
+            #   tokens_saved_to_llm — tokens that never entered the LLM context.
+            # SQLite RENAME COLUMN keeps the accumulated values in place.
+            _rename_column(conn, "cache_stats", "tokens_saved", "io_tokens_saved")
+            _rename_column(conn, "cache_stats", "context_tokens_saved", "tokens_saved_to_llm")
+            # Migration: v0.8.21 → v0.8.22 — MEASURED not-sent tokens (bridge
+            # dedup stubs; wire-verified, never an estimate)
+            _add_column(conn, "cache_stats", "tokens_not_sent_measured INTEGER DEFAULT 0")
+            # Migration: v0.x → v0.y — add stderr column to terminal_cache
+            _add_column(conn, "terminal_cache", "stderr TEXT NOT NULL DEFAULT ''")
+            # Migration: v0.8.x → v0.9.0 — add cwd column to terminal_cache
+            # (cwd-scoped terminal cache keys; see toolrecall.cache.cached_terminal)
+            _add_column(conn, "terminal_cache", "cwd TEXT DEFAULT ''")
+            # Migration: v0.10.x → v0.11.0 — add embedding column for vector search (libSQL)
+            _add_column(conn, "file_cache", "embedding BLOB")
+            _add_column(conn, "terminal_cache", "embedding BLOB")
+            # Migration: v0.11.x → v0.12.0 — hit_streak columns for adaptive TTL
+            # (hit-streak tracking; see toolrecall.ttl_policy.adaptive_ttl)
+            _add_column(conn, "terminal_cache", "hit_streak INTEGER DEFAULT 0")
+            _add_column(conn, "mcp_cache", "hit_streak INTEGER DEFAULT 0")
+            _add_column(conn, "api_cache", "hit_streak INTEGER DEFAULT 0")
+            # Migration: v0.12.x — mcp_cache.etag: HTTP validator for conditional
+            # revalidation (If-None-Match). NULL/'' = row is not ETag-validated;
+            # revalidation treats it as a plain expired row (live refetch).
+            _add_column(conn, "mcp_cache", "etag TEXT")
+            # Migration: A6-7 (2026-09-13) — access_log.client: which identity
+            # performed the cached operation (NULL/'' = local/unknown). Remote
+            # requests stamp their token-id; enables "who wrote this entry"
+            # audit on shared network daemons (SECURITY.md §9.4).
+            _add_column(conn, "access_log", "client TEXT DEFAULT ''")
+            # A6-7: write provenance + namespacing on file_cache. `client` =
+            # last writer identity ('' = local); `ns` = scope-namespace hash
+            # ('' = global ns). Both default '' so legacy rows and local
+            # traffic keep their keys/hits untouched.
+            _add_column(conn, "file_cache", "client TEXT DEFAULT ''")
+            _add_column(conn, "file_cache", "ns TEXT DEFAULT ''")
+            # Migration: 2026-10-22 — bank tokens_saved_to_llm alongside
+            # io_tokens_saved. The GC resets both columns for idle categories, but
+            # only four of them had a bank column, so every reset dropped io to 0
+            # while tokens_saved_to_llm kept accumulating: the display then showed
+            # MORE context savings than IO offload (ctx > io), which is impossible
+            # because context savings are a subset of IO offload. Reproduced live
+            # (ctx 74.2M vs io 65.0M). Guarded on the table's existence because
+            # _init(schema="") can run before any table exists.
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cache_stats_banked'"
+            ).fetchone():
+                _add_column(conn, "cache_stats_banked", "tokens_saved_to_llm INTEGER DEFAULT 0")
+                # Migration: 2026-10-22 — reset_stats() moves ALL seven counter
+                # columns (it zeroes the whole row), so the bank needs the two the
+                # GC deliberately leaves alone. Without them a reset would drop the
+                # measured bridge-stub total and the uncacheable denominator from
+                # the lifetime view — the same silent-loss class as above.
+                _add_column(conn, "cache_stats_banked", "tokens_read_uncacheable INTEGER DEFAULT 0")
+                _add_column(
+                    conn, "cache_stats_banked", "tokens_not_sent_measured INTEGER DEFAULT 0"
+                )
+            # Migration: add agent_cache_stats table
+            try:
+                conn.execute("""CREATE TABLE IF NOT EXISTS agent_cache_stats (
+                    agent_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    hits INTEGER DEFAULT 0,
+                    misses INTEGER DEFAULT 0,
+                    tokens_read_from_disk INTEGER DEFAULT 0,
+                    tokens_saved INTEGER DEFAULT 0,
+                    context_tokens_saved INTEGER DEFAULT 0,
+                    updated_at REAL DEFAULT 0,
+                    PRIMARY KEY (agent_id, category)
+                )""")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_agent_stats_agent ON agent_cache_stats(agent_id)"
+                )
+            except (sqlite3.OperationalError, ValueError, Exception):
+                pass
+            # Migration: add agent_id and source columns to access_log (nullable, backward compat)
+            _add_column(conn, "access_log", "agent_id TEXT DEFAULT NULL")
+            _add_column(conn, "access_log", "source TEXT DEFAULT NULL")
+            conn.commit()
+        finally:
+            conn.execute(f"PRAGMA synchronous = {_prev_sync}")

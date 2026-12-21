@@ -38,6 +38,7 @@ from toolrecall.caching.work_ledger import (
     work_store as _work_store,
 )
 from toolrecall.engine.gc import invalidate_all
+from toolrecall.telemetry.stats import record_stub_decline as _record_stub_decline
 from toolrecall.telemetry.stats import (
     _record as _cache_record,
     get_stats,
@@ -300,6 +301,34 @@ class CacheHandlersMixin:
                 agent_id=req.get("agent_id") or req.get("client"),
             )
         return {"ok": True, "counted": tokens, "category": category}
+
+    def _handle_stub_declined(self, req: dict) -> dict:
+        """Count repeat reads served in full, per rail — the funnel's loss side.
+
+        Batched by the surface (shim flushes every N / T s, bridge per read).
+        Accounting only: no path is touched, so no security gate is needed, and
+        a malformed entry is skipped rather than failing the batch.
+        """
+        entries = req.get("entries") or []
+        if not isinstance(entries, list):
+            return {"error": "stub_declined: 'entries' must be a list"}
+        counted = 0
+        for entry in entries[:1000]:
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path") or ""
+            reason = str(entry.get("reason") or "unknown")[:40]
+            try:
+                tokens = int(entry.get("tokens") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not path or tokens <= 0:
+                continue
+            _record_stub_decline(
+                path, reason, tokens, agent_id=req.get("agent_id") or entry.get("agent_id")
+            )
+            counted += 1
+        return {"ok": True, "counted": counted}
 
     def _handle_local_hits(self, req: dict) -> dict:
         """Count shim LOCAL-hit serves in one batch (W2 T4).

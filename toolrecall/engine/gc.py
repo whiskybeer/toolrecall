@@ -130,7 +130,9 @@ def garbage_collect() -> int:
             idle = conn.execute(
                 "SELECT category, hits, misses, tokens_read_from_disk, io_tokens_saved,"
                 " tokens_saved_to_llm"
-                " FROM cache_stats WHERE updated_at > 0 AND updated_at < ?",
+                " FROM cache_stats WHERE updated_at > 0 AND updated_at < ?"
+                " AND (hits > 0 OR misses > 0 OR tokens_read_from_disk > 0"
+                " OR io_tokens_saved > 0 OR tokens_saved_to_llm > 0)",
                 (now - ONE_DAY,),
             ).fetchall()
             c3 = 0
@@ -190,6 +192,8 @@ def garbage_collect() -> int:
                         tokens_saved_to_llm = 0,
                         updated_at = ?
                     WHERE updated_at > 0 AND updated_at < ?
+                      AND (hits > 0 OR misses > 0 OR tokens_read_from_disk > 0
+                           OR io_tokens_saved > 0 OR tokens_saved_to_llm > 0)
                 """,
                     (now, now - ONE_DAY),
                 ).rowcount

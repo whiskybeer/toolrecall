@@ -18,6 +18,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from toolrecall.caching.mcp import (
+    _mcp_request_key,
     _heal_poisoned_mcp_row as _heal_poisoned_mcp_row,
     cached_mcp_check as _cache_mcp_check,
     cached_mcp_serve as _cache_mcp_serve,
@@ -337,8 +338,8 @@ class McpHandlersMixin:
         scope = req.get("scope") or "shared"
         if key:
             # Row keys written through the generic IPC facade live in that
-            # facade's key space; re-derive it exactly as check/store do.
-            key = _cache_mcp_check("_generic", "_lookup", {"key": key}, scope=scope)["key"]
+            # facade's key space; re-derive it without recording a phantom hit/miss.
+            key = _mcp_request_key("_generic", "_lookup", {"key": key}, scope=scope)
         return _cache_mcp_serve(server=server, tool=tool, arguments=arguments, scope=scope, key=key)
 
     def _handle_mcp_store(self, req: dict) -> dict:
@@ -375,7 +376,7 @@ class McpHandlersMixin:
         # the-loop replay bench). Derivation lives in ONE place (cache.py) per
         # its contract; never re-derive this formula at a call site.
         _cache_mcp_store(
-            _cache_mcp_check("_generic", "_lookup", {"key": key}, scope=scope)["key"],
+            _mcp_request_key("_generic", "_lookup", {"key": key}, scope=scope),
             "_generic",
             "_store",
             {"key": key},

@@ -16,6 +16,7 @@ cost to the tracked files it carried. User docs: ``docs/CONTEXT_TRACKER.md``.
 
 from typing import TYPE_CHECKING, Any
 
+from toolrecall._db import _is_sensitive_path
 from toolrecall.config import load_config
 from toolrecall.context_tracker import (
     MAX_HINT_PATHS as _MAX_HINT_PATHS,
@@ -92,8 +93,20 @@ class ContextHandlersMixin:
 
     def _format_context_hint(self, result: dict) -> str:
         """Format a context management hint from dirty/clean data."""
-        dirty = result.get("dirty", [])
-        clean = result.get("clean", [])
+        dirty = [
+            safe_p
+            for p in result.get("dirty", [])
+            if p
+            and not _is_sensitive_path(str(p))
+            and (safe_p := _sanitize_path_for_hint(str(p))) is not None
+        ][:_MAX_HINT_PATHS]
+        clean = [
+            safe_p
+            for p in result.get("clean", [])
+            if p
+            and not _is_sensitive_path(str(p))
+            and (safe_p := _sanitize_path_for_hint(str(p))) is not None
+        ][:_MAX_HINT_PATHS]
         if not dirty and not clean:
             return ""
         lines = []

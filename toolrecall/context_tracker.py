@@ -503,8 +503,14 @@ class ContextTracker:
             # re-added the ENTIRE current clean set to the cumulative
             # counter — N polls inflated the total N× the same set
             # (proven live: 82.87M → 165.73M after ONE get_dirty call).
+            ext_paths = {e["path"] for e in self._externally_modified()}
             for p in self._read_set:
-                if p in self._dirty or p in self._banked:
+                if (
+                    p in self._dirty
+                    or p in self._banked
+                    or p in ext_paths
+                    or self._write_seq.get(p, 0) > self._read_seq.get(p, 0)
+                ):
                     continue
                 try:
                     size = os.path.getsize(p)
@@ -736,10 +742,14 @@ class ContextTracker:
             dirty_list = [
                 path for path, info in self._dirty.items() if info.get("tick", 0) >= target
             ]
+            externals = self._externally_modified()
+            ext_paths = {e["path"] for e in externals}
             read_but_not_dirty = [
                 p
                 for p in self._read_set
-                if p not in self._dirty or self._dirty[p].get("tick", 0) < target
+                if (p not in self._dirty or self._dirty[p].get("tick", 0) < target)
+                and p not in ext_paths
+                and self._write_seq.get(p, 0) <= self._read_seq.get(p, 0)
             ]
             clean_list = list(set(read_but_not_dirty))
 
@@ -774,7 +784,6 @@ class ContextTracker:
             # copies. Reported separately — not merged into "dirty", whose
             # checkpoint contract stays daemon-write-scoped; the full list
             # rides in the response (cap on hint TEXT happens daemon-side).
-            externals = self._externally_modified()
             return {
                 "dirty": sorted(dirty_list),
                 "clean": sorted(clean_list),

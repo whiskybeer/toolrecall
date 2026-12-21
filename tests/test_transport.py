@@ -40,6 +40,27 @@ from toolrecall.transport import (
 class TestSocketPath(unittest.TestCase):
     """_default_socket_path() returns correct paths per platform."""
 
+    _ENV_KEYS = (
+        "XDG_RUNTIME_DIR",
+        "TOOLRECALL_PORT",
+        "TOOLRECALL_TRANSPORT",
+        "TOOLRECALL_UDS_PATH",
+    )
+
+    def setUp(self):
+        saved = {k: os.environ.get(k) for k in self._ENV_KEYS}
+
+        def _restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.addCleanup(_restore)
+        for k in self._ENV_KEYS:
+            os.environ.pop(k, None)
+
     def test_posix_default_no_xdg(self):
         """Without XDG_RUNTIME_DIR, path resolves to ~/.toolrecall when no systemd runtime dir.
 
@@ -48,20 +69,12 @@ class TestSocketPath(unittest.TestCase):
         simulates a bare container with no runtime dir to exercise the home
         fallback.
         """
-        old_xdg = os.environ.pop("XDG_RUNTIME_DIR", None)
-        os.environ.pop("TOOLRECALL_PORT", None)
-        os.environ.pop("TOOLRECALL_TRANSPORT", None)
-        os.environ.pop("TOOLRECALL_UDS_PATH", None)
         uid = os.getuid()
-        try:
-            with patch.object(os.path, "isdir", side_effect=lambda p: p != f"/run/user/{uid}"):
-                path = _default_socket_path()
-            self.assertFalse(_is_tcp(path), "POSIX default should be UDS, not TCP")
-            self.assertTrue(path.endswith("toolrecall.sock"), f"Unexpected path: {path}")
-            self.assertIn(".toolrecall", path)
-        finally:
-            if old_xdg:
-                os.environ["XDG_RUNTIME_DIR"] = old_xdg
+        with patch.object(os.path, "isdir", side_effect=lambda p: p != f"/run/user/{uid}"):
+            path = _default_socket_path()
+        self.assertFalse(_is_tcp(path), "POSIX default should be UDS, not TCP")
+        self.assertTrue(path.endswith("toolrecall.sock"), f"Unexpected path: {path}")
+        self.assertIn(".toolrecall", path)
 
     def test_posix_default_no_xdg_prefers_runtime_dir(self):
         """No XDG_RUNTIME_DIR but /run/user/<uid> exists → prefer the runtime-dir socket.
@@ -72,37 +85,23 @@ class TestSocketPath(unittest.TestCase):
         ping the wrong path, think the daemon is down, and auto-start a
         duplicate.
         """
-        old_xdg = os.environ.pop("XDG_RUNTIME_DIR", None)
-        os.environ.pop("TOOLRECALL_TRANSPORT", None)
-        os.environ.pop("TOOLRECALL_UDS_PATH", None)
         uid = os.getuid()
-        try:
-            with patch.object(os.path, "isdir", side_effect=lambda p: p == f"/run/user/{uid}"):
-                path = _default_socket_path()
-            expected = f"/run/user/{uid}/toolrecall.sock"
-            self.assertEqual(
-                path,
-                expected,
-                "client should prefer the systemd runtime-dir socket even with empty XDG",
-            )
-        finally:
-            if old_xdg:
-                os.environ["XDG_RUNTIME_DIR"] = old_xdg
+        with patch.object(os.path, "isdir", side_effect=lambda p: p == f"/run/user/{uid}"):
+            path = _default_socket_path()
+        expected = f"/run/user/{uid}/toolrecall.sock"
+        self.assertEqual(
+            path,
+            expected,
+            "client should prefer the systemd runtime-dir socket even with empty XDG",
+        )
 
     def test_posix_default_with_xdg(self):
         """With XDG_RUNTIME_DIR matching UID, socket sits under that dir."""
         uid = os.getuid()
         expected = f"/run/user/{uid}/toolrecall.sock"
-        old_xdg = os.environ.pop("XDG_RUNTIME_DIR", None)
         os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
-        try:
-            path = _default_socket_path()
-            self.assertIn(expected, path)
-        finally:
-            if old_xdg:
-                os.environ["XDG_RUNTIME_DIR"] = old_xdg
-            else:
-                os.environ.pop("XDG_RUNTIME_DIR", None)
+        path = _default_socket_path()
+        self.assertIn(expected, path)
 
     def test_xdg_mismatch_uses_uid(self):
         """When XDG_RUNTIME_DIR differs from os.getuid(), prefer the UID path.
@@ -113,23 +112,16 @@ class TestSocketPath(unittest.TestCase):
         agree on the socket location.
         """
         uid = os.getuid()
-        old_xdg = os.environ.pop("XDG_RUNTIME_DIR", None)
         wrong_xdg = f"/run/user/{uid + 1}"  # deliberately wrong UID
         os.environ["XDG_RUNTIME_DIR"] = wrong_xdg
-        try:
-            path = _default_socket_path()
-            expected = f"/run/user/{uid}/toolrecall.sock"
-            # Only checks the mismatch logic when the correct dir exists
-            if os.path.exists(f"/run/user/{uid}"):
-                self.assertIn(expected, path, f"Should prefer real UID {uid} over XDG {wrong_xdg}")
-            else:
-                # If the correct dir doesn't exist (e.g. in CI), fall through
-                self.assertIn(wrong_xdg, path)
-        finally:
-            if old_xdg:
-                os.environ["XDG_RUNTIME_DIR"] = old_xdg
-            else:
-                os.environ.pop("XDG_RUNTIME_DIR", None)
+        path = _default_socket_path()
+        expected = f"/run/user/{uid}/toolrecall.sock"
+        # Only checks the mismatch logic when the correct dir exists
+        if os.path.exists(f"/run/user/{uid}"):
+            self.assertIn(expected, path, f"Should prefer real UID {uid} over XDG {wrong_xdg}")
+        else:
+            # If the correct dir doesn't exist (e.g. in CI), fall through
+            self.assertIn(wrong_xdg, path)
 
     def test_windows_default_returns_tcp(self):
         """On Windows, default path is tcp://127.0.0.1:8568."""

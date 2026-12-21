@@ -42,6 +42,7 @@ from collections import OrderedDict
 
 from typing import TYPE_CHECKING
 
+from toolrecall import provenance
 from toolrecall.lazylog import get_logger as _get_logger
 
 if TYPE_CHECKING:
@@ -534,7 +535,6 @@ def _serve_local(entry, path_str: str, mode, mode_kind: str, args, kwargs):
                 # an old daemon, which unlinks the kept temp files — a handle
                 # already open survives that (POSIX), a path lookup does not.
                 handle = _original_open(stub_tmp, serve_mode, *args, **kwargs)
-                _local_count(path_str, entry.get("tokens", 0), entry.get("source", ""))
                 return handle
     handle = _original_open(entry["tmp"], serve_mode, *args, **kwargs)
     _local_count(path_str, entry.get("tokens", 0), entry.get("source", ""))
@@ -586,23 +586,9 @@ _AGENT_ENV_MARKERS = (
 
 # Directory markers for code the agent runs WITH, not code it authored.
 # Reads from these trees almost never enter LLM context.
-_LIBRARY_DIR_MARKERS = (
-    "/site-packages/",
-    "/dist-packages/",
-    "/node_modules/",
-    "/.venv/",
-    "/venv/",
-    "/virtualenvs/",
-    "/__pycache__/",
-    "/.tox/",
-    "/.nox/",
-    "/.mypy_cache/",
-    "/.pytest_cache/",
-    "/.ruff_cache/",
-    "/.git/",
-    "/vendor/",
-    "/.hermes/",  # agent home data (sessions, cache) — daemon-side reads
-)
+# One owner for the path-provenance lists: toolrecall/provenance.py.
+# These aliases keep existing importers and tests working unchanged.
+_LIBRARY_DIR_MARKERS = provenance.LIBRARY_DIR_MARKERS
 
 # Paths whose CONTENT never enters a model context, even when an AGENT
 # process reads them. Deliberately separate from _LIBRARY_DIR_MARKERS:
@@ -612,21 +598,8 @@ _LIBRARY_DIR_MARKERS = (
 # that were never going to be sent.
 # System directories are matched as ROOT prefixes only: a project's own
 # "etc/" or "opt/" folder (/home/me/app/etc/settings.py) is agent context.
-_NON_CONTEXT_ROOT_PREFIXES = (
-    "/etc/",
-    "/usr/lib/",
-    "/usr/share/",
-    "/usr/local/lib/",
-    "/opt/",
-)
-# Hidden per-user tool dirs and PEP 582 package dirs: distinctive enough to
-# match anywhere in the path.
-_NON_CONTEXT_DIR_MARKERS = (
-    "/.local/bin/",
-    "/.cargo/bin/",
-    "/.npm/",
-    "/__pypackages__/",
-)
+_NON_CONTEXT_ROOT_PREFIXES = provenance.NON_CONTEXT_ROOT_PREFIXES
+_NON_CONTEXT_DIR_MARKERS = provenance.NON_CONTEXT_DIR_MARKERS
 
 # Binary-ish suffixes: content the model would never read as text.
 _BINARY_SUFFIXES = frozenset(
@@ -790,33 +763,30 @@ def _tag_source_mode() -> str:
 
 def _looks_like_library_path(path: str) -> bool:
     """True for vendored/package trees — run by the process, not read by the model."""
-    norm = path.replace(os.sep, "/")
-    # Markers are matched against the path RELATIVE to the tempdir: when
-    # TMPDIR nests inside an agent-home tree (Hermes scratch:
-    # TMPDIR=~/.hermes/cache/scratch), the tempdir prefix itself satisfies
-    # position-independent markers (/.hermes/) and agent-authored ephemeral
-    # files classify "shim". Library STRUCTURE inside the tempdir
-    # (simulated venvs: <tmp>/site-packages/...) still matches after the
-    # strip — only the tempdir's own path stops counting.
-    try:
-        import tempfile
-
-        tmp = os.path.realpath(tempfile.gettempdir())
-        real = os.path.realpath(path)
-        if real == tmp or real.startswith(tmp + os.sep):
-            rel = os.path.relpath(real, tmp).replace(os.sep, "/")
-            norm = rel
-    except OSError:
-        pass
-    return any(marker in norm for marker in _LIBRARY_DIR_MARKERS)
+    return provenance.looks_like_library_path(path)
 
 
 def _is_non_context_path(path: str) -> bool:
     """True when the path's content can never be a model context."""
-    norm = os.path.abspath(path).replace(os.sep, "/")
-    if norm.startswith(_NON_CONTEXT_ROOT_PREFIXES):
-        return True
-    return any(marker in norm for marker in _NON_CONTEXT_DIR_MARKERS)
+    return provenance.is_non_context_path(path)
+
+
+def _is_config_load_read() -> bool:
+    """True while this process is inside a ToolRecall Config load.
+
+    A read performed by the tool's OWN loader is a dependency read — the bytes
+    go into tomllib, never into a model context — even when the process
+    inherited an agent env marker. Measured 2026-12-02: package-config reads
+    were 1,417 of 1,427 ``mcp_dedup`` rows over four days, across every
+    checkout, all from short-lived processes that merely imported toolrecall;
+    tagged ``agent_tool`` they were priced as avoided prompt tokens.
+
+    Deliberately narrow: an agent that opens the same file OUTSIDE a config
+    load is still ``agent_tool`` (tests/test_shim_tagging.py keeps that
+    contract), so the development workflow for toolrecall's own config is
+    untouched.
+    """
+    return bool(getattr(sys.modules.get("toolrecall.config"), "_LOAD_DEPTH", 0))
 
 
 def _tag_source_for(path: str) -> str:
@@ -842,6 +812,9 @@ def _tag_source_for(path: str) -> str:
         return "agent_tool"
     # ── auto gate (AND-gate, fail closed) ──
     if not _process_is_agent():
+        return "shim"
+    if _is_config_load_read():
+        # The tool loading its own TOML — a dependency read, not a tool result.
         return "shim"
     if _looks_like_library_path(path):
         return "shim"

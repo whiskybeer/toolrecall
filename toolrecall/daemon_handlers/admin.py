@@ -196,9 +196,9 @@ class AdminHandlersMixin:
         )
         if entry is not None:
             # Accounting: a get hit = tokens served from the recall sink
-            # that would have been re-sent into the context.
+            # (IO avoidance, not guaranteed LLM-context elimination on its own).
             tokens = int(entry.get("tokens") or 0)
-            _cache_record("recall", hit=True, io_tokens_saved=tokens, context_tokens=tokens)
+            _cache_record("recall", hit=True, io_tokens_saved=tokens, context_tokens=0)
         return {"entry": entry}
 
     def _handle_spill_output(self, req: dict) -> dict:

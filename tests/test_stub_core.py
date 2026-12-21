@@ -116,14 +116,46 @@ class TestFileStubSession(StubSessionTestCase):
         p = self._path()
         s.maybe_stub(p, self.BODY)
         self.assertIsNotNone(s.maybe_stub(p, self.BODY))
-        # age the last full send beyond the TTL
+        # age the LEASE (time since the agent last saw this file) beyond the TTL:
+        # the TTL runs from the last send, not from the first one.
         key = os.path.realpath(p)
-        s._session[key]["full_sent_at"] -= s.ttl_s + 1
+        s._session[key]["last_served_at"] -= s.ttl_s + 1
         # expiry → full send; the streak restarts (streak predating the
         # gap says nothing about what the agent holds now)
         self.assertIsNone(s.maybe_stub(p, self.BODY))
         self.assertEqual(s._session[key]["consecutive"], 0)
         self.assertIsNotNone(s.maybe_stub(p, self.BODY))
+
+    def test_hit_extends_lease_beyond_ttl(self):
+        """A file touched continuously must not re-send because its first send is old.
+
+        Measured motivation: 36 of 648 decisions in a week were `stale:ttl`
+        though the session was still working the same file; the wall clock had
+        simply moved past the window since the FIRST send.
+        """
+        s = self._session(ttl_s=100)
+        p = self._path()
+        key = os.path.realpath(p)
+        s.maybe_stub(p, self.BODY)  # full send, lease starts
+        # the session keeps touching the file just inside the window
+        for _ in range(3):
+            s._session[key]["last_served_at"] -= s.ttl_s - 10
+            s._session[key]["consecutive"] = 0
+            self.assertIsNotNone(s.maybe_stub(p, self.BODY))
+        # the first send is now far older than the TTL, the lease is not
+        s._session[key]["full_sent_at"] -= 10 * s.ttl_s
+        s._session[key]["consecutive"] = 0
+        self.assertIsNotNone(s.maybe_stub(p, self.BODY))
+
+    def test_idle_lease_expires_even_if_streak_was_hot(self):
+        s = self._session(ttl_s=100)
+        p = self._path()
+        key = os.path.realpath(p)
+        s.maybe_stub(p, self.BODY)
+        self.assertIsNotNone(s.maybe_stub(p, self.BODY))
+        s._session[key]["last_served_at"] -= s.ttl_s + 1
+        self.assertIsNone(s.maybe_stub(p, self.BODY))
+        self.assertEqual(s._session[key]["consecutive"], 0)
 
     def test_reset_path_clears_state(self):
         s = self._session()

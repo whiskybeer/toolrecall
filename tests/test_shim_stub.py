@@ -12,6 +12,7 @@ invalidate-reset, and the end-to-end native-open path.
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import toolrecall.shim as shim_mod
 import toolrecall.shim_stub as stub_mod
@@ -24,7 +25,12 @@ class _InstanceGuard:
         self._inst = stub_mod._instance
         self._env = {
             k: os.environ.get(k)
-            for k in ("TOOLRECALL_SHIM_STUB", "TOOLRECALL_SHIM_STUB_TTL", "TOOLRECALL_CONFIG")
+            for k in (
+                "TOOLRECALL_SHIM_STUB",
+                "TOOLRECALL_SHIM_STUB_TTL",
+                "TOOLRECALL_SHIM_STUB_MAX_CONSECUTIVE",
+                "TOOLRECALL_CONFIG",
+            )
         }
         stub_mod._instance = None
         for k in self._env:
@@ -198,8 +204,7 @@ class TestShimStubWiring(unittest.TestCase):
         # (a stub served to a gateway's own config re-read corrupted its
         # YAML parse). The agent-tool gate is pinned separately below.
         p = self._probe()
-        shim_mod._SKIP_PREFIXES = []
-        shim_mod._TR = {
+        fake_tr = {
             "read": lambda pp, **kw: {
                 "cached": True,
                 "content": self.BODY,
@@ -208,7 +213,11 @@ class TestShimStubWiring(unittest.TestCase):
             }
         }
 
-        with unittest.mock.patch.object(shim_mod, "_process_is_agent", return_value=True):
+        with (
+            mock.patch.object(shim_mod, "_SKIP_PREFIXES", []),
+            mock.patch.object(shim_mod, "_TR", fake_tr),
+            mock.patch.object(shim_mod, "_process_is_agent", return_value=True),
+        ):
             h1 = shim_mod._shim_open(p, "rb")
             d1 = h1.read()
             h1.close()
@@ -225,8 +234,7 @@ class TestShimStubWiring(unittest.TestCase):
         # YAML — parse failure + config-recovery backups. Infra reads must
         # always serve FULL cached content, no stub, regardless of TTL.
         p = self._probe()
-        shim_mod._SKIP_PREFIXES = []
-        shim_mod._TR = {
+        fake_tr = {
             "read": lambda pp, **kw: {
                 "cached": True,
                 "content": self.BODY,
@@ -234,11 +242,15 @@ class TestShimStubWiring(unittest.TestCase):
                 "source": "shim",
             }
         }
-        for _ in range(4):  # far past the 2-stub cap
-            h = shim_mod._shim_open(p, "rb")
-            d = h.read()
-            h.close()
-            self.assertEqual(d, self.BODY.encode())
+        with (
+            mock.patch.object(shim_mod, "_SKIP_PREFIXES", []),
+            mock.patch.object(shim_mod, "_TR", fake_tr),
+        ):
+            for _ in range(4):  # far past the 2-stub cap
+                h = shim_mod._shim_open(p, "rb")
+                d = h.read()
+                h.close()
+                self.assertEqual(d, self.BODY.encode())
 
 
 if __name__ == "__main__":

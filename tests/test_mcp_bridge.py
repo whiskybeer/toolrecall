@@ -722,6 +722,55 @@ class TestMCPBridgeProtocol(unittest.TestCase):
         self.assertIn("access denied", resp["error"]["message"])
 
 
+class TestMeasuredCounterPath(unittest.TestCase):
+    """The access_log.path column is an identifier, not a message.
+
+    Regression: 2026-12-02 the bridge logged path=f"{path} (stub: {note})", so
+    stub rows carried the whole stub sentence in the path field and every
+    path-based analysis (plumbing filters, repeat attribution) saw polluted
+    keys.
+    """
+
+    def _bridge(self):
+        from toolrecall.mcp_bridge import MCPBridge
+
+        bridge = MCPBridge.__new__(MCPBridge)
+        self.calls = []
+
+        def fake_uds(cmd, **kwargs):
+            self.calls.append((cmd, kwargs))
+            return {}
+
+        bridge._uds_request = fake_uds  # type: ignore[method-assign]
+        return bridge
+
+    def test_stub_note_never_lands_in_path(self):
+        bridge = self._bridge()
+        bridge._count_measured(
+            tokens=5992,
+            log_path="/home/user/toolrecall/toolrecall/config.toml",
+            note="File unchanged; see earlier read. If you no longer have it, pass bypass_cache=true.",
+        )
+        self.assertEqual(len(self.calls), 1)
+        cmd, kwargs = self.calls[0]
+        self.assertEqual(cmd, "dedup_tokens")
+        self.assertEqual(kwargs["path"], "/home/user/toolrecall/toolrecall/config.toml")
+        self.assertNotIn("stub:", kwargs["path"])
+        self.assertNotIn("bypass_cache", kwargs["path"])
+
+    def test_category_and_client_unchanged(self):
+        bridge = self._bridge()
+        for kind, expected in (
+            ("stub", "mcp_dedup"),
+            ("delta", "mcp_delta"),
+            ("incremental", "incremental_reads"),
+        ):
+            self.calls.clear()
+            bridge._count_measured(tokens=10, log_path="/x/y.py", kind=kind)
+            self.assertEqual(self.calls[0][1]["category"], expected)
+            self.assertEqual(self.calls[0][1]["client"], "stub:bridge")
+
+
 class TestToolDefinitions(unittest.TestCase):
     """TOOL_DEFINITIONS contains valid schemas for all 22 tools."""
 

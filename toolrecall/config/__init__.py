@@ -17,7 +17,9 @@ Subsystem property groups live in:
 
 import os
 import sys
+import copy
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 # tomllib is Python 3.11+ stdlib; fall back to tomli (3.7+) for older Pythons
@@ -43,6 +45,47 @@ from toolrecall.config.views import (  # noqa: F401
 )
 from toolrecall.mcp_registry import resolve_server as _resolve_mcp_server  # noqa: F401
 
+#: Non-zero while a Config is reading TOML. The in-process shim consults it so
+#: reads performed by the tool's own loader stay source="shim" (dependency),
+#: never "agent_tool" (model context) — see shim._is_config_load_read.
+_LOAD_DEPTH = 0
+
+#: Parsed-TOML memo, keyed by path → ((mtime_ns, size, inode), parsed dict).
+#: ``load_config()`` is not a once-per-process call in practice: ``_db()``
+#: reloads it when ``TOOLRECALL_CACHE_DB`` changes, so a test suite that pins a
+#: fresh DB per test re-reads and re-parses the same unchanged files once or
+#: twice per test (~7 ms each, measured). Parsing is the expensive part; the
+#: merge/env-override/path-expansion below stay uncached because they are
+#: per-call semantics.
+_TOML_CACHE: dict[str, tuple[tuple[int, int, int], dict]] = {}
+_TOML_CACHE_LOCK = RLock()
+_TOML_CACHE_MAX = 64
+
+
+def _parse_toml_cached(p: Path) -> dict:
+    """Parse a TOML file, memoised on its (mtime_ns, size, inode).
+
+    Returns a fresh deep copy: ``_deep_merge`` and ``_expand_paths`` mutate
+    their input in place, so handing out the cached object would corrupt the
+    entry for every later load. OSError propagates — callers already turn a
+    broken config file into a loud fail-open warning, and swallowing the error
+    here would silently pick package defaults instead.
+    """
+    st = p.stat()
+    key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    name = str(p)
+    with _TOML_CACHE_LOCK:
+        hit = _TOML_CACHE.get(name)
+    if hit is not None and hit[0] == key:
+        return copy.deepcopy(hit[1])
+    with open(p, "rb") as f:
+        parsed = tomllib.load(f)
+    with _TOML_CACHE_LOCK:
+        if len(_TOML_CACHE) >= _TOML_CACHE_MAX:
+            _TOML_CACHE.clear()
+        _TOML_CACHE[name] = (key, parsed)
+    return copy.deepcopy(parsed)
+
 
 class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConfigMixin):
     """ToolRecall configuration — load once, access via attributes.
@@ -52,7 +95,18 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
     """
 
     def __init__(self, path: str | None = None):
-        self._data = self._load(path)
+        global _LOAD_DEPTH
+        # Mark the window in which Config reads TOML so the in-process shim can
+        # tell a dependency read from an agent tool result. Without it a
+        # short-lived process that merely imports toolrecall (report scripts,
+        # tests, benched CLIs) re-reads the package defaults through the shim,
+        # inherits the agent env marker, and gets stubbed + counted as avoided
+        # prompt tokens — bytes no model ever saw. See shim._is_config_load_read.
+        _LOAD_DEPTH += 1
+        try:
+            self._data = self._load(path)
+        finally:
+            _LOAD_DEPTH -= 1
         self._expand_paths()
         # Wire [norm] into the normalizer's module defaults (B1): the keys
         # were plumbed (ENV_MAP, schema, norm_* properties) but no consumer
@@ -67,8 +121,7 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
     def _load(self, path: str | None = None) -> dict:
         pkg_default = Path(__file__).parent.parent / "config.toml"
         try:
-            with open(pkg_default, "rb") as f:
-                config = tomllib.load(f)
+            config = _parse_toml_cached(pkg_default)
         except Exception:
             config = {}
 
@@ -87,8 +140,7 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
         for p in paths:
             if p.exists():
                 try:
-                    with open(p, "rb") as f:
-                        user = tomllib.load(f)
+                    user = _parse_toml_cached(p)
                     self._warn_unknown_keys(config, user, str(p))
                     self._deep_merge(config, user)
                 except Exception as e:
@@ -138,6 +190,7 @@ class Config(StorageConfigMixin, NetworkConfigMixin, McpConfigMixin, RuntimeConf
                 "fuzzy_threshold",
                 "max_file_mb",
                 "access_log_keep",
+                "access_log_money_keep_days",
                 "access_log_prune_interval",
                 "api_cache_max_body_mb",
                 "vacuum_min_free_mb",

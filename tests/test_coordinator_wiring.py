@@ -125,7 +125,7 @@ def test_daemon_ping_and_dedup_and_api_check(monkeypatch, tmp_path):
     assert d_resp["category"] == "incremental_reads"
 
     stats = get_stats()
-    assert stats["incremental_reads"]["hits"] == 1
+    assert stats["incremental_reads"]["hits"] == 0
     assert stats["incremental_reads"]["tokens_not_sent_measured"] == 420
 
     # Invalid category falls back cleanly to mcp_dedup

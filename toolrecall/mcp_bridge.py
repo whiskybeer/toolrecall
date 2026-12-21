@@ -460,6 +460,7 @@ class MCPBridge:
             min_chars=0,
             note_fn=note_mcp,
             counter_fn=self._count_measured,
+            decline_fn=self._count_declined,
             # The same horizon as the TTL, expressed in what actually pushes
             # old results out of a transcript — calls emitted and tokens
             # emitted since the full copy was sent. Wall clock alone over-keeps
@@ -620,6 +621,7 @@ class MCPBridge:
                 allow_paths=inc_paths,
             )
             if inc is not None:
+                self._stubs.record_agent_write(path, content)
                 if inc.get("tokens_avoided", 0) > 0:
                     self._count_measured(inc["tokens_avoided"], path, kind="incremental")
                 self._stubs.tick(self._format_result(inc))
@@ -629,6 +631,19 @@ class MCPBridge:
         presented = decision if decision is not None else looked
         self._stubs.tick(self._format_result(presented))
         if decision is None:
+            if (
+                inc_sess is not None
+                and not ranged
+                and body.get("cached") is not False
+                and inc_enabled
+            ):
+                inc_sess.present(
+                    path,
+                    content,
+                    enabled=inc_enabled,
+                    min_bytes=inc_min_bytes,
+                    allow_paths=inc_paths,
+                )
             return {"result": looked} if ranged else resp
         if decision.get("unchanged"):
             out = {"unchanged": True, "note": decision["note"]}
@@ -683,6 +698,23 @@ class MCPBridge:
             }
         }
 
+    def _count_declined(self, reason: str, path: str, tokens: int) -> None:
+        """Report a repeat read served in full (funnel loss side).
+
+        One send per declined read — the bridge already talks to the daemon on
+        the same read path, so batching would add state without saving a round
+        trip. Best-effort: a reporting failure must never break a read.
+        """
+        try:
+            self._uds_request(
+                "stub_declined",
+                entries=[{"path": path, "reason": reason, "tokens": int(tokens)}],
+            )
+        except Exception:  # noqa: BLE001 — reporting never breaks a read
+            log.debug(
+                "stub decline report failed (path=%s, reason=%s)", path, reason, exc_info=True
+            )
+
     def _count_measured(
         self, tokens: int, log_path: str, note: str = "", kind: str = "stub"
     ) -> None:
@@ -705,14 +737,16 @@ class MCPBridge:
             self._uds_request(
                 "dedup_tokens",
                 tokens=int(tokens),
-                path=f"{log_path} (stub: {note})" if note else log_path,
+                path=log_path,
                 category=cat,
                 client="stub:bridge",
             )
         except Exception:
             # "measured-tier", not the wire cmd name — semgrep p/python flags
             # the substring "token" in a log call as credential-disclosure.
-            log.debug("measured-tier counter failed (path=%s)", log_path, exc_info=True)
+            log.debug(
+                "measured-tier counter failed (path=%s note=%s)", log_path, note, exc_info=True
+            )
 
     def _resolve_agent_id(self) -> str:
         """Resolve agent identity from environment or clientInfo handshake.

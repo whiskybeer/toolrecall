@@ -103,7 +103,7 @@ class TestTagSourceGate(unittest.TestCase):
         """Keep the ToolRecall development workflow; do not exclude its whole tree."""
         os.environ["HERMES_SESSION_ID"] = "s"
         self.assertEqual(
-            _tag_source_for("/home/hermes/toolrecall/toolrecall/config.toml"),
+            _tag_source_for("/home/user/toolrecall/toolrecall/config.toml"),
             "agent_tool",
         )
 
@@ -111,6 +111,58 @@ class TestTagSourceGate(unittest.TestCase):
         """Project files read by agents are still valid agent-tool content."""
         os.environ["HERMES_SESSION_ID"] = "s"
         self.assertEqual(_tag_source_for("/home/u/project/module.py"), "agent_tool")
+
+    # ── config-load window: dependency reads inside an agent process ──
+
+    def test_reads_during_a_config_load_stay_shim(self):
+        """The loader's own TOML read is a dependency read, not model context."""
+        import toolrecall.config as cfgmod
+
+        os.environ["HERMES_SESSION_ID"] = "s"
+        cfgmod._LOAD_DEPTH += 1
+        try:
+            self.assertEqual(
+                _tag_source_for("/home/user/toolrecall/toolrecall/config.toml"), "shim"
+            )
+            self.assertEqual(_tag_source_for("/home/u/project/main.py"), "shim")
+        finally:
+            cfgmod._LOAD_DEPTH -= 1
+        # Outside the window the same file is agent context again — the
+        # development workflow for toolrecall's own config is untouched.
+        self.assertEqual(
+            _tag_source_for("/home/user/toolrecall/toolrecall/config.toml"),
+            "agent_tool",
+        )
+
+    def test_a_real_config_load_tags_its_own_read_as_shim(self):
+        """E2E: the gate sees the open inside Config._load, and it closes after."""
+        import toolrecall.config as cfgmod
+
+        os.environ["HERMES_SESSION_ID"] = "s"
+        shim_mod._agent_process_cache = None
+        # A steady-state process has already resolved its tag mode; prewarm it
+        # so the peek below does not start a nested config load (a real process
+        # resolves the mode on its first shim read, long before this point).
+        shim_mod._tag_source_mode_cache = "auto"
+        pkg_cfg = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(cfgmod.__file__))), "config.toml"
+        )
+        seen = {}
+        real_load = cfgmod.Config._load
+
+        def peek(self, path=None):
+            seen["tag"] = _tag_source_for(pkg_cfg)
+            seen["depth"] = cfgmod._LOAD_DEPTH
+            return real_load(self, path)
+
+        cfgmod.Config._load = peek
+        try:
+            cfgmod.load_config()
+        finally:
+            cfgmod.Config._load = real_load
+        self.assertEqual(seen.get("tag"), "shim")
+        self.assertGreaterEqual(seen.get("depth", 0), 1)
+        self.assertEqual(cfgmod._LOAD_DEPTH, 0)
 
     # ── binary-suffix gate ──
 
@@ -187,6 +239,10 @@ class TestShimOpenRouting(unittest.TestCase):
         self._saved_environ = os.environ.copy()
         for key in [k for k in os.environ if k.startswith("HERMES_")]:
             del os.environ[key]
+        # This class asserts the DEFAULT tag-source behaviour, so it must not
+        # inherit the suite-wide "never" default that conftest sets for test
+        # processes (see conftest: tests are not model context).
+        os.environ.pop("TOOLRECALL_SHIM_TAG_SOURCE", None)
 
     def tearDown(self):
         (
@@ -306,7 +362,7 @@ class TestTagHotPathBudget(unittest.TestCase):
                 patch("os.stat", _counting_stat),
                 patch("os.path.getsize", lambda p: (stats.__setitem__(0, stats[0] + 1), 64)[1]),
             ):
-                _tag_source_for("/home/hermes/toolrecall/toolrecall/shim.py")
+                _tag_source_for("/home/user/toolrecall/toolrecall/shim.py")
         finally:
             shim_mod._agent_process_cache, shim_mod._tag_source_mode_cache = saved
         self.assertEqual(opens, [])

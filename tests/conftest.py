@@ -60,6 +60,12 @@ os.environ["TOOLRECALL_NO_AUTOSTART"] = "1"
 # two apart at a glance (test-suite "tracker snapshot saved: 0 read paths"
 # lines were twice misread as a dead production flow — 2026-09-15).
 os.environ["TOOLRECALL_HERMETIC"] = "1"
+# Test processes are not model context. A pytest run inherits the agent env
+# markers (HERMES_SESSION_ID etc.), so reads of the package's own files were
+# booked as agent stubs: 12 of the 26 stub rows on 2026-12-02 came from test
+# processes re-reading toolrecall/config.toml (7,989 B each). Tests must never
+# contribute to savings numbers. setdefault, so an explicit dev override wins.
+os.environ.setdefault("TOOLRECALL_SHIM_TAG_SOURCE", "never")
 # Hermetic DBs at collection time: avoid importing cache.py against live ~/.toolrecall
 os.environ.setdefault(
     "TOOLRECALL_CACHE_DB",
