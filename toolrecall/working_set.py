@@ -1206,8 +1206,9 @@ def _candidate_from_tool_msg(
             (w_idx for wp, w_idx in latest_write.items() if _paths_collide(norm, wp)),
             default=-1,
         )
+        superseded = superseded_write > index or _span_superseded_by_later(
+            span, latest_read.get(norm, ()), index
         )
-        superseded = superseded_write > index or _span_superseded_by_later(span, latest_read.get(norm, ()), index)
         if superseded:
             return EvictionCandidate(
                 index=index,

@@ -279,6 +279,8 @@ class TestProxyGeminiEndToEnd(unittest.TestCase):
             os.environ,
             {
                 "TOOLRECALL_FORWARD_WORKING_SET": "true",
+                "TOOLRECALL_FORWARD_WORKING_SET_GEMINI": "true",
+                "TOOLRECALL_FORWARD_IMPLICIT_ROUTING": "1",
                 "TOOLRECALL_WORKING_SET_CONFIG": str(self.cfg_path),
                 "TOOLRECALL_WORKING_SET_DECISIONS": self.dec_path,
                 "TOOLRECALL_WORKING_SET_STATE": self.state_path,

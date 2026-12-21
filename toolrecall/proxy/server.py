@@ -55,7 +55,6 @@ from toolrecall.proxy.dedup_policy import (
     _forward_breakers,
     _is_dedup_path,
     _is_gemini_generate_path,
-    _is_gemini_stream_path,
     _is_working_set_path,
     _maybe_dedup_body,
     _resilience_flag,
@@ -222,7 +221,9 @@ def _host_allowed(host: str) -> bool:
     bare = host.split(":", 1)[0].lower().rstrip(".")
     only = os.environ.get("TOOLRECALL_FORWARD_ONLY_HOSTS", "").strip()
     if only:
-        allowed = {h.strip().split(":", 1)[0].lower().rstrip(".") for h in only.split(",") if h.strip()}
+        allowed = {
+            h.strip().split(":", 1)[0].lower().rstrip(".") for h in only.split(",") if h.strip()
+        }
         return bare in allowed
     return bare in FORWARD_HOSTS
 
@@ -546,7 +547,10 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             return False
         port = target_host.rsplit("]", 1)[-1].rpartition(":")[2] if ":" in target_host else ""
         try:
-            own = int(self.server.server_address[1])
+            addr = self.server.server_address
+            if not isinstance(addr, tuple) or len(addr) < 2:
+                return False
+            own = int(addr[1])
         except Exception:  # noqa: BLE001 - handler built without a server (tests)
             return False
         return port.isdigit() and int(port) == own
@@ -701,7 +705,6 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     # Defer recording until we know the request is NOT served as an
                     # api_cache HIT, so cached replays never double-count dedup_stats.
                     self._request_dedup_by_tool = dict(_dedup_stats.get("by_tool") or {})
-
 
             # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
             if (

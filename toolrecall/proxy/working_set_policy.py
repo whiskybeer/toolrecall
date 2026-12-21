@@ -94,12 +94,15 @@ def _infer_provider_ratio_key(
     *,
     is_anthropic: bool = False,
     is_1h_ttl: bool = False,
+    is_gemini: bool = False,
     upstream_host: str = "",
     model: str = "",
     provider_hint: str = "",
 ) -> str:
     if is_anthropic:
         return "anthropic_1h" if is_1h_ttl else "anthropic_5m"
+    if is_gemini:
+        return "google_gemini"
     hint = (provider_hint or "").strip().lower()
     host = (upstream_host or "").strip().lower()
     mod = (model or "").strip().lower()
@@ -296,6 +299,7 @@ def resolve_cache_ratio(
     explicit_keys: set[str] | frozenset[str] = frozenset(),
     is_anthropic: bool = False,
     is_1h_ttl: bool = False,
+    is_gemini: bool = False,
     upstream_host: str = "",
     model: str = "",
     provider_hint: str = "",
@@ -323,6 +327,7 @@ def resolve_cache_ratio(
     inferred = _infer_provider_ratio_key(
         is_anthropic=is_anthropic,
         is_1h_ttl=is_1h_ttl,
+        is_gemini=is_gemini,
         upstream_host=upstream_host,
         model=model,
         provider_hint=provider_hint,
@@ -480,10 +485,10 @@ def _load_ws_config(
     *,
     is_anthropic: bool = False,
     is_1h_ttl: bool = False,
+    is_gemini: bool = False,
     upstream_host: str = "",
     model: str = "",
     provider_hint: str = "",
-    is_gemini: bool = False,
 ) -> dict[str, Any]:
     cfg = dict(_DEFAULTS)
     cfg["anthropic_enabled"] = _working_set_anthropic_enabled()
@@ -521,6 +526,7 @@ def _load_ws_config(
         explicit_keys=explicit_keys,
         is_anthropic=is_anthropic,
         is_1h_ttl=is_1h_ttl,
+        is_gemini=is_gemini,
         upstream_host=upstream_host,
         model=model,
         provider_hint=provider_hint,

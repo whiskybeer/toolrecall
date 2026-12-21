@@ -290,11 +290,12 @@ def run_replay_eval(
         "TOOLRECALL_WORKING_SET_STATE",
         "TOOLRECALL_DATA_DIR",
         "TOOLRECALL_FORWARD_WORKING_SET",
+        "TOOLRECALL_FORWARD_WORKING_SET_GEMINI",
     )
     saved_env = {k: os.environ.get(k) for k in env_keys}
     with tempfile.TemporaryDirectory(prefix="tr_agy_replay_eval_") as tmpdir:
         tmp = Path(tmpdir)
-        cfg: dict[str, Any] = {"enabled": True}
+        cfg: dict[str, Any] = {"enabled": True, "min_wave_gap_messages": 0}
         if trigger_tokens is not None:
             cfg["trigger_tokens"] = trigger_tokens
         if target_tokens is not None:
@@ -324,6 +325,7 @@ def run_replay_eval(
             total_replayed = 0
             wave_rebuild_tok = 0
 
+            os.environ["TOOLRECALL_FORWARD_WORKING_SET_GEMINI"] = "1"
             for turn_idx, env in enumerate(turns):
                 raw = json.dumps(env, ensure_ascii=False).encode("utf-8")
                 res_b = ws.resident_tokens(env["contents"])

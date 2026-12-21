@@ -509,12 +509,12 @@ class TestProxyWorkingSetGeminiPolicy(unittest.TestCase):
     def test_gemini_cache_ratio_default_and_override(self):
         import toolrecall.config as tr_cfg
 
-        # No cache_ratio in config -> Gemini defaults to 0.05 (20:1)
+        # No cache_ratio in config -> Gemini uses provider-scoped default (google_gemini: 0.25)
         self.cfg_path.write_text(json.dumps({"enabled": True}), encoding="utf-8")
         with patch.object(tr_cfg, "DEFAULT_PATHS", []):
             cfg_gem = ws_policy._load_ws_config(is_gemini=True)
             cfg_oai = ws_policy._load_ws_config()
-        self.assertEqual(cfg_gem["cache_ratio"], 0.05)
+        self.assertEqual(cfg_gem["cache_ratio"], 0.25)
         self.assertEqual(cfg_oai["cache_ratio"], 0.10)
         self.assertEqual(cfg_gem["trigger_tokens"], 60_000)
 
@@ -570,6 +570,7 @@ class TestProxyWorkingSetGeminiPolicy(unittest.TestCase):
                 {
                     "enabled": True,
                     "gemini_enabled": True,
+                    "cache_ratio": 0.05,
                     "trigger_tokens": 500,
                     "target_tokens": 100,
                     "min_batch_tokens": 500,

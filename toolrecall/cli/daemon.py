@@ -442,7 +442,9 @@ def cmd_daemon():
         print("  • Forward proxy: http://127.0.0.1:8569 (caches API responses)")
         print("  • Use --foreground to run in terminal (not daemonized)")
         print()
-        print("Then point agents at it, naming the upstream: OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1")
+        print(
+            "Then point agents at it, naming the upstream: OPENAI_BASE_URL=http://127.0.0.1:8569/t/api.openai.com/v1"
+        )
         return
 
     # Accept both --stop (flag) and "stop" (positional subcommand)

@@ -2,31 +2,13 @@
 
 ## [Unreleased]
 
-### Added
-- **`toolrecall security-audit` — a read-only posture check against the nine-item
-  agent-risk checklist.** `toolrecall/security_audit.py`; exit `1` on any
-  `CRITICAL`, `2` on `WARN` with `--strict`, `--json` for machines, `--db` to
-  audit a backup. Verdicts are `OK` / `WARN` / `CRITICAL` / `SCOPE-OUT` /
-  `NOT-IMPLEMENTED`, and every verdict carries the config value or row count
-  behind it. Severity follows exposure, not the setting alone: a broad
-  `allowed_paths` + `allow_terminal` behind the local socket is `WARN`, the same
-  gate with `[network] enabled` is `CRITICAL`.
-  - Two probes deliberately detect instead of assume. `mcp_cache` has no `ns`
-    column on every schema version, so shared-scope counts fall back to "one
-    shared namespace" rather than reporting zero shared rows and reading as
-    safe; and the loop check reports `NOT-IMPLEMENTED` instead of inferring
-    safety from the absence of a guard.
-  - The fix hints name only what exists today: the `file_cache` retention gap
-    says "no age-based purge ships yet" rather than suggesting a flag that is
-    not shipped yet.
-  - Docs: `docs/SECURITY_AUDIT.md` (crosswalk + severity rationale) and
-    SECURITY.md §10, which lists the three risks a cache *amplifies* — runaway
-    loops, side channels, and the lifetime of a poisoned observation.
-  - Tests: tests/test_security_audit.py (19).
-
 ## [0.8.30] — 2026-12-21
 
 ### Added
+- **`toolrecall security-audit` — a read-only posture check against the nine-item agent-risk checklist.** `toolrecall/security_audit.py`; exit `1` on any `CRITICAL`, `2` on `WARN` with `--strict`, `--json` for machines, `--db` to audit a backup. Verdicts are `OK` / `WARN` / `CRITICAL` / `SCOPE-OUT` / `NOT-IMPLEMENTED`, and every verdict carries the config value or row count behind it. Docs: `docs/SECURITY_AUDIT.md` and `SECURITY.md` §10. Tests: tests/test_security_audit.py (19).
+- **Local operational metrics (`toolrecall/telemetry/local_metrics.py`).** Tracks proxy latency/TTFT/overhead, upstream errors/retries, security gate events, egress events, and MCP multiplexer health in SQLite and surfaces them in `status`, `stats`, and `top`. Tests: tests/test_proxy_local_metrics.py, tests/test_security_mcp_metrics.py, tests/test_local_metrics_ui.py.
+- **Native Gemini `contents`/`parts` Working Set & `usageMetadata` telemetry (opt-in via `working_set_gemini`).** Adds range-aware read supersession, `rebuild_premium` accounting, `agy` `role=model` `functionResponse` support, non-2xx SSE usage skipping, and `bench/eval_agy_working_set.py`. Tests: tests/test_working_set_gemini.py, tests/test_proxy_gemini_usage.py, tests/test_eval_agy_working_set.py.
+- **Additional benchmark harnesses & analyses.** Adds Commit0 4-repo, DeepSeek 128k compaction-avoidance replication, LongMemEval, SRE log triage, local llama.cpp timing replay, and `docs/EVAL_METHODOLOGY.md`, `docs/WORKING_SET_BENCHMARK_SUMMARY.md`, and `docs/claims.md`.
 - **Savings-fit audit command (`toolrecall fit`).** Reports whether ToolRecall pays off on your live proxy traffic, pricing cache-read and fresh-input regimes separately with list-price overlays. Tests: tests/test_cli_fit.py (8).
 - **Provider-scoped and live-observed `cache_ratio` for Working Set eviction.** Replaces the fixed `0.10` scalar default with explicit provider-scoped resolution (`deepinfra`/`deepseek`: `0.03`, `anthropic_5m`/`anthropic_1h`: `0.10`, `openai`/`google_gemini`/`xai`: `0.25`, `default_openai_compat`: `0.10`), config/env overrides (`provider_cache_ratios`, `TOOLRECALL_WORKING_SET_CACHE_RATIO`), and a pure-stdlib 3x3 ridge-regression learner (`observed:<provider>:<model>`) fed by OpenRouter `usage.cost` once >= 8 varied turns fit cleanly. Every decision logs `cache_ratio` and `cache_ratio_scope`. Tests: tests/test_working_set_cache_ratio.py (4).
 - **Opt-in per-session ON/OFF Working Set switchback.** Setting `TOOLRECALL_WORKING_SET_SWITCHBACK_SALT` (or `switchback_salt` in `working_set.json`) deterministically splits sessions 50/50 and logs `ws_switchback=on|off` (default `""` / disabled); analyze with `bench/stats_ab.py --switchback`. Tests: tests/test_working_set_switchback.py (4).
@@ -35,12 +17,14 @@
 - **Fork-checkpoint A/B harness, `$0` local-execution suite, and verified Dec 2026 summary bundles.** Adds `bench/ab_fork_checkpoint.py` (`--provider` pin, `--preflight-only` real editable build, eviction-wave tracking), `bench/bench_local_execution.py` (fan-out + MCP pooling), `bench/stats_ab.py`, and `bench/verify_benchmark_bundle.py`. Tests: tests/test_ab_fork_checkpoint.py (7), tests/test_bench_stats_ab.py (2), tests/test_bench_local_execution.py (1), tests/test_replay_working_set_db.py (4).
 
 ### Fixed
+- **Explicit proxy upstream routing (`/t/<host>` base URL; never guess an upstream or re-route `X-Target-Host`).** Without `/t/<host>` or `X-Target-Host`, the proxy now returns `400` locally instead of guessing a cloud host from the path or key prefix (legacy opt-in via `TOOLRECALL_FORWARD_IMPLICIT_ROUTING=1`). Adds forward-only self-target loop protection. Tests: tests/test_proxy_target_routing.py.
 - **`toolrecall stop --help` and `toolrecall setup --help` no longer execute side effects.** Both now print usage and return cleanly when `-h` or `--help` is passed. Tests: tests/test_cli_help_guards.py (2).
 - **Proxy `api_cache` isolation, redaction, and mutating-method safety.** Hardens credential scoping, redacts sensitive headers before storage, and restricts caching to non-mutating requests. Tests: tests/test_proxy_security_hardening.py (7).
 - **Working Set snapshot archiving, post-edit clean re-reads, and wave cooldown.** Archives evicted file snapshots, treats `latest_read > latest_write` as clean again, and enforces per-session cooldowns. Tests: tests/test_working_set_lossless_and_guards.py (5).
 - **Counter, tracker, and telemetry tier labeling.** Separates `(local I/O)` execution-layer hits from wire-verified LLM savings across `status`, `agent`, `dedup-stats`, and `stats` JSON, and resolves `access_log` prune deadlocks and counter inflation. Tests: tests/test_counter_and_tracker_integrity.py (8).
 
 ### Changed
+- **Test gate serialization (`tests/gate_lock.py`, `scripts/test-scratch-dir.sh`, `scripts/gate-status.py`).** Adds machine-wide pytest `flock`, tmpfs scratch helper, reduced hypothesis budget, and documents measured `xdist` results in `docs/TESTING.md`.
 - **A per-test cache-DB init is ~2× cheaper on a loaded machine, and `load_config()` ~30× cheaper per call** (`_db._init`, `config._parse_toml_cached`). The suite pins a fresh `TOOLRECALL_CACHE_DB` per test and `tests/conftest.py` calls `_init()` eagerly, so the full schema script plus ~20 `PRAGMA table_info`/`ALTER TABLE` migration checks ran ~2,800 times per gate, each one committing with SQLite's default durability. On a loaded machine that made per-test setup 109–134 ms; on an idle box it is ~31 ms, which is where the statements themselves land.
   - `_init` lowers `synchronous` while the schema script and the migration ladder are written and restores it in `finally`. That state is *derived*: a crash part-way leaves a fresh, re-initialisable database, so the per-commit fsync bought nothing — and the fsync, not the statements, is what a loaded machine turns into 100 ms. The restoration also runs when the script raises, which is pinned by a test, because a durability setting left off would be a production bug rather than a test annoyance.
   - `load_config()` re-parsed the package `config.toml` plus the user config on every call, and `_db()` calls it whenever `TOOLRECALL_CACHE_DB` changes — once or twice per test. The parse is now memoised on `(mtime_ns, size, inode)` and handed out as a deep copy, since `_deep_merge` and `_expand_paths` mutate in place; env overrides, the merge and the unknown-key warning still run per load, and a malformed file still fails open loudly. Cold load 16.6 ms → 0.54 ms repeat.

@@ -483,7 +483,9 @@ def _diagnose_claude_code(workflow=None):
         print("          the 'claude-code-nogit' profile survives commits outside read files")
         print("        • replays repeat failures: use 'toolrecall replay forget <run>' in CI")
         if not proxy_routed:
-            print("        Route via: export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com")
+            print(
+                "        Route via: export ANTHROPIC_BASE_URL=http://127.0.0.1:8569/t/api.anthropic.com"
+            )
     else:
         print("     ℹ️  ~0% token saving for interactive use: Claude Code already stubs")
         print("        unchanged re-reads, and turns differ so proxy replay does not hit.")
