@@ -205,6 +205,16 @@ def dedup_messages(
                     fn = tc.get("function") or {}
                     if isinstance(fn, dict) and isinstance(fn.get("name"), str):
                         call_names[tc["id"]] = fn["name"]
+            content_list = msg.get("content")
+            if isinstance(content_list, list):
+                for blk in content_list:
+                    if (
+                        isinstance(blk, dict)
+                        and blk.get("type") == "tool_use"
+                        and isinstance(blk.get("id"), str)
+                        and isinstance(blk.get("name"), str)
+                    ):
+                        call_names[blk["id"]] = blk["name"]
     by_tool: Dict[str, Dict[str, int]] = {}
     current_label = "unknown"
 
@@ -413,6 +423,7 @@ def dedup_messages(
             return (stub, True) if stub is not None else (content, False)
         if not isinstance(content, list):
             return content, False
+        nonlocal current_label
         new_parts = None
         for j, part in enumerate(content):
             if not isinstance(part, dict):
@@ -429,7 +440,13 @@ def dedup_messages(
                     p2["text"] = stub
                     new_parts[j] = p2
             elif ptype == "tool_result" and isinstance(part.get("content"), (str, list)):
-                inner, inner_changed = walk_content(part["content"], msg_index, can_stub)
+                prev_label = current_label
+                tname = call_names.get(part.get("tool_use_id") or "") or part.get("name")
+                current_label = tname if isinstance(tname, str) and tname else "unknown-tool"
+                try:
+                    inner, inner_changed = walk_content(part["content"], msg_index, can_stub)
+                finally:
+                    current_label = prev_label
                 if inner_changed:
                     if new_parts is None:
                         new_parts = list(content)

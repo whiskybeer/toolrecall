@@ -318,3 +318,37 @@ class TestCliByAgent:
             cli.cmd_dedup_stats()
         assert "nobody" in buf.getvalue()
         assert "No request-dedup stubs" in buf.getvalue()
+
+
+def test_anthropic_tool_use_tool_result_attributed_to_tool_not_user():
+    big_blob = "line = 1\n" * 400
+    msgs = [
+        {"role": "user", "content": [{"type": "text", "text": "check"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"path": "a.py"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": big_blob}],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "tu_2", "name": "Read", "input": {"path": "a.py"}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tu_2", "content": big_blob}],
+        },
+        {"role": "assistant", "content": [{"type": "text", "text": "next"}]},
+        {"role": "user", "content": [{"type": "text", "text": "tail"}]},
+    ]
+    out, stats = dedup_messages(msgs)
+    assert stats["blocks"] == 1
+    assert list(stats["by_tool"]) == ["Read"]
+    assert "user" not in stats["by_tool"]
+    assert out[4]["content"][0]["content"].startswith("[toolrecall-dedup]")

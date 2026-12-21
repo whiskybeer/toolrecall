@@ -25,6 +25,7 @@ Every request appends one row to the usage CSV (``usage``) with agent, model
 and session attribution (``attribution``). Only 2xx responses are cached.
 """
 
+import hashlib
 import http.client
 import http.server
 import json
@@ -34,6 +35,7 @@ import re
 import sys
 import time
 import typing
+import urllib.parse
 from socketserver import ThreadingMixIn
 
 from toolrecall import tee_settle
@@ -65,6 +67,7 @@ from toolrecall.proxy.prefix import (
 from toolrecall.proxy.usage import (
     _log_proxy_usage,
     _parse_sse_usage_tail,
+    _redact_path_secrets,
     _try_parse_usage,
     note_wave,
 )
@@ -275,6 +278,85 @@ class _RequestPolicy(typing.NamedTuple):
     request_hash: str
 
 
+_AUTH_HEADER_NAMES = (
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+)
+_AUTH_QUERY_KEYS = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token", "auth", "secret"}
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token|auth|secret)=)[^&\s]+"
+)
+_STATEFUL_API_SEGMENTS = frozenset(
+    {
+        "batches",
+        "files",
+        "uploads",
+        "assistants",
+        "threads",
+        "runs",
+        "fine_tuning",
+        "operations",
+        "jobs",
+        "moderations",
+        "realtime",
+    }
+)
+
+
+def _auth_scope(headers, path: str) -> str:
+    """One-way SHA-256 scope isolating api_cache keys by caller credentials."""
+    parts: list[str] = []
+    if headers:
+        for name in _AUTH_HEADER_NAMES:
+            val = headers.get(name)
+            if isinstance(val, str) and val.strip():
+                parts.append(f"h:{name}={val.strip()}")
+    if path and "?" in path:
+        try:
+            qs = urllib.parse.urlsplit(path).query
+            for k, v in sorted(urllib.parse.parse_qsl(qs, keep_blank_values=True)):
+                if k.lower() in _AUTH_QUERY_KEYS and v:
+                    parts.append(f"q:{k.lower()}={v}")
+        except ValueError:
+            parts.append("q:malformed")
+    payload = "\x00".join(parts) if parts else "anonymous"
+    return hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _is_gemini_streaming(path: str) -> bool:
+    """True when URL signals Gemini SSE streaming (:streamGenerateContent or alt=sse)."""
+    raw_path = (path or "").split("?", 1)[0].lower()
+    if ":streamgeneratecontent" in raw_path:
+        return True
+    if "?" in (path or ""):
+        try:
+            qs = urllib.parse.urlsplit(path).query
+            for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True):
+                if k.lower() == "alt" and v.lower() == "sse":
+                    return True
+        except ValueError:
+            return False
+    return False
+
+
+def _is_cacheable_api_request(method: str, path: str) -> bool:
+    """True only for non-mutating, stateless, non-streaming API requests."""
+    if (method or "").upper() in ("PUT", "DELETE", "PATCH"):
+        return False
+    if _is_gemini_streaming(path):
+        return False
+    raw_path = (path or "").split("?", 1)[0].lower()
+    segs = {s for s in raw_path.split("/") if s}
+    if segs & _STATEFUL_API_SEGMENTS:
+        return False
+    return True
+
+
 def _is_replayable_2xx(cached: dict) -> bool:
     """A cache row that may be served: present and 2xx."""
     return bool(cached.get("cached") and 200 <= cached.get("status", 200) < 300)
@@ -315,6 +397,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         # (the default here) that is one request, but reset explicitly so a
         # keep-alive connection can never carry one request's counts into the next.
         self._request_dedup_tokens = 0
+        self._request_dedup_by_tool: dict = {}
         self._run_id: str | None = None
 
         target_host, target_path = self._resolve_target()
@@ -336,11 +419,13 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        body_bytes = self._read_body(method, target_path)
+        body_bytes = self._read_body(method, target_path, target_host=target_host)
         if body_bytes is None:
             return  # already answered (413 / egress block)
-        # Detect streaming requests — bypass cache, use chunked relay
-        is_streaming = bool(body_bytes and _STREAM_RE.search(body_bytes))
+        # Detect streaming requests (body flag or Gemini SSE endpoint)
+        is_streaming = bool(body_bytes and _STREAM_RE.search(body_bytes)) or _is_gemini_streaming(
+            target_path
+        )
 
         p = self._request_policy(method, target_host, target_path, body_bytes)
 
@@ -401,7 +486,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             target_path = "/api" + target_path
         return target_host, target_path
 
-    def _read_body(self, method: str, target_path: str) -> bytes | None:
+    def _read_body(self, method: str, target_path: str, target_host: str = "") -> bytes | None:
         """Read the request body and apply the opt-in rewrites.
 
         Returns the bytes the provider will receive, or None when a response
@@ -431,6 +516,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 target_path,
                 agent_id=_resolve_request_agent(self.headers),
                 run_id=_resolve_run_id(self.headers),
+                upstream_host=target_host,
             )
             # Arm a measurement: the provider's prompt on this response minus the
             # previous one is the real size of the eviction (the decision record
@@ -466,14 +552,9 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             _dedup_tokens = int(_dedup_stats["chars_saved"]) // 4 if _dedup_stats else 0
             self._request_dedup_tokens = _dedup_tokens
             if _dedup_stats and _dedup_tokens:
-                # Which tool's output was stubbed — the usage CSV only
-                # knows the per-request total. Best-effort, never raises.
-                from toolrecall import dedup_stats
-
-                dedup_stats.record(
-                    _dedup_stats.get("by_tool") or {},
-                    agent_id=_resolve_request_agent(self.headers),
-                )
+                # Defer recording until we know the request is NOT served as an
+                # api_cache HIT, so cached replays never double-count dedup_stats.
+                self._request_dedup_by_tool = dict(_dedup_stats.get("by_tool") or {})
 
         # ── P4.2 Opt-in wire prefix stabilization ─────────────────────────
         if (
@@ -485,7 +566,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             body_bytes, _chars_stab = _stabilize_wire_prefix(profile_hint, body_bytes)
 
         # ── P6 Egress Guard hook ──────────────────────────────────────────
-        if method == "POST" and body_bytes:
+        if method in ("POST", "PUT", "PATCH") and body_bytes:
             from toolrecall.egress import egress_mode_from_config, scan_egress
 
             egress_mode, allow_rules = egress_mode_from_config()
@@ -569,7 +650,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             and not cache_sampled_opt_in
             and _explicit_sampling(body_bytes)
         )
-        if sampled:
+        cacheable = _is_cacheable_api_request(method, target_path)
+        if sampled or not cacheable:
             no_cache = True
 
         canonical_profile = (self.headers.get("X-ToolRecall-Canonicalize") or "").strip().lower()
@@ -578,7 +660,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             # = "hermes"): apply the configured profile to headerless requests.
             # Explicit header wins; no-cache requests stay byte-hashed.
             canonical_profile = _canonicalize_default()
-        if sampled:
+        if sampled or not cacheable:
             canonical_profile = ""  # no stream cache either
         ignore_git = (
             self.headers.get("X-ToolRecall-Ignore-Git-Context")
@@ -592,8 +674,11 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             canonical = _canonicalize_body(canonical_profile, body_bytes, ignore_git=ignore_git)
             if canonical is not None:
                 hash_body = canonical
+            else:
+                canonical_profile = ""
 
-        # Build cache key: hash(method + host + path + body)
+        # Build cache key: hash(method + host + path + body + auth_scope)
+        auth_scope = _auth_scope(self.headers, target_path)
         return _RequestPolicy(
             no_cache=no_cache,
             sampled=sampled,
@@ -602,8 +687,19 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             run_id=run_id,
             hash_body=hash_body,
             body_hash=content_digest(hash_body),
-            request_hash=api_request_hash(method, target_host, target_path, hash_body),
+            request_hash=api_request_hash(
+                method, target_host, target_path, hash_body, auth_scope=auth_scope
+            ),
         )
+
+    def _flush_dedup_stats(self, agent_id: str) -> None:
+        by_tool = getattr(self, "_request_dedup_by_tool", None)
+        if not by_tool:
+            return
+        from toolrecall import dedup_stats
+
+        dedup_stats.record(by_tool, agent_id=agent_id)
+        self._request_dedup_by_tool = {}
 
     def _api_check_cmd(self, method: str, target_path: str, p: "_RequestPolicy") -> dict:
         cmd = {
@@ -646,6 +742,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             p.request_hash,
             "" if response_body is None else response_body,
             prompt_tokens_override=prompt_tokens or 0,
+            usage=usage or None,
             dedup_tokens=self._request_dedup_tokens,
             prefix_hash=p_hash,
             cache_bust_tokens=bust_tokens,
@@ -717,11 +814,12 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     return
             # still a MISS → live streaming, which will tee the response.
 
+        self._flush_dedup_stats(p.agent_id)
         log.info(
             "STREAM: %s %s%s — %s",
             method,
             target_host,
-            target_path,
+            _redact_path_secrets(target_path),
             "cache miss, tee-to-cache" if p.canonical_profile else "bypassing cache",
         )
         self._forward_streaming(
@@ -745,12 +843,19 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         body_bytes: bytes,
         p: "_RequestPolicy",
     ) -> None:
+        self._flush_dedup_stats(p.agent_id)
         log.info(
             "NO-CACHE: %s %s%s — %s, forwarding directly",
             method,
             target_host,
-            target_path,
-            "temperature > 0 (bypass_sampled)" if p.sampled else "opt-out header",
+            _redact_path_secrets(target_path),
+            "temperature > 0 (bypass_sampled)"
+            if p.sampled
+            else (
+                "non-cacheable method/endpoint"
+                if not _is_cacheable_api_request(method, target_path)
+                else "opt-out header"
+            ),
         )
         resp_status, resp_headers, resp_body = self._forward(
             method,
@@ -810,14 +915,14 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 status,
                 method,
                 target_host,
-                target_path,
+                _redact_path_secrets(target_path),
             )
             return False
         log.info(
             "API CACHE HIT: %s %s%s (hash=%s, saved ~%s tokens)",
             method,
             target_host,
-            target_path,
+            _redact_path_secrets(target_path),
             p.request_hash[:12],
             cached.get("tokens_not_read_from_disk", "?"),
         )
@@ -871,7 +976,9 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
         p: "_RequestPolicy",
     ) -> None:
         """Forward to the real API, store a 2xx, relay the response."""
-        log.info("API CACHE MISS: %s %s%s — forwarding...", method, target_host, target_path)
+        self._flush_dedup_stats(p.agent_id)
+        safe_path = _redact_path_secrets(target_path)
+        log.info("API CACHE MISS: %s %s%s — forwarding...", method, target_host, safe_path)
         _t_fwd = time.perf_counter()
         resp_status, resp_headers, resp_body = self._forward(
             method,
@@ -884,7 +991,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             "API FORWARD DONE: %s %s%s status=%d dur=%.0fms bytes=%d",
             method,
             target_host,
-            target_path,
+            safe_path,
             resp_status,
             (time.perf_counter() - _t_fwd) * 1000,
             len(resp_body) if resp_body else 0,
@@ -915,7 +1022,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 "request_hash": p.request_hash,
                 "method": method,
                 "host": target_host,
-                "path": target_path,
+                "path": safe_path,
                 "request_body_hash": p.body_hash,
                 "response_status": resp_status,
                 "response_headers": headers_dict,
@@ -1189,7 +1296,13 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             conn.close()
             return resp.status, resp_headers, resp_body
         except Exception as e:
-            log.error("Forward failed for %s %s%s: %s", method, host, path, e)
+            log.error(
+                "Forward failed for %s %s%s: %s",
+                method,
+                host,
+                _redact_path_secrets(path),
+                e,
+            )
             return (
                 502,
                 [("Content-Type", "application/json")],
@@ -1346,7 +1459,13 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                     path,
                 )
         except Exception as e:
-            log.error("Streaming forward failed for %s %s%s: %s", method, host, path, e)
+            log.error(
+                "Streaming forward failed for %s %s%s: %s",
+                method,
+                host,
+                _redact_path_secrets(path),
+                e,
+            )
             try:
                 self.wfile.write(b"\n\n[ToolRecall streaming error]\n")
             except Exception:
@@ -1368,7 +1487,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             "STREAM: %s %s%s (body=%d bytes, %s)",
             method,
             host,
-            path,
+            _redact_path_secrets(path),
             len(body or b""),
             (
                 f"billed p={usage.get('prompt_tokens') or usage.get('input_tokens', 0)} c={usage.get('completion_tokens') or usage.get('output_tokens', 0)}"
@@ -1573,7 +1692,7 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
                 "request_hash": request_hash,
                 "method": "POST",
                 "host": host,
-                "path": path,
+                "path": _redact_path_secrets(path),
                 "request_body_hash": content_digest(request_body) if request_body else "",
                 "response_status": 200,
                 "response_headers": {"Content-Type": "application/json"},
@@ -1597,7 +1716,8 @@ class ForwardProxyHandler(http.server.BaseHTTPRequestHandler):
             log.warning("Stream tee/store failed (non-fatal): %s", e)
 
     def log_message(self, format, *args):
-        log.debug("ForwardProxy: " + format, *args)
+        msg = (format % args) if args else str(format)
+        log.debug("ForwardProxy: %s", _QUERY_SECRET_RE.sub(r"\1REDACTED", msg))
 
 
 class ThreadedHTTPServer(ThreadingMixIn, http.server.HTTPServer):

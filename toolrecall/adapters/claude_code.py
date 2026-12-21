@@ -435,11 +435,46 @@ def ci_env(port: int = 8569) -> str:
     )
 
 
+def remote_control_settings() -> Dict[str, Any]:
+    """Settings overlay that keeps ``claude remote-control`` on the official endpoint.
+
+    Remote Control refuses any ``ANTHROPIC_BASE_URL`` other than
+    ``api.anthropic.com``. When the forward proxy is configured globally in a
+    Claude settings file, pass this overlay to the verb -- settings must come
+    AFTER the verb (before it, Remote Control refuses to start rather than drop
+    them), and ``--settings`` merges, so hooks and MCP servers still load::
+
+        claude remote-control --settings <file> --spawn=same-dir --name <name>
+
+    Sessions spawned this way talk to the official endpoint, so they are not
+    cache-replayed through the proxy. That is inherent: the Remote Control
+    bridge is Anthropic-mediated.
+    """
+    return {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["ci-env"]:
         port = int(argv[2]) if len(argv) > 2 and argv[1] == "--port" else 8569
         print(ci_env(port))
+        return 0
+    if argv[:1] == ["rc-settings"]:
+        import argparse
+
+        parser = argparse.ArgumentParser(prog="toolrecall hook claude rc-settings")
+        parser.add_argument(
+            "--out", metavar="PATH", help="write the overlay here instead of stdout"
+        )
+        parsed = parser.parse_args(argv[1:])
+        body = json.dumps(remote_control_settings(), indent=2)
+        if parsed.out:
+            target = Path(parsed.out).expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body + "\n", encoding="utf-8")
+            print(target)
+        else:
+            print(body)
         return 0
     if argv[:1] == ["print-config"]:
         print(json.dumps(hooks_config(argv[1] if len(argv) > 1 else None), indent=2))

@@ -381,14 +381,15 @@ def test_superseded_files_patch_results_and_tool_calls_accounting(tmp_path: Path
     # resident_tokens includes assistant tool_calls arguments
     assert ws.resident_tokens([msgs[5]]) > ws.estimate_tokens(big_exec_args)
 
-    # Without evict_superseded_files, pre-edit read of edited mod.py is NOT clean
+    # Without evict_superseded_files: pre-edit snapshot stays dirty (superseded),
+    # while post-edit re-read is clean once latest_read > latest_write.
     cands_default = ws.find_file_bodies(
         msgs, clean_paths=ws.transcript_clean_paths(msgs), evict_superseded_files=False
     )
-    assert [c.clean for c in cands_default] == [False, False]
+    assert [c.clean for c in cands_default] == [False, True]
 
-    # With evict_superseded_files + evict_ephemeral, pre-edit read AND patch result become eligible,
-    # while post-edit read stays protected (even outside protect_last).
+    # With evict_superseded_files + evict_ephemeral: pre-edit read becomes
+    # file_superseded, patch result becomes ephemeral edit, and post-edit read is clean.
     cands_ext = ws.find_file_bodies(
         msgs,
         clean_paths=ws.transcript_clean_paths(msgs),
@@ -399,7 +400,7 @@ def test_superseded_files_patch_results_and_tool_calls_accounting(tmp_path: Path
     assert [(c.index, c.kind, c.clean) for c in cands_ext] == [
         (2, "file_superseded", True),
         (4, "edit", True),
-        (6, "file", False),
+        (6, "file", True),
     ]
     assert cands_ext[1].label == "/repo/mod.py [ok]"
 
@@ -415,18 +416,22 @@ def test_superseded_files_patch_results_and_tool_calls_accounting(tmp_path: Path
         evict_superseded_files=True,
     )
     assert plan.allowed
-    assert plan.evict == (2, 4)
+    assert plan.evict == (2, 4, 6)
 
     evict_dir = tmp_path / "evict"
     out, stats = ws.apply_eviction(msgs, plan, evict_dir=evict_dir)
-    assert stats["evicted_messages"] == 2
-    assert len(stats["evicted_map"]) == 2
+    assert stats["evicted_messages"] == 3
+    assert len(stats["evicted_map"]) == 3
     assert "[toolrecall working-set] Superseded file snapshot evicted" in out[2]["content"]
     assert "/repo/mod.py" in out[2]["content"]
+    assert "archived at" in out[2]["content"]
     assert "[toolrecall working-set] Stale edit output evicted" in out[4]["content"]
     assert "/repo/mod.py [ok]" in out[4]["content"]
-    assert json.loads(out[6]["content"])["content"] == post_edit
+    assert "[toolrecall working-set] File body evicted" in out[6]["content"]
+    assert "archived at" in out[6]["content"]
     assert any(p.read_text(encoding="utf-8") == "+added line\n" * 60 for p in evict_dir.glob("*"))
+    assert any(p.read_text(encoding="utf-8") == pre_edit for p in evict_dir.glob("*"))
+    assert any(p.read_text(encoding="utf-8") == post_edit for p in evict_dir.glob("*"))
 
 
 def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
@@ -480,6 +485,12 @@ def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
                     "name": "Read",
                     "input": {"file_path": "/repo/diagram.png"},
                 },
+                {
+                    "type": "tool_use",
+                    "id": "tu_dirty_read",
+                    "name": "Read",
+                    "input": {"file_path": "/repo/dirty_only.py"},
+                },
             ],
         },
         {
@@ -509,6 +520,7 @@ def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
                         }
                     ],
                 },
+                {"type": "tool_result", "tool_use_id": "tu_dirty_read", "content": pre_edit},
                 {"type": "text", "text": "Sibling user note must survive."},
             ],
         },
@@ -520,7 +532,17 @@ def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
                     "id": "tu_edit",
                     "name": "Edit",
                     "input": {"file_path": "/repo/edited.py", "old_string": "x", "new_string": "y"},
-                }
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_dirty_edit",
+                    "name": "Edit",
+                    "input": {
+                        "file_path": "/repo/dirty_only.py",
+                        "old_string": "x",
+                        "new_string": "z",
+                    },
+                },
             ],
         },
         {
@@ -550,7 +572,7 @@ def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
     assert ws.resident_tokens([msgs[1]]) > 50
 
     clean = ws.transcript_clean_paths(msgs)
-    assert clean == {"/repo/clean.py"}
+    assert clean == {"/repo/clean.py", "/repo/edited.py"}
 
     cands = ws.find_file_bodies(
         msgs,
@@ -571,16 +593,32 @@ def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
         "tu_bash",
         "tu_glob",
         "tu_web",
+        "tu_dirty_read",
         "tu_edit",
         "tu_post",
     ]
-    by_uid = {uids_found[k]: cands[k] for k in range(len(cands))}
+    by_uid = {uids_found[k]: cands[k] for k in range(len(uids_found))}
     assert (by_uid["tu_clean"].kind, by_uid["tu_clean"].clean) == ("file", True)
     assert (by_uid["tu_pre"].kind, by_uid["tu_pre"].clean) == ("file_superseded", True)
     assert (by_uid["tu_glob"].kind, by_uid["tu_glob"].clean) == ("search", True)
     assert (by_uid["tu_web"].kind, by_uid["tu_web"].clean) == ("web", True)
+    assert (by_uid["tu_dirty_read"].kind, by_uid["tu_dirty_read"].clean) == (
+        "file_superseded",
+        True,
+    )
     assert (by_uid["tu_edit"].kind, by_uid["tu_edit"].clean) == ("edit", True)
-    assert (by_uid["tu_post"].kind, by_uid["tu_post"].clean) == ("file", False)
+    assert (by_uid["tu_post"].kind, by_uid["tu_post"].clean) == ("file", True)
+
+    # Also verify un-reread dirty_only.py stays clean=False when evict_superseded_files=False
+    cands_nosup = ws.find_file_bodies(msgs, clean_paths=clean, evict_superseded_files=False)
+    nosup_by_uid = {
+        msgs[c.index]["content"][c.block_index]["tool_use_id"]: c
+        for c in cands_nosup
+        if c.block_index is not None
+    }
+    assert nosup_by_uid["tu_dirty_read"].clean is False
+    assert nosup_by_uid["tu_pre"].clean is False
+    assert nosup_by_uid["tu_post"].clean is True
 
     plan = ws.plan_eviction(
         msgs,
@@ -594,47 +632,46 @@ def test_anthropic_tool_result_eviction_media_safety_and_sticky(tmp_path: Path):
         evict_superseded_files=True,
     )
     assert plan.allowed
-    assert plan.evict_blocks == ((2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (4, 0))
+    assert plan.evict_blocks == ((2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 6), (4, 0), (6, 0))
 
     evict_dir = tmp_path / "ws_evicted"
     out, stats = ws.apply_eviction(msgs, plan, evict_dir=evict_dir)
-    assert stats["evicted_messages"] == 6
+    assert stats["evicted_messages"] == 8
     assert out[2]["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert out[2]["content"][0]["tool_use_id"] == "tu_clean"
     assert "[toolrecall working-set] File body evicted" in out[2]["content"][0]["content"]
+    assert "archived at" in out[2]["content"][0]["content"]
     assert (
         "[toolrecall working-set] Superseded file snapshot evicted"
         in out[2]["content"][1]["content"]
     )
+    assert "archived at" in out[2]["content"][1]["content"]
     assert "Stale glob/search" not in out[2]["content"][3]["content"]
     assert "Stale search output evicted" in out[2]["content"][3]["content"]
     assert "Stale web output evicted" in out[2]["content"][4]["content"]
+    assert "Superseded file snapshot evicted" in out[2]["content"][6]["content"]
     assert "Stale edit output evicted" in out[4]["content"][0]["content"]
-    # Media & sibling text & post-edit Read untouched
+    assert "[toolrecall working-set] File body evicted" in out[6]["content"][0]["content"]
+    # Media & sibling text survive untouched
     assert out[2]["content"][5]["content"][0]["source"]["data"] == big_b64
-    assert out[2]["content"][6]["text"] == "Sibling user note must survive."
-    assert out[6]["content"][0]["content"] == post_edit
+    assert out[2]["content"][7]["text"] == "Sibling user note must survive."
 
     # Sticky replay on unmutated canonical copy
     replayed_msgs, replayed_cnt = ws.apply_sticky_evictions(msgs, stats["evicted_map"])
-    assert replayed_cnt == 6
+    assert replayed_cnt == 8
     assert replayed_msgs[2] == out[2]
     assert replayed_msgs[4] == out[4]
-    assert ws.find_file_bodies(
-        replayed_msgs,
-        clean_paths=ws.transcript_clean_paths(replayed_msgs),
-        evict_ephemeral=True,
-        min_ephemeral_chars=384,
-        evict_superseded_files=True,
-    ) == [
+    assert replayed_msgs[6] == out[6]
+    assert (
         ws.find_file_bodies(
             out,
             clean_paths=ws.transcript_clean_paths(out),
             evict_ephemeral=True,
             min_ephemeral_chars=384,
             evict_superseded_files=True,
-        )[0]
-    ]
+        )
+        == []
+    )
 
 
 def test_tool_input_eviction_anthropic_and_openai_preserves_thinking_and_paths(tmp_path: Path):
@@ -814,8 +851,8 @@ def test_plan_eviction_cache_write_ratio_and_prefix_breakpoint_index():
     )
     assert pinned_plan.allowed
     assert pinned_plan.evict == (5,)
-    # tail counts only post-pin remaining messages (~1k), NOT pre-pin index 2 (~2k)!
-    assert pinned_plan.tail_tokens < ws.resident_tokens(msgs[6:]) + 50
+    # tail counts only post-pin remaining messages (~1k + ~45 pointer tokens), NOT pre-pin index 2 (~2k)!
+    assert pinned_plan.tail_tokens < ws.resident_tokens(msgs[6:]) + 100
 
     # When tail stays big and cache_write_ratio=2.0 (1h TTL), small payback is refused!
     refused = ws.plan_eviction(

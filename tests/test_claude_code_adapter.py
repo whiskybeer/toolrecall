@@ -259,5 +259,50 @@ class TestClaudeCodeAdapter(unittest.TestCase):
         self.assertEqual(cfg["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "my-hook-cmd")
 
 
+class TestRemoteControlSettings(unittest.TestCase):
+    """`rc-settings` writes the overlay that keeps Remote Control on the official endpoint."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_overlay_pins_official_endpoint(self):
+        self.assertEqual(
+            cc.remote_control_settings(),
+            {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}},
+        )
+
+    def test_rc_settings_prints_json_by_default(self):
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["rc-settings"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            json.loads(buf.getvalue()),
+            {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}},
+        )
+
+    def test_rc_settings_out_writes_file_and_creates_parents(self):
+        import io
+        from contextlib import redirect_stdout
+
+        target = Path(self.tmpdir.name) / "nested" / "claude-rc.settings.json"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cc.main(["rc-settings", "--out", str(target)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(target.is_file())
+        self.assertEqual(
+            json.loads(target.read_text(encoding="utf-8")),
+            {"env": {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}},
+        )
+        self.assertEqual(buf.getvalue().strip(), str(target))
+
+
 if __name__ == "__main__":
     unittest.main()

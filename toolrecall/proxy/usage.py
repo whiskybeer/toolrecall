@@ -19,6 +19,7 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 
 from toolrecall.telemetry import usage_lane as _lane
 
@@ -174,6 +175,38 @@ def _parse_sse_usage_tail(tail: bytes | str) -> dict:
     return {}
 
 
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token", "auth", "secret"}
+)
+
+
+def _redact_path_secrets(path: str) -> str:
+    """Replace sensitive query parameter values (e.g. ?key=...) with REDACTED."""
+    if not path or "?" not in path:
+        return path
+    try:
+        parts = urllib.parse.urlsplit(path)
+        if not parts.query:
+            return path
+        pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        changed = False
+        redacted: list[tuple[str, str]] = []
+        for k, v in pairs:
+            if k.lower() in _SENSITIVE_QUERY_KEYS and v:
+                redacted.append((k, "REDACTED"))
+                changed = True
+            else:
+                redacted.append((k, v))
+        if not changed:
+            return path
+        new_query = urllib.parse.urlencode(redacted, doseq=True)
+        return urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)
+        )
+    except ValueError:
+        return path.split("?", 1)[0] + "?REDACTED"
+
+
 def _csv_escape(s: str) -> str:
     """Escape a string for CSV — replace commas and newlines that would break columns."""
     return s.replace(",", ";").replace("\n", " ").replace("\r", " ")
@@ -181,6 +214,7 @@ def _csv_escape(s: str) -> str:
 
 _LAST_PROMPT: dict[str, int] = {}
 _PENDING_WAVE: dict[str, dict] = {}
+_WAVE_STATE_LOCK = threading.Lock()
 
 
 def note_wave(session: str, saved_tokens: int, tail_tokens: int) -> None:
@@ -194,31 +228,41 @@ def note_wave(session: str, saved_tokens: int, tail_tokens: int) -> None:
     key = (session or "").strip()
     if not key:
         return  # unattributed rows share no identity: measuring would misattribute
-    _PENDING_WAVE[key] = {
-        "wave_ts": round(time.time(), 3),
-        "saved": int(saved_tokens),
-        "tail": int(tail_tokens),
-        "prev": int(_LAST_PROMPT.get(key, 0)),
-    }
+    with _WAVE_STATE_LOCK:
+        _PENDING_WAVE[key] = {
+            "wave_ts": round(time.time(), 3),
+            "saved": int(saved_tokens),
+            "tail": int(tail_tokens),
+            "prev": int(_LAST_PROMPT.get(key, 0)),
+        }
 
 
 def _measure_pending_wave(
-    session: str, prompt_tokens: int, cache_write: int, model: str, cache_status: str
+    session: str,
+    prompt_tokens: int,
+    cache_write: int,
+    model: str,
+    cache_status: str,
+    cache_read: int = 0,
 ) -> None:
     """Close a pending wave with the provider's own prompt delta, once."""
+    if (cache_status or "").upper() == "HIT":
+        return  # replays never reach the provider: must not touch _LAST_PROMPT or _PENDING_WAVE
     key = (session or "").strip()
     if not key:
         return
-    prev = int(_LAST_PROMPT.get(key, 0))
-    _LAST_PROMPT[key] = int(prompt_tokens)
-    if (cache_status or "").upper() == "HIT":
-        return  # replays never reach the provider: no measurement to be had
-    pend = _PENDING_WAVE.pop(key, None)
+    with _WAVE_STATE_LOCK:
+        prev = int(_LAST_PROMPT.get(key, 0))
+        _LAST_PROMPT[key] = int(prompt_tokens)
+        pend = _PENDING_WAVE.pop(key, None)
     if not pend or prev <= 0 or pend.get("prev", 0) <= 0:
         return
     drop = prev - int(prompt_tokens)
     if drop <= 0:
         return
+    tail_tokens = (
+        int(cache_write) if int(cache_write) > 0 else max(0, int(prompt_tokens) - int(cache_read))
+    )
     from toolrecall.proxy.working_set_policy import log_measured_wave
 
     log_measured_wave(
@@ -227,7 +271,7 @@ def _measure_pending_wave(
             "session": key,
             "model": model,
             "measured_drop": drop,
-            "measured_tail": int(cache_write),
+            "measured_tail": tail_tokens,
             "saved_tokens": pend["saved"],
             "tail_tokens": pend["tail"],
         }
@@ -248,6 +292,7 @@ def _log_proxy_usage(
     agent_id: str = "",
     model: str = "",
     session: str = "",
+    provider: str = "",
 ) -> None:
     """Append one usage row to the proxy_usage.csv log.
 
@@ -327,14 +372,48 @@ def _log_proxy_usage(
         cost_usd = float(usage.get("cost") or 0.0)
     except (TypeError, ValueError):
         cost_usd = 0.0
+    if (cache_status or "").strip().upper() == "HIT":
+        cost_usd = 0.0
+        cache_discount_usd = 0.0
+    safe_path = _redact_path_secrets(target_path)
     ts = time.time()
-    _measure_pending_wave(session, int(pt or 0), int(cwt or 0), model, cache_status)
+    _measure_pending_wave(
+        session,
+        int(pt or 0),
+        int(cwt or 0),
+        model,
+        cache_status,
+        cache_read=int(crt or 0),
+    )
+    if (cache_status or "").strip().upper() != "HIT" and cost_usd > 0.0 and target_host and model:
+        obs_provider = (provider or "").strip()
+        if not obs_provider and body:
+            try:
+                parsed_body = json.loads(body)
+                if isinstance(parsed_body, dict) and isinstance(parsed_body.get("provider"), str):
+                    obs_provider = parsed_body["provider"].strip()
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+        try:
+            from toolrecall.proxy.working_set_policy import record_observed_cost_sample
+
+            record_observed_cost_sample(
+                upstream_host=target_host,
+                model=model,
+                provider=obs_provider,
+                fresh_tokens=max(0, int(pt or 0) - int(crt or 0)),
+                cache_read_tokens=int(crt or 0),
+                completion_tokens=int(ct or 0),
+                cost_usd=cost_usd,
+            )
+        except Exception:
+            pass  # best-effort — never break usage logging
     with _USAGE_LOG_LOCK:
         try:
             with open(_USAGE_LOG_PATH, "a") as f:
                 f.write(
                     f"{ts:.3f},{cache_status},{_csv_escape(target_host)}"
-                    f",{_csv_escape(target_path)},{_csv_escape(request_hash[:16])}"
+                    f",{_csv_escape(safe_path)},{_csv_escape(request_hash[:16])}"
                     f",{pt},{ct},{crt},{cwt},{cost_usd:.6f},{dedup_tokens},"
                     f"{cache_discount_usd:.6f},{_csv_escape(prefix_hash)},{int(cache_bust_tokens)},"
                     f"{_csv_escape(agent_id)},{_csv_escape(model)},{_csv_escape(session)}\n"

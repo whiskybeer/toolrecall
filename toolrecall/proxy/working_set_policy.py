@@ -51,7 +51,8 @@ _DEFAULTS: dict[str, Any] = {
     "trigger_tokens": 60_000,
     "target_tokens": 20_000,
     "min_batch_tokens": 25_000,
-    "cache_ratio": 0.10,
+    "cache_ratio": None,
+    "provider_cache_ratios": {},
     "protect_last": 6,
     "expected_turns": 20,
     "evict_ephemeral": True,
@@ -59,7 +60,9 @@ _DEFAULTS: dict[str, Any] = {
     "evict_tool_inputs": False,
     "min_ephemeral_chars": 384,
     "min_tool_input_chars": 384,
+    "min_wave_gap_messages": 6,
     "pin_anthropic_breakpoint": True,
+    "switchback_salt": "",
     "evict_dir": "",
     "evict_max_age_days": ws.DEFAULT_EVICT_MAX_AGE_DAYS,
     "evict_max_total_mb": ws.DEFAULT_EVICT_MAX_TOTAL_BYTES / (1024 * 1024),
@@ -70,7 +73,311 @@ _PROVIDER_THRESHOLD_DEFAULTS: dict[str, tuple[int, int, int]] = {
     "anthropic": (30_000, 10_000, 15_000),
     "anthropic_1h": (60_000, 20_000, 25_000),
 }
+# Built-in provider-scoped cache-read / fresh-input price ratios (r).
+# Override globally via TOOLRECALL_WORKING_SET_CACHE_RATIO, per-provider via
+# working_set.json "provider_cache_ratios", or scalar "cache_ratio".
+_PROVIDER_CACHE_RATIO_DEFAULTS: dict[str, tuple[float, str]] = {
+    "anthropic_5m": (0.10, "provider:anthropic_5m"),
+    "anthropic_1h": (0.10, "provider:anthropic_1h"),
+    "deepinfra": (0.03, "provider:deepinfra"),
+    "deepseek": (0.03, "provider:deepseek"),
+    "openai": (0.25, "provider:openai"),
+    "google_gemini": (0.25, "provider:google_gemini"),
+    "xai": (0.25, "provider:xai"),
+    "default_openai_compat": (0.10, "provider:default_openai_compat"),
+}
 
+
+def _infer_provider_ratio_key(
+    *,
+    is_anthropic: bool = False,
+    is_1h_ttl: bool = False,
+    upstream_host: str = "",
+    model: str = "",
+    provider_hint: str = "",
+) -> str:
+    if is_anthropic:
+        return "anthropic_1h" if is_1h_ttl else "anthropic_5m"
+    hint = (provider_hint or "").strip().lower()
+    host = (upstream_host or "").strip().lower()
+    mod = (model or "").strip().lower()
+    if "deepinfra" in hint or "deepinfra" in host:
+        return "deepinfra"
+    if "deepseek" in hint or "deepseek" in host or "deepseek" in mod:
+        return "deepseek"
+    if "generativelanguage.googleapis.com" in host or "gemini" in mod or "google" in hint:
+        return "google_gemini"
+    if "x.ai" in host or "grok" in mod or hint == "xai":
+        return "xai"
+    if (
+        "api.openai.com" in host
+        or hint == "openai"
+        or mod.startswith(("gpt-", "o1", "o3", "o4", "openai/"))
+    ):
+        return "openai"
+    return "default_openai_compat"
+
+
+_OBS_COST_LOCK = threading.Lock()
+_OBS_COST_SAMPLES: dict[tuple[str, str, str], list[tuple[float, float, float, float]]] = {}
+_OBS_CACHE_RATIOS: dict[tuple[str, str, str], tuple[float, str]] = {}
+_OBS_MAX_SAMPLES = 50
+_OBS_MAX_KEYS = 64
+
+
+def clear_observed_cache_ratios() -> None:
+    """Clear in-memory observed cost samples and fitted cache ratios."""
+    with _OBS_COST_LOCK:
+        _OBS_COST_SAMPLES.clear()
+        _OBS_CACHE_RATIOS.clear()
+
+
+def _solve_3x3(mat: list[list[float]], rhs: list[float]) -> tuple[float, float, float] | None:
+    """Solve a 3x3 linear system via Gaussian elimination with partial pivoting."""
+    a = [list(row) + [rhs[i]] for i, row in enumerate(mat)]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda r: abs(a[r][col]))
+        if abs(a[pivot][col]) < 1e-18:
+            return None
+        if pivot != col:
+            a[col], a[pivot] = a[pivot], a[col]
+        div = a[col][col]
+        for j in range(col, 4):
+            a[col][j] /= div
+        for r in range(3):
+            if r == col:
+                continue
+            factor = a[r][col]
+            for j in range(col, 4):
+                a[r][j] -= factor * a[col][j]
+    return (a[0][3], a[1][3], a[2][3])
+
+
+def estimate_observed_cache_ratio(
+    samples: Sequence[tuple[float, float, float, float]],
+    *,
+    min_samples: int = 8,
+    min_cache_span: float = 0.15,
+    max_rel_error: float = 0.25,
+) -> float | None:
+    """Estimate ``r = c_cached / c_fresh`` from ``(fresh, cached, compl, cost)`` turns.
+
+    Uses pure-stdlib 3x3 ridge regression in $/Mtok units. Returns ``None``
+    when cold-starting, unidentifiable (narrow cache-fraction range),
+    non-physical (negative rates or ``c_fresh <= 0``), or high-residual
+    (e.g. unpinned OpenRouter routing mixing multiple providers).
+    """
+    if len(samples) < min_samples:
+        return None
+    fracs: list[float] = []
+    valid: list[tuple[float, float, float, float]] = []
+    for fr, ca, co, cost in samples:
+        tot = fr + ca
+        if tot <= 0.0 or cost <= 0.0:
+            continue
+        fracs.append(ca / tot)
+        valid.append((fr / 1e6, ca / 1e6, co / 1e6, cost))
+    if len(valid) < min_samples:
+        return None
+    if (max(fracs) - min(fracs)) < min_cache_span:
+        return None
+
+    lam = 1e-6
+    xtx = [[lam if i == j else 0.0 for j in range(3)] for i in range(3)]
+    xty = [0.0, 0.0, 0.0]
+    for x0, x1, x2, y in valid:
+        xs = (x0, x1, x2)
+        for i in range(3):
+            xty[i] += xs[i] * y
+            for j in range(3):
+                xtx[i][j] += xs[i] * xs[j]
+
+    solved = _solve_3x3(xtx, xty)
+    if solved is None:
+        return None
+    c_fresh, c_cached, c_compl = solved
+    if c_fresh <= 0.0 or c_cached < -1e-6 or c_compl < -1e-6:
+        return None
+    c_cached = max(0.0, c_cached)
+    c_compl = max(0.0, c_compl)
+
+    mean_cost = sum(y for _, _, _, y in valid) / len(valid)
+    if mean_cost <= 0.0:
+        return None
+    mae = sum(
+        abs((c_fresh * x0 + c_cached * x1 + c_compl * x2) - y) for x0, x1, x2, y in valid
+    ) / len(valid)
+    if (mae / mean_cost) > max_rel_error:
+        return None
+
+    ratio = c_cached / c_fresh
+    return max(0.0, min(1.0, round(ratio, 6)))
+
+
+def record_observed_cost_sample(
+    *,
+    upstream_host: str,
+    model: str,
+    provider: str = "",
+    fresh_tokens: int,
+    cache_read_tokens: int,
+    completion_tokens: int,
+    cost_usd: float,
+) -> float | None:
+    """Record one billed turn and refresh the observed ``cache_ratio`` fit."""
+    host = (upstream_host or "").strip()
+    mod = (model or "").strip()
+    prov = (provider or "").strip()
+    if not host or not mod or cost_usd <= 0.0:
+        return None
+    if fresh_tokens + cache_read_tokens <= 0:
+        return None
+    key = (host.lower(), mod.lower(), prov.lower())
+    label_src = prov or host
+    with _OBS_COST_LOCK:
+        if key not in _OBS_COST_SAMPLES and len(_OBS_COST_SAMPLES) >= _OBS_MAX_KEYS:
+            oldest = next(iter(_OBS_COST_SAMPLES))
+            _OBS_COST_SAMPLES.pop(oldest, None)
+            _OBS_CACHE_RATIOS.pop(oldest, None)
+        buf = _OBS_COST_SAMPLES.setdefault(key, [])
+        buf.append(
+            (
+                float(fresh_tokens),
+                float(cache_read_tokens),
+                float(completion_tokens),
+                float(cost_usd),
+            )
+        )
+        if len(buf) > _OBS_MAX_SAMPLES:
+            del buf[:-_OBS_MAX_SAMPLES]
+        est = estimate_observed_cache_ratio(buf)
+        if est is not None:
+            _OBS_CACHE_RATIOS[key] = (est, f"observed:{label_src}:{mod}")
+        else:
+            _OBS_CACHE_RATIOS.pop(key, None)
+        return est
+
+
+def get_observed_cache_ratio(
+    *,
+    upstream_host: str = "",
+    model: str = "",
+    provider: str = "",
+) -> tuple[float, str] | None:
+    """Look up a fitted ``(cache_ratio, scope_label)`` for ``(host, model, provider)``."""
+    host = (upstream_host or "").strip().lower()
+    mod = (model or "").strip().lower()
+    prov = (provider or "").strip().lower()
+    if not mod:
+        return None
+    with _OBS_COST_LOCK:
+        if host:
+            hit = _OBS_CACHE_RATIOS.get((host, mod, prov))
+            if hit is not None:
+                return hit
+            if not prov:
+                matches = [
+                    v for (h, m, _p), v in _OBS_CACHE_RATIOS.items() if h == host and m == mod
+                ]
+                if len(matches) == 1:
+                    return matches[0]
+        if prov:
+            matches = [v for (_h, m, p), v in _OBS_CACHE_RATIOS.items() if m == mod and p == prov]
+            if len(matches) == 1:
+                return matches[0]
+    return None
+
+
+def resolve_cache_ratio(
+    *,
+    cfg: Mapping[str, Any],
+    explicit_keys: set[str] | frozenset[str] = frozenset(),
+    is_anthropic: bool = False,
+    is_1h_ttl: bool = False,
+    upstream_host: str = "",
+    model: str = "",
+    provider_hint: str = "",
+) -> tuple[float, str]:
+    """Resolve ``(cache_ratio, scope_label)`` with strict precedence.
+
+    1. ``TOOLRECALL_WORKING_SET_CACHE_RATIO`` env var (if non-empty valid float >= 0)
+    2. ``cfg["provider_cache_ratios"]`` mapping (case-insensitive match)
+    3. Explicit scalar ``"cache_ratio"`` in ``working_set.json``
+    4. Live observed regression fit (``observed:<provider>:<model>``) from billed ``usage.cost``
+    5. Built-in provider-scoped default from ``_PROVIDER_CACHE_RATIO_DEFAULTS``
+    """
+    env_raw = os.environ.get("TOOLRECALL_WORKING_SET_CACHE_RATIO")
+    if env_raw is not None and env_raw.strip():
+        try:
+            env_val = float(env_raw.strip())
+            if env_val >= 0.0:
+                return env_val, "env:TOOLRECALL_WORKING_SET_CACHE_RATIO"
+        except ValueError:
+            log.debug(
+                "proxy working-set: ignoring invalid TOOLRECALL_WORKING_SET_CACHE_RATIO=%r",
+                env_raw,
+            )
+
+    inferred = _infer_provider_ratio_key(
+        is_anthropic=is_anthropic,
+        is_1h_ttl=is_1h_ttl,
+        upstream_host=upstream_host,
+        model=model,
+        provider_hint=provider_hint,
+    )
+    overrides = cfg.get("provider_cache_ratios")
+    if isinstance(overrides, Mapping) and overrides:
+        lower_map: dict[str, tuple[str, Any]] = {
+            str(k).strip().lower(): (str(k), v) for k, v in overrides.items()
+        }
+        candidates = [
+            provider_hint.strip(),
+            upstream_host.strip(),
+            model.strip(),
+            model.strip().split("/", 1)[0] if "/" in model else "",
+            inferred,
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            entry = lower_map.get(cand.lower())
+            if entry is None:
+                continue
+            orig_key, raw_val = entry
+            try:
+                val = float(raw_val)
+                if val >= 0.0:
+                    return val, f"config:provider_cache_ratios[{orig_key}]"
+            except (TypeError, ValueError):
+                log.debug(
+                    "proxy working-set: ignoring invalid provider_cache_ratios[%r]=%r",
+                    orig_key,
+                    raw_val,
+                )
+
+    if "cache_ratio" in explicit_keys and cfg.get("cache_ratio") is not None:
+        try:
+            scalar = float(cfg["cache_ratio"])
+            if scalar >= 0.0:
+                return scalar, "config:cache_ratio"
+        except (TypeError, ValueError):
+            log.debug(
+                "proxy working-set: ignoring invalid config cache_ratio=%r",
+                cfg.get("cache_ratio"),
+            )
+
+    observed = get_observed_cache_ratio(
+        upstream_host=upstream_host,
+        model=model,
+        provider=provider_hint,
+    )
+    if observed is not None:
+        return observed
+
+    return _PROVIDER_CACHE_RATIO_DEFAULTS[inferred]
+
+
+_COOLDOWN_STATE_PREFIX = "__ws_cd__:"
 _PIN_STATE_PREFIX = "__ws_pin__:"
 # Sticky evictions are scoped per conversation and gated by request length:
 #   key   = "__ws_ev__:<conversation id>:<eviction key>"
@@ -154,7 +461,14 @@ def _resolve_state_path() -> Path:
     return _resolve_decisions_path().with_name("working_set_state.json")
 
 
-def _load_ws_config(*, is_anthropic: bool = False, is_1h_ttl: bool = False) -> dict[str, Any]:
+def _load_ws_config(
+    *,
+    is_anthropic: bool = False,
+    is_1h_ttl: bool = False,
+    upstream_host: str = "",
+    model: str = "",
+    provider_hint: str = "",
+) -> dict[str, Any]:
     cfg = dict(_DEFAULTS)
     cfg["anthropic_enabled"] = _working_set_anthropic_enabled()
     if is_anthropic and is_1h_ttl:
@@ -169,16 +483,30 @@ def _load_ws_config(*, is_anthropic: bool = False, is_1h_ttl: bool = False) -> d
     cfg["min_batch_tokens"] = batch
     cfg_path = _resolve_config_path()
     loaded: dict[str, Any] | None = None
+    explicit_keys: set[str] = set()
     try:
         with cfg_path.open(encoding="utf-8") as f:
             raw = json.load(f)
         if isinstance(raw, dict):
             loaded = raw
+            explicit_keys = set(raw.keys())
             cfg.update({k: v for k, v in raw.items() if k in _DEFAULTS})
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as exc:
         log.debug("proxy working-set: config unreadable (%s); using defaults", exc)
+
+    ratio, ratio_scope = resolve_cache_ratio(
+        cfg=cfg,
+        explicit_keys=explicit_keys,
+        is_anthropic=is_anthropic,
+        is_1h_ttl=is_1h_ttl,
+        upstream_host=upstream_host,
+        model=model,
+        provider_hint=provider_hint,
+    )
+    cfg["cache_ratio"] = ratio
+    cfg["cache_ratio_scope"] = ratio_scope
 
     if not cfg.get("evict_dir") and not (loaded and "evict_dir" in loaded):
         data_dir = os.environ.get("TOOLRECALL_DATA_DIR")
@@ -359,15 +687,38 @@ def log_measured_wave(record: dict[str, Any]) -> None:
         log.debug("proxy working-set: could not write measured wave (%s)", exc)
 
 
-def _log_decision(stats: dict[str, Any] | None, reason: str) -> None:
+def switchback_arm(session_id: str, salt: str) -> str | None:
+    """Return ``"on"`` / ``"off"`` deterministically when switchback is opted in.
+
+    Returns ``None`` when ``salt`` or ``session_id`` is empty (disabled / default).
+    """
+    s_salt = (salt or "").strip()
+    s_id = (session_id or "").strip()
+    if not s_salt or not s_id:
+        return None
+    digest = hashlib.sha256(f"{s_salt}:{s_id}".encode("utf-8", errors="replace")).digest()
+    return "on" if (digest[0] % 2 == 0) else "off"
+
+
+def _log_decision(
+    stats: dict[str, Any] | None,
+    reason: str,
+    *,
+    extra: Mapping[str, Any] | None = None,
+) -> None:
     try:
         decisions_path = _resolve_decisions_path()
         dkey = str(decisions_path.resolve())
         decisions_path.parent.mkdir(parents=True, exist_ok=True)
         if stats is None:
-            if reason == _LAST_REFUSAL.get(dkey):
+            dedup_key = (
+                f"{reason}|{extra.get('session', '')}|{extra.get('ws_switchback', '')}|{extra.get('cache_ratio_scope', '')}"
+                if extra
+                else reason
+            )
+            if dedup_key == _LAST_REFUSAL.get(dkey):
                 return
-            _LAST_REFUSAL[dkey] = reason
+            _LAST_REFUSAL[dkey] = dedup_key
             if len(_LAST_REFUSAL) > 32:
                 oldest = next(iter(_LAST_REFUSAL))
                 if oldest != dkey:
@@ -379,6 +730,8 @@ def _log_decision(stats: dict[str, Any] | None, reason: str) -> None:
                 "allowed": False,
                 "reason": reason,
             }
+            if extra:
+                record.update(extra)
         else:
             _LAST_REFUSAL[dkey] = ""
             record = {
@@ -388,6 +741,8 @@ def _log_decision(stats: dict[str, Any] | None, reason: str) -> None:
                 "allowed": True,
                 **stats,
             }
+            if extra:
+                record.update(extra)
         with decisions_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
         try:
@@ -706,7 +1061,12 @@ def _conversation_pin_state_key(messages: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _maybe_working_set_body(
-    body_bytes: bytes, path: str = "", *, agent_id: str = "", run_id: str | None = None
+    body_bytes: bytes,
+    path: str = "",
+    *,
+    agent_id: str = "",
+    run_id: str | None = None,
+    upstream_host: str = "",
 ) -> tuple[bytes, dict[str, Any] | None]:
     """Apply reversible Tier 1 working-set eviction & sticky replay to a request body.
 
@@ -736,11 +1096,30 @@ def _maybe_working_set_body(
         if (path or "").split("?", 1)[0].endswith("/messages") and not is_anthropic:
             is_anthropic, template_cc, detected_write_ratio = True, None, 1.25
         is_1h_ttl = bool(template_cc and template_cc.get("ttl") == "1h")
-        cfg = _load_ws_config(is_anthropic=is_anthropic, is_1h_ttl=is_1h_ttl)
+        ws_model = str(envelope.get("model") or "").strip()
+        provider_hint = ""
+        prov_block = envelope.get("provider")
+        if isinstance(prov_block, Mapping):
+            order = prov_block.get("order")
+            if isinstance(order, (list, tuple)) and order and isinstance(order[0], str):
+                provider_hint = order[0].strip()
+        cfg = _load_ws_config(
+            is_anthropic=is_anthropic,
+            is_1h_ttl=is_1h_ttl,
+            upstream_host=upstream_host,
+            model=ws_model,
+            provider_hint=provider_hint,
+        )
         if not cfg.get("enabled"):
             return body_bytes, None
         if is_anthropic and not cfg.get("anthropic_enabled"):
             return body_bytes, None
+        ratio_val = float(cfg["cache_ratio"])
+        ratio_scope = str(cfg.get("cache_ratio_scope") or "")
+        decision_extra: dict[str, Any] = {
+            "cache_ratio": ratio_val,
+            "cache_ratio_scope": ratio_scope,
+        }
         pin_enabled = bool(cfg.get("pin_anthropic_breakpoint", True))
         state_path = _resolve_state_path()
         target_raw = cfg.get("target_tokens")
@@ -753,6 +1132,34 @@ def _maybe_working_set_body(
         n_msgs = len(messages)
         conv_pin_key = _conversation_pin_state_key(messages)
         conv_id = conv_pin_key[len(_PIN_STATE_PREFIX) :]
+        ws_meta = envelope.get("metadata")
+        ws_session = (run_id or "").strip() or normalize_session_id(
+            (ws_meta.get("user_id") if isinstance(ws_meta, dict) else "")
+            or envelope.get("session_id")
+            or ""
+        )
+        sw_salt = os.environ.get("TOOLRECALL_WORKING_SET_SWITCHBACK_SALT")
+        if sw_salt is None:
+            sw_salt = str(cfg.get("switchback_salt") or "")
+        sw_session = ws_session or conv_id
+        sw_arm = switchback_arm(sw_session, sw_salt)
+        sw_extra: dict[str, Any] | None = (
+            {"session": sw_session, "ws_switchback": sw_arm} if sw_arm is not None else None
+        )
+        if sw_extra is not None:
+            decision_extra.update(sw_extra)
+        if sw_arm == "off":
+            _log_decision(None, "switchback_off", extra=decision_extra)
+            return body_bytes, {
+                "evicted_messages": 0,
+                "saved_tokens": 0,
+                "ws_switchback": "off",
+            }
+        cooldown_key = (
+            f"{_COOLDOWN_STATE_PREFIX}{conv_id}:{ws_session}"
+            if ws_session
+            else f"{_COOLDOWN_STATE_PREFIX}{conv_id}"
+        )
         with _WS_LOCK:
             sticky = dict(_load_sticky_state(state_path))
             view = _scoped_sticky_view(sticky, conv_id, n_msgs)
@@ -763,26 +1170,57 @@ def _maybe_working_set_body(
             old_pin_idx: int | None = (
                 _resolve_pin_index(working_msgs, active_pin_hash) if is_anthropic else None
             )
-            clean_paths = ws.transcript_clean_paths(working_msgs)
-            plan = ws.plan_eviction(
-                working_msgs,
-                target_tokens=target,
-                trigger_tokens=trig,
-                clean_paths=clean_paths,
-                cache_ratio=float(cfg["cache_ratio"]),
-                min_batch_tokens=int(cfg["min_batch_tokens"]),
-                protect_last=int(cfg["protect_last"]),
-                expected_turns=int(cfg["expected_turns"]),
-                evict_ephemeral=bool(cfg.get("evict_ephemeral")),
-                min_ephemeral_chars=min_eph,
-                evict_superseded_files=bool(cfg.get("evict_superseded_files")),
-                evict_tool_inputs=bool(cfg.get("evict_tool_inputs")),
-                min_tool_input_chars=min_ti,
-                cache_write_ratio=detected_write_ratio,
-                prefix_breakpoint_index=old_pin_idx,
-            )
+            min_gap = max(0, int(cfg.get("min_wave_gap_messages", 6) or 0))
+            last_wave_msgs: int | None = None
+            raw_cd = sticky.get(cooldown_key)
+            if raw_cd is not None:
+                try:
+                    w_len = int(raw_cd)
+                    if w_len <= n_msgs:
+                        last_wave_msgs = w_len
+                except ValueError:
+                    pass
+            if last_wave_msgs is None and not ws_session:
+                ev_prefix = f"{_EV_STATE_PREFIX}{conv_id}:"
+                for sk, sv in sticky.items():
+                    if not sk.startswith(ev_prefix) or "\t" not in sv:
+                        continue
+                    try:
+                        w_len = int(sv.split("\t", 1)[0])
+                    except ValueError:
+                        continue
+                    if w_len <= n_msgs and (last_wave_msgs is None or w_len > last_wave_msgs):
+                        last_wave_msgs = w_len
+            cooldown_reason: str | None = None
+            if min_gap > 0 and last_wave_msgs is not None and (n_msgs - last_wave_msgs) < min_gap:
+                cooldown_reason = (
+                    f"wave cooldown: {n_msgs - last_wave_msgs} msgs since last wave "
+                    f"< min_wave_gap_messages ({min_gap})"
+                )
+            if cooldown_reason is not None:
+                plan = ws.EvictionPlan(allowed=False, reason=cooldown_reason)
+            else:
+                clean_paths = ws.transcript_clean_paths(working_msgs)
+                plan = ws.plan_eviction(
+                    working_msgs,
+                    target_tokens=target,
+                    trigger_tokens=trig,
+                    clean_paths=clean_paths,
+                    cache_ratio=ratio_val,
+                    cache_ratio_scope=ratio_scope,
+                    min_batch_tokens=int(cfg["min_batch_tokens"]),
+                    protect_last=int(cfg["protect_last"]),
+                    expected_turns=int(cfg["expected_turns"]),
+                    evict_ephemeral=bool(cfg.get("evict_ephemeral")),
+                    min_ephemeral_chars=min_eph,
+                    evict_superseded_files=bool(cfg.get("evict_superseded_files")),
+                    evict_tool_inputs=bool(cfg.get("evict_tool_inputs")),
+                    min_tool_input_chars=min_ti,
+                    cache_write_ratio=detected_write_ratio,
+                    prefix_breakpoint_index=old_pin_idx,
+                )
             if not plan.allowed:
-                _log_decision(None, plan.reason)
+                _log_decision(None, plan.reason, extra=decision_extra)
                 pinned = False
                 envelope["messages"] = working_msgs
                 if (
@@ -817,6 +1255,7 @@ def _maybe_working_set_body(
                         if isinstance(k, str) and isinstance(v, str)
                     }
                 )
+                sticky[cooldown_key] = str(n_msgs)
                 sticky_changed = True
 
             envelope["messages"] = new_msgs
@@ -855,12 +1294,6 @@ def _maybe_working_set_body(
             # metadata.user_id left every OpenAI-format wave without a session,
             # so _measure_pending_wave could never close it and the lane fell
             # back to neighbour matching, which is wrong when sessions interleave.
-            ws_meta = envelope.get("metadata")
-            ws_session = (run_id or "").strip() or normalize_session_id(
-                (ws_meta.get("user_id") if isinstance(ws_meta, dict) else "")
-                or envelope.get("session_id")
-                or ""
-            )
             if ws_session:
                 stats["session"] = ws_session
             if is_anthropic:
@@ -869,7 +1302,11 @@ def _maybe_working_set_body(
                 stats["pinned_breakpoint_idx"] = old_pin_idx
             if pinned_on_wave:
                 stats["pinned_on_wave"] = True
-            _log_decision(stats, plan.reason)
+            stats["cache_ratio"] = ratio_val
+            stats["cache_ratio_scope"] = ratio_scope
+            if sw_arm is not None:
+                stats["ws_switchback"] = sw_arm
+            _log_decision(stats, plan.reason, extra=decision_extra)
 
         out = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
         log.info(

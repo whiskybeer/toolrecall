@@ -135,27 +135,30 @@ def normalize_path(path: str) -> str:
     return os.path.normpath(os.path.expanduser(str(path).strip()))
 
 
-def pointer_for(path: str, tokens: int) -> str:
+def pointer_for(path: str, tokens: int, saved_path: str | None = None) -> str:
     """The replacement text for an evicted body.
 
     Shape matters: it must tell the model (a) that content existed, (b) which
     file, (c) how to get it back — without tempting it to guess the contents.
     """
+    norm = normalize_path(path)
+    loc = f" Full verbatim snapshot archived at {saved_path} as fallback." if saved_path else ""
     return (
         f"{POINTER_MARKER} File body evicted to keep the working set small "
-        f"({normalize_path(path)}, ~{tokens} tokens). The content is unchanged "
-        f"and available from the ToolRecall cache — read {normalize_path(path)} "
-        f"again to page it back in."
+        f"({norm}, ~{tokens} tokens). The content is unchanged "
+        f"and available from the ToolRecall cache — read {norm} "
+        f"again to page it back in.{loc}"
     )
 
 
-def pointer_for_superseded_file(path: str, tokens: int) -> str:
+def pointer_for_superseded_file(path: str, tokens: int, saved_path: str | None = None) -> str:
     """Replacement pointer for a file snapshot superseded by an edit or newer read."""
     norm = normalize_path(path)
+    loc = f" Full verbatim snapshot archived at {saved_path} as fallback." if saved_path else ""
     return (
         f"{POINTER_MARKER} Superseded file snapshot evicted ({norm}, ~{tokens} tokens). "
         f"This file was later modified or re-read — read {norm} again "
-        f"to see its current contents."
+        f"to see its current contents.{loc}"
     )
 
 
@@ -221,6 +224,7 @@ class EvictionPlan:
     allowed: bool = False
     reason: str = ""
     cache_ratio: float = 0.0
+    cache_ratio_scope: str = ""
     candidates: tuple[EvictionCandidate, ...] = field(default=())
     evict_blocks: tuple[tuple[int, int | None], ...] = ()
     evict_targets: tuple[tuple[int, int | None, str], ...] = ()
@@ -576,6 +580,16 @@ def _latest_write_indices(
                 p = _call_target_path(args)
                 if p:
                     latest[p] = i
+        elif role == "user" and isinstance(msg.get("content"), list):
+            for blk in msg["content"]:
+                if not isinstance(blk, Mapping) or blk.get("type") != "tool_result":
+                    continue
+                cid = str(blk.get("tool_use_id") or "")
+                tname, args = tool_call_index.get(cid, ("", {}))
+                if tname in _EDIT_RESULT_TOOLS:
+                    p = _call_target_path(args)
+                    if p:
+                        latest[p] = i
     return latest
 
 
@@ -601,12 +615,38 @@ def _latest_read_indices(
     return latest
 
 
+def _paths_collide(a: str, b: str) -> bool:
+    """True when two normalized paths match exactly or as relative vs absolute suffix."""
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    a_abs, b_abs = os.path.isabs(a), os.path.isabs(b)
+    if a_abs == b_abs:
+        return False
+    rel, full = (b, a) if a_abs else (a, b)
+    rel_clean = rel.lstrip("/")
+    while rel_clean.startswith("./"):
+        rel_clean = rel_clean[2:]
+    if not rel_clean or rel_clean == ".":
+        return False
+    return full == "/" + rel_clean or full.endswith("/" + rel_clean)
+
+
 def transcript_clean_paths(messages: Sequence[Mapping[str, Any]]) -> set[str]:
-    """Return normalized file paths read in ``messages`` with no write/edit in ``messages``."""
+    """Return normalized file paths whose latest read in ``messages`` postdates any write."""
     tc_idx = _build_tool_call_index(messages)
-    written = set(_latest_write_indices(messages, tc_idx).keys())
-    read_paths = set(_latest_read_indices(messages, tc_idx).keys())
-    return read_paths - written
+    latest_writes = _latest_write_indices(messages, tc_idx)
+    latest_reads = _latest_read_indices(messages, tc_idx)
+    clean: set[str] = set()
+    for r_path, r_idx in latest_reads.items():
+        last_write = max(
+            (w_idx for w_path, w_idx in latest_writes.items() if _paths_collide(r_path, w_path)),
+            default=-1,
+        )
+        if r_idx > last_write:
+            clean.add(r_path)
+    return clean
 
 
 def eviction_key_for(msg: Mapping[str, Any]) -> str:
@@ -765,15 +805,27 @@ def _candidate_from_tool_msg(
     if found is not None:
         path, body = found
         norm = normalize_path(path)
-        is_superseded = evict_superseded_files and (
-            latest_write.get(norm, -1) > index or latest_read.get(norm, -1) > index
+        superseded_write = max(
+            (w_idx for wp, w_idx in latest_write.items() if _paths_collide(norm, wp)),
+            default=-1,
         )
+        superseded = superseded_write > index or latest_read.get(norm, -1) > index
+        if superseded:
+            return EvictionCandidate(
+                index=index,
+                path=norm,
+                tokens=estimator(body),
+                clean=bool(evict_superseded_files),
+                kind="file_superseded" if evict_superseded_files else "file",
+                label=norm,
+                block_index=block_index,
+            )
         return EvictionCandidate(
             index=index,
             path=norm,
             tokens=estimator(body),
-            clean=True if is_superseded else (bool(clean) and norm in clean),
-            kind="file_superseded" if is_superseded else "file",
+            clean=bool(clean) and norm in clean,
+            kind="file",
             label=norm,
             block_index=block_index,
         )
@@ -894,8 +946,8 @@ def find_file_bodies(
     """
     clean = {normalize_path(p) for p in (clean_paths or ())}
     tc_idx = _build_tool_call_index(messages)
-    latest_write = _latest_write_indices(messages, tc_idx) if evict_superseded_files else {}
-    latest_read = _latest_read_indices(messages, tc_idx) if evict_superseded_files else {}
+    latest_write = _latest_write_indices(messages, tc_idx)
+    latest_read = _latest_read_indices(messages, tc_idx)
     out: list[EvictionCandidate] = []
     for i, msg in enumerate(messages):
         if msg.get("role") == "user" and isinstance(msg.get("content"), list):
@@ -954,6 +1006,23 @@ def resident_tokens(
     return sum(estimator(_message_text(m)) for m in messages)
 
 
+def _estimate_pointer_tokens(cand: EvictionCandidate, estimator: Callable[[str], int]) -> int:
+    """Estimate replacement pointer tokens for a candidate so savings are net."""
+    if cand.kind == "file":
+        ptr = pointer_for(cand.path, cand.tokens)
+    elif cand.kind == "file_superseded":
+        ptr = pointer_for_superseded_file(cand.path, cand.tokens)
+    elif cand.kind == "tool_input":
+        tool_field = cand.path.removeprefix("tool_input:")
+        tname, _, fname = tool_field.partition(".")
+        ptr = pointer_for_tool_input(
+            tname or "tool", fname or cand.field_name, cand.label, cand.tokens
+        )
+    else:
+        ptr = pointer_for_ephemeral(cand.kind, cand.label, cand.tokens)
+    return estimator(ptr)
+
+
 def plan_eviction(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -972,6 +1041,7 @@ def plan_eviction(
     min_tool_input_chars: int = 384,
     cache_write_ratio: float = 1.0,
     prefix_breakpoint_index: int | None = None,
+    cache_ratio_scope: str = "",
 ) -> EvictionPlan:
     """Decide which clean file (and optional stale ephemeral/superseded/tool-input) bodies to evict."""
     resident = resident_tokens(messages, estimator=estimator)
@@ -1010,9 +1080,12 @@ def plan_eviction(
             candidates=tuple(candidates),
         )
 
+    def _net_saved(c: EvictionCandidate) -> int:
+        return max(0, c.tokens - _estimate_pointer_tokens(c, estimator))
+
     if prefix_breakpoint_index is not None and prefix_breakpoint_index >= 0:
         after_bp = [c for c in eligible if c.index > prefix_breakpoint_index]
-        if sum(c.tokens for c in after_bp) >= min_batch_tokens:
+        if sum(_net_saved(c) for c in after_bp) >= min_batch_tokens:
             eligible = after_bp
 
     # Oldest first: those bodies have been re-sent most and sit deepest in the
@@ -1031,15 +1104,25 @@ def plan_eviction(
                 candidates=tuple(candidates),
             )
     else:
-        need = sum(c.tokens for c in eligible)
+        need = sum(_net_saved(c) for c in eligible)
 
     chosen: list[EvictionCandidate] = []
     saved = 0
     for cand in eligible:
         if saved >= need:
             break
+        net = _net_saved(cand)
+        if net <= 0:
+            continue
         chosen.append(cand)
-        saved += cand.tokens
+        saved += net
+    if not chosen:
+        return EvictionPlan(
+            resident_before=resident,
+            allowed=False,
+            reason="no clean body yields net savings after pointer overhead",
+            candidates=tuple(candidates),
+        )
 
     # Determine how much prefix actually remains cached on this cut:
     # positional-KV providers cache up to first_cut; explicit cache_control
@@ -1071,15 +1154,18 @@ def plan_eviction(
         payback = saved * r * max(1, int(expected_turns))
         bust = tail * (w - r)
         if payback < bust:
+            scope_tag = f" ({cache_ratio_scope})" if cache_ratio_scope else ""
             return EvictionPlan(
                 resident_before=resident,
                 tail_tokens=tail,
                 allowed=False,
                 reason=(
-                    f"cache-unprofitable: saves {saved:,} tok x r={r:.2f} x "
+                    f"cache-unprofitable: saves {saved:,} tok x r={r:.4g}{scope_tag} x "
                     f"{max(1, int(expected_turns))} turn(s) vs "
                     f"{tail:,} tail tok x ({w:.2f}-r); needs a bigger cut or more turns"
                 ),
+                cache_ratio=r,
+                cache_ratio_scope=cache_ratio_scope,
                 candidates=tuple(candidates),
             )
 
@@ -1091,6 +1177,7 @@ def plan_eviction(
         allowed=True,
         reason=f"evict {len(chosen)} clean body/bodies ({saved:,} tokens)",
         cache_ratio=r,
+        cache_ratio_scope=cache_ratio_scope,
         candidates=tuple(candidates),
         evict_blocks=tuple((c.index, c.block_index) for c in chosen),
         evict_targets=tuple((c.index, c.block_index, c.field_name) for c in chosen),
@@ -1297,7 +1384,7 @@ def apply_eviction(
                             inp[fname] = ptr
                             evicted_map[eviction_key_for_tool_input(cid, fname, raw_val)] = ptr
                             evicted += 1
-                            saved += tokens
+                            saved += max(0, tokens - estimator(ptr))
                             continue
             tcalls = msg.get("tool_calls")
             if isinstance(tcalls, list) and 0 <= bidx < len(tcalls):
@@ -1325,7 +1412,7 @@ def apply_eviction(
                             )
                             evicted_map[eviction_key_for_tool_input(cid, fname, raw_val)] = ptr
                             evicted += 1
-                            saved += tokens
+                            saved += max(0, tokens - estimator(ptr))
             continue
 
         if bidx is not None:
@@ -1343,15 +1430,16 @@ def apply_eviction(
             if found is not None:
                 path, body = found
                 tokens = estimator(body)
+                saved_path = _archive_evicted_text(evict_dir, body)
                 ptr = (
-                    pointer_for_superseded_file(path, tokens)
+                    pointer_for_superseded_file(path, tokens, saved_path=saved_path)
                     if cand is not None and cand.kind == "file_superseded"
-                    else pointer_for(path, tokens)
+                    else pointer_for(path, tokens, saved_path=saved_path)
                 )
                 blk["content"] = ptr
                 evicted_map[sticky_key] = ptr
                 evicted += 1
-                saved += tokens
+                saved += max(0, tokens - estimator(ptr))
                 continue
             eph = _ephemeral_body_of(synth, tool_call_index=tc_idx, min_chars=0)
             if eph is not None:
@@ -1362,7 +1450,7 @@ def apply_eviction(
                 blk["content"] = ptr
                 evicted_map[sticky_key] = ptr
                 evicted += 1
-                saved += tokens
+                saved += max(0, tokens - estimator(ptr))
             continue
 
         sticky_key = eviction_key_for(msg)
@@ -1370,15 +1458,16 @@ def apply_eviction(
         if found is not None:
             path, body = found
             tokens = estimator(body)
+            saved_path = _archive_evicted_text(evict_dir, body)
             ptr = (
-                pointer_for_superseded_file(path, tokens)
+                pointer_for_superseded_file(path, tokens, saved_path=saved_path)
                 if cand is not None and cand.kind == "file_superseded"
-                else pointer_for(path, tokens)
+                else pointer_for(path, tokens, saved_path=saved_path)
             )
             msg["content"] = ptr
             evicted_map[sticky_key] = ptr
             evicted += 1
-            saved += tokens
+            saved += max(0, tokens - estimator(ptr))
             continue
         eph = _ephemeral_body_of(msg, tool_call_index=tc_idx, min_chars=0)
         if eph is not None:
@@ -1389,19 +1478,23 @@ def apply_eviction(
             msg["content"] = ptr
             evicted_map[sticky_key] = ptr
             evicted += 1
-            saved += tokens
+            saved += max(0, tokens - estimator(ptr))
     before = plan.resident_before
     after = resident_tokens(new_messages, estimator=estimator)
-    return new_messages, {
+    stats_out: dict[str, Any] = {
         "evicted_messages": evicted,
         "saved_tokens": saved,
         "resident_before": before,
         "resident_after": after,
         "tail_tokens": plan.tail_tokens,
         "reason": plan.reason,
+        "cache_ratio": plan.cache_ratio,
         # saved*r / tail; >= (1-r) means the cut paid for its prefix bust.
         "payback_ratio": (
             round((saved * plan.cache_ratio) / plan.tail_tokens, 4) if plan.tail_tokens else None
         ),
         "evicted_map": evicted_map,
     }
+    if plan.cache_ratio_scope:
+        stats_out["cache_ratio_scope"] = plan.cache_ratio_scope
+    return new_messages, stats_out

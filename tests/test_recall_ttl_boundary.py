@@ -143,23 +143,25 @@ class TestRecallTTLBoundaries(unittest.TestCase):
         self.assertEqual(self._count(), before - 1, "lazy purge didn't delete")
 
     def test_sub_second_ttl_roundtrip(self):
-        """ttl=0.05: still live immediately, gone after 60ms sleep."""
+        """ttl=0.15: still live immediately, gone after 180ms sleep."""
         from toolrecall import recall
 
+        t_before = time.time()
         nid = recall.store(
             fingerprint="subsec",
             content="x",
             content_type="web",
             reproducible=False,
-            ttl=0.05,
+            ttl=0.15,
         )
         exp = self._expires_at(nid)
         self.assertIsNotNone(exp)
-        # expires_at must be float-precise, not truncated to an int epoch
-        self.assertGreater(exp - time.time(), 0.04, "TTL truncated below 50ms")
+        # expires_at must be float-precise, not truncated below TTL or rounded up to 1s
+        self.assertGreaterEqual(exp - t_before, 0.15, "TTL truncated below 150ms")
+        self.assertLess(exp - t_before, 1.0, "sub-second TTL rounded up to >= 1s")
         self.assertIsNotNone(recall.get(nid), "should be live within TTL window")
-        time.sleep(0.06)
-        self.assertIsNone(recall.get(nid), "should be expired 60ms in")
+        time.sleep(0.18)
+        self.assertIsNone(recall.get(nid), "should be expired 180ms in")
 
     def test_zero_and_negative_ttl_mean_never_expire(self):
         """ttl=0 and negative must store NULL expires_at (never expire),

@@ -111,7 +111,14 @@ def digest16(data: BytesLike) -> str:
     return content_digest(data, truncate=16)
 
 
-def api_request_hash(method: str, host: str, path: str, body: bytes) -> str:
+def api_request_hash(
+    method: str,
+    host: str,
+    path: str,
+    body: bytes,
+    *,
+    auth_scope: str = "",
+) -> str:
     """Full sha256 of a proxied API request — the api_cache request key.
 
     Single source of truth for the proxy↔edge request-hash derivation
@@ -119,11 +126,15 @@ def api_request_hash(method: str, host: str, path: str, body: bytes) -> str:
     Extracted from twin copies in ``proxy.py`` and ``adapters/warp.py``;
     the twins' drift already caused a live 0%-hit-rate incident
     (2026-09-03). Warp-side tooling calls this to predict cache hits
-    without a network call. Preimage and width are byte-frozen by
-    ``tests/test_keys.py`` and ``tests/test_warp_adapter.py``.
+    without a network call. Preimage and width for direct 4-arg calls
+    (``auth_scope=""``) stay byte-identical; non-empty ``auth_scope``
+    isolates cached entries per caller credential digest.
     """
     body_hash = content_digest(body)
-    return content_digest(f"{method}:{host}:{path}:{body_hash}")
+    base = f"{method}:{host}:{path}:{body_hash}"
+    if auth_scope:
+        base = f"{base}\x00auth:{auth_scope}"
+    return content_digest(base)
 
 
 def work_key(
