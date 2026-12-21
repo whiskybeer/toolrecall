@@ -110,6 +110,13 @@ def _provider_lines(p: dict) -> list[str]:
         out.append(_row("Removed from prompts", "none measured in this window"))
     else:
         out.append(_row("Removed from prompts", "not measurable for this provider"))
+    dedup_tok = int(p.get("dedup") or 0)
+    if dedup_tok > 0:
+        out.append(
+            _row(
+                "Repeated blocks skipped", "%s LLM tokens (inline dedup)" % human_tokens(dedup_tok)
+            )
+        )
     return out
 
 
@@ -124,7 +131,7 @@ def _agent_lines(entry: dict) -> list[str]:
     reads = entry.get("reads")
     text = _reads_text(reads["hits"], reads["misses"]) if reads else None
     if text:
-        out.append(_row("Tool reads", text + "  [since stats reset]"))
+        out.append(_row("Tool reads (local I/O)", text + "  [since stats reset]"))
     return out
 
 
@@ -185,7 +192,7 @@ def summary_lines(
         text = _reads_text(int(fc.get("hits") or 0), int(fc.get("misses") or 0))
         if text:
             out.append("")
-            out.append("  All agents, file reads (since stats reset): " + text)
+            out.append("  All agents, file reads (local I/O, since stats reset): " + text)
 
     out.append("")
     out.append("  Savings grow with long sessions; short one-off runs can cost slightly more.")

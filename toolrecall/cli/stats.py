@@ -48,7 +48,7 @@ def _print_details(stats: dict) -> None:
     from datetime import datetime, timezone
 
     print()
-    print("DETAILS")
+    print("DETAILS (cache hit/miss counters — local I/O except api_cache)")
     rows = [
         (k, v)
         for k, v in stats.items()
@@ -241,13 +241,13 @@ def cmd_stats():
         if not stats:
             print("No per-agent stats recorded. Set TOOLRECALL_AGENT_ID to enable tracking.")
             return
-        print("Per-Agent Cache Stats")
-        print("=" * 50)
+        print("Per-Agent Cache Stats (local I/O — not wire-verified LLM savings)")
+        print("=" * 68)
         for row in stats:
             print(
                 f"{row['agent_id']:<20} {row['category']:<20} "
                 f"hits={row['hits']:<5} misses={row['misses']:<5} "
-                f"tokens_saved={row['tokens_saved']}"
+                f"io_tokens_saved={row['tokens_saved']}  agent_read_est={row['context_tokens_saved']}"
             )
         return
 
@@ -344,13 +344,13 @@ def cmd_agent():
         if not stats:
             print("No per-agent stats recorded. Set TOOLRECALL_AGENT_ID to enable tracking.")
             return
-        print("Known Agents")
-        print("=" * 40)
+        print("Known Agents (local cache I/O — not wire-verified LLM savings)")
+        print("=" * 64)
         for agent_id in agents:
             t = _agent_totals([r for r in stats if r["agent_id"] == agent_id])
             print(
                 f"  {agent_id:<20}  hits={t['hits']}  misses={t['misses']}  "
-                f"tokens_saved={t['tokens_saved']}  tokens_read={t['tokens_read_from_disk']}"
+                f"io_tokens_saved={t['tokens_saved']}  disk_read={t['tokens_read_from_disk']}"
             )
 
     elif sub == "show":
@@ -379,20 +379,23 @@ def cmd_agent():
         if not stats:
             print(f"No stats recorded for agent '{agent_id}'.")
             return
-        print(f"Agent: {agent_id}")
-        print("=" * 50)
+        print(
+            f"Agent: {agent_id}  "
+            "(local I/O vs agent-read estimate; wire-verified LLM savings: toolrecall status / trend)"
+        )
+        print("=" * 72)
         for row in stats:
             print(
                 f"  {row['category']:<20}  hits={row['hits']:<5}  misses={row['misses']:<5}  "
-                f"tokens_saved={row['tokens_saved']:<6}  tokens_read={row['tokens_read_from_disk']:<6}  "
-                f"context_tokens_saved={row['context_tokens_saved']}"
+                f"io_tokens_saved={row['tokens_saved']:<6}  disk_read={row['tokens_read_from_disk']:<6}  "
+                f"agent_read_est={row['context_tokens_saved']}"
             )
         t = _agent_totals(stats)
-        print("=" * 50)
+        print("=" * 72)
         print(
             f"  TOTAL{'':<16}  hits={t['hits']:<5}  misses={t['misses']:<5}  "
-            f"tokens_saved={t['tokens_saved']:<6}  tokens_read={t['tokens_read_from_disk']:<6}  "
-            f"context_tokens_saved={t['context_tokens_saved']}"
+            f"io_tokens_saved={t['tokens_saved']:<6}  disk_read={t['tokens_read_from_disk']:<6}  "
+            f"agent_read_est={t['context_tokens_saved']}"
         )
 
     elif sub == "prune":
@@ -606,11 +609,11 @@ def cmd_dedup_stats():
         _print_no_dedup_yet()
         return
     total = sum(r["tokens_saved"] for r in rows) or 1
-    print(f"{'tool':24} {'stubs':>7} {'tokens saved':>13} {'share':>7} {'requests':>9}  last")
+    print(f"{'tool':24} {'stubs':>7} {'LLM tok (est.)':>14} {'share':>7} {'requests':>9}  last")
     for r in rows:
         last = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(r["last_at"] or 0))
         print(
-            f"{r['tool'][:24]:24} {r['blocks']:>7} {r['tokens_saved']:>13,} "
+            f"{r['tool'][:24]:24} {r['blocks']:>7} {r['tokens_saved']:>14,} "
             f"{100 * r['tokens_saved'] / total:>6.1f}% {r['requests']:>9}  {last}"
         )
     print()
@@ -653,8 +656,8 @@ def _print_dedup_by_agent(_time, dedup_stats, agent_filter):
     total = sum(r["tokens_saved"] for r in rows) or 1
 
     label = " (filtered)" if agent_filter else ""
-    print(f"Per-agent request-dedup stubs{label}")
-    print(f"{'agent':30} {'stubs':>7} {'tokens saved':>13} {'share':>7}  last")
+    print(f"Per-agent request-dedup stubs (LLM prompt blocks skipped){label}")
+    print(f"{'agent':30} {'stubs':>7} {'LLM tok (est.)':>14} {'share':>7}  last")
     for who, items in sorted(
         by_agent.items(), key=lambda kv: -sum(r["tokens_saved"] for r in kv[1])
     ):
@@ -663,11 +666,11 @@ def _print_dedup_by_agent(_time, dedup_stats, agent_filter):
         last = max((r["last_at"] or 0) for r in items)
         name = who or "(unattributed)"
         print(
-            f"{name[:30]:30} {blocks:>7} {saved:>13,} "
+            f"{name[:30]:30} {blocks:>7} {saved:>14,} "
             f"{100 * saved / total:>6.1f}%  {_time.strftime('%Y-%m-%d %H:%M', _time.localtime(last))}"
         )
         for r in items:
-            print(f"    {r['tool'][:26]:26} {r['blocks']:>7} {r['tokens_saved']:>13,}")
+            print(f"    {r['tool'][:26]:26} {r['blocks']:>7} {r['tokens_saved']:>14,}")
     print()
     if any(not r["agent_id"] for r in rows):
         print("  (unattributed) = caller sent no X-ToolRecall-Agent header and no")

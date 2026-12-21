@@ -18,9 +18,11 @@ from __future__ import annotations
 import bisect
 import json
 import os
+import sqlite3
 import time
 from pathlib import Path
 
+from toolrecall import provenance
 from toolrecall.telemetry.pricing import rates_for
 
 #: CSV schema of ``proxy_usage.csv``. ``toolrecall.proxy.usage`` writes this
@@ -37,6 +39,11 @@ USAGE_LOG_COLUMNS = USAGE_LOG_HEADER.rstrip("\n").split(",")
 def default_usage_csv() -> str:
     """Path the proxy writes its usage CSV to (``~/.toolrecall/proxy_usage.csv``)."""
     return os.path.expanduser("~/.toolrecall/proxy_usage.csv")
+
+
+def default_cache_db() -> str:
+    """Path to the SQLite access ledger (env override or ``~/.toolrecall/cache.db``)."""
+    return os.path.expanduser(os.environ.get("TOOLRECALL_CACHE_DB") or "~/.toolrecall/cache.db")
 
 
 def default_decisions_path() -> Path:
@@ -262,8 +269,14 @@ def anthropic_lane(
     usage log (one pass for many agents) skip re-reading it; ``decisions`` does the
     same for the working-set decision log (see :func:`read_decisions`).
     """
+    explicit_usage_csv = usage_csv is not None
     usage_csv = usage_csv or default_usage_csv()
-    decisions_path = decisions_path or default_decisions_path()
+    if decisions_path is not None:
+        resolved_decisions: str | os.PathLike | None = decisions_path
+    elif explicit_usage_csv:
+        resolved_decisions = Path(usage_csv).parent / "working_set_decisions.jsonl"
+    else:
+        resolved_decisions = default_decisions_path()
     cut = time.time() - days * 86400
     out: dict = {
         "requests": 0,
@@ -292,7 +305,8 @@ def anthropic_lane(
         "list_price_saved_usd": None,
         "priced_turns": 0,
     }
-    pts: list[tuple[float, int]] = []
+    pts_by_sess: dict[str, list[tuple[float, int, int]]] = {}
+    pts_all: list[tuple[float, int, int]] = []
     meta: list[dict] = []
     try:
         for r in rows if rows is not None else iter_usage_rows_tail(usage_csv, days):
@@ -306,12 +320,27 @@ def anthropic_lane(
             if agent is not None and agent_key(r.get("agent_id")) != agent:
                 continue
             out["requests"] = int(out["requests"]) + 1
+            row_agent = (r.get("agent_id") or "").strip() or "(none)"
+            model = (r.get("model") or "").strip() or "(unknown)"
+            out["agents"][row_agent] = out["agents"].get(row_agent, 0) + 1
+            out["models"][model] = out["models"].get(model, 0) + 1
+            sess = (r.get("session") or "").strip()
+            if sess:
+                out["sessions"].add(sess)
+            else:
+                out["unattributed"] = int(out["unattributed"]) + 1
             # A HIT never reaches the provider: its prompt was replayed from the
-            # api_cache. Counting it in ``sent`` would report tokens as "sent to
-            # Anthropic" that were never sent (and would deflate share_pct).
+            # api_cache. Do not count its tokens, dedup, or cached cost as live spend.
             _hit = (r.get("cache_status") or "").upper() == "HIT"
             if _hit:
                 out["replays"] = int(out["replays"]) + 1
+                try:
+                    out["replay_tokens"] = int(out["replay_tokens"]) + int(
+                        float(r.get("prompt_tokens") or 0)
+                    )
+                except (TypeError, ValueError):
+                    pass
+                continue
             for col, key in (
                 ("prompt_tokens", "sent"),
                 ("completion_tokens", "completion"),
@@ -319,14 +348,6 @@ def anthropic_lane(
                 ("cache_write_tokens", "cache_write"),
                 ("dedup_tokens", "dedup"),
             ):
-                if _hit and key == "sent":
-                    try:
-                        out["replay_tokens"] = int(out["replay_tokens"]) + int(
-                            float(r.get(col) or 0)
-                        )
-                    except (TypeError, ValueError):
-                        pass
-                    continue
                 try:
                     out[key] = int(out[key]) + int(float(r.get(col) or 0))
                 except (TypeError, ValueError):
@@ -335,42 +356,35 @@ def anthropic_lane(
                 out["cost_usd"] = float(out["cost_usd"]) + float(r.get("cost_usd") or 0)
             except (TypeError, ValueError):
                 pass
-            row_agent = (r.get("agent_id") or "").strip() or "(none)"
-            model = (r.get("model") or "").strip() or "(unknown)"
-            out["agents"][row_agent] = out["agents"].get(row_agent, 0) + 1
-            out["models"][model] = out["models"].get(model, 0) + 1
-            if not _hit:
-                try:
-                    _p = int(float(r.get("prompt_tokens") or 0))
-                except (TypeError, ValueError):
-                    _p = 0
-                if _p > out["peak_prompt"]:
-                    out["peak_prompt"] = _p
-                if _p:
-                    _t = float(r.get("timestamp") or 0)
-                    pts.append((_t, _p))
-                    meta.append(
-                        {
-                            "ts": _t,
-                            "p": _p,
-                            "model": (r.get("model") or ""),
-                            "cr": int(float(r.get("cache_read_tokens") or 0) or 0),
-                            "cw": int(float(r.get("cache_write_tokens") or 0) or 0),
-                            "cp": int(float(r.get("completion_tokens") or 0) or 0),
-                            "cost": float(r.get("cost_usd") or 0) or 0.0,
-                            "session": (r.get("session") or "").strip(),
-                        }
-                    )
-            sess = (r.get("session") or "").strip()
-            if sess:
-                out["sessions"].add(sess)
-            else:
-                out["unattributed"] = int(out["unattributed"]) + 1
+            try:
+                _p = int(float(r.get("prompt_tokens") or 0))
+            except (TypeError, ValueError):
+                _p = 0
+            if _p > out["peak_prompt"]:
+                out["peak_prompt"] = _p
+            if _p:
+                _t = float(r.get("timestamp") or 0)
+                _cw = int(float(r.get("cache_write_tokens") or 0) or 0)
+                pts_by_sess.setdefault(sess, []).append((_t, _p, _cw))
+                pts_all.append((_t, _p, _cw))
+                meta.append(
+                    {
+                        "ts": _t,
+                        "p": _p,
+                        "model": (r.get("model") or ""),
+                        "cr": int(float(r.get("cache_read_tokens") or 0) or 0),
+                        "cw": _cw,
+                        "cp": int(float(r.get("completion_tokens") or 0) or 0),
+                        "cost": float(r.get("cost_usd") or 0) or 0.0,
+                        "session": sess,
+                    }
+                )
     except OSError:
         pass
     wave_recs: list[dict] = []
     meas: list[dict] = []
-    for o in decisions if decisions is not None else read_decisions(decisions_path):
+    dec_items = decisions if decisions is not None else read_decisions(resolved_decisions)
+    for o in dec_items:
         if o.get("type") == "wave_measured":
             meas.append(o)
             continue
@@ -409,23 +423,33 @@ def anthropic_lane(
     # measure it where both neighbours exist and use the measured ratio to correct
     # waves whose neighbours have aged out of the tail read. Estimates stay in
     # ``evicted_estimated``; ``evicted``/``headroom_tokens`` are the measured form.
-    pts.sort()
-    p_ts = [p[0] for p in pts]
+    for sess_rows in pts_by_sess.values():
+        sess_rows.sort(key=lambda item: item[0])
+    pts_all.sort(key=lambda item: item[0])
+    pts_all_ts = [item[0] for item in pts_all]
+    pts_ts_by_sess = {
+        sess: [item[0] for item in sess_rows] for sess, sess_rows in pts_by_sess.items()
+    }
+    used_meas: set[int] = set()
     measured = est_measured = 0
     for w in wave_recs:
-        # 1) the proxy's own follow-up record (preferred: written from the very
-        #    next response, no neighbour heuristics).
-        hit = next(
-            (
-                m
-                for m in meas
-                if (m.get("session") or "") == w["session"]
-                and abs(float(m.get("ts") or 0) - w["ts"]) <= 300
-                and int(m.get("measured_drop") or 0) > 0
-            ),
-            None,
-        )
-        if hit is not None:
+        # 1) the proxy's own follow-up record (nearest unconsumed match <= 300s).
+        best_idx = None
+        best_dt = float("inf")
+        for idx, m in enumerate(meas):
+            if idx in used_meas:
+                continue
+            if (m.get("session") or "") != w["session"]:
+                continue
+            if int(m.get("measured_drop") or 0) <= 0:
+                continue
+            dt = abs(float(m.get("ts") or 0) - w["ts"])
+            if dt <= 300 and dt < best_dt:
+                best_dt = dt
+                best_idx = idx
+        if best_idx is not None:
+            used_meas.add(best_idx)
+            hit = meas[best_idx]
             w["measured"] = int(hit["measured_drop"])
             w["tail"] = int(hit.get("measured_tail") or 0)
             measured += w["measured"]
@@ -433,17 +457,26 @@ def anthropic_lane(
             continue
         if not w["window"]:
             continue  # no request rows that old in the tail read
-        i = bisect.bisect_right(p_ts, w["ts"])
-        if not (0 < i < len(pts)):
+        if w["session"]:
+            sess_pts = pts_by_sess.get(w["session"]) or []
+            sess_ts = pts_ts_by_sess.get(w["session"]) or []
+        elif len(pts_by_sess) <= 1:
+            sess_pts = pts_all
+            sess_ts = pts_all_ts
+        else:
+            sess_pts = pts_by_sess.get("") or []
+            sess_ts = pts_ts_by_sess.get("") or []
+        i = bisect.bisect_right(sess_ts, w["ts"])
+        if not (0 < i < len(sess_pts)):
             continue
-        before, after = pts[i - 1], pts[i]
+        before, after = sess_pts[i - 1], sess_pts[i]
         if after[0] - w["ts"] > 600 or w["ts"] - before[0] > 3600:
             continue
         drop = before[1] - after[1]
         if drop <= 0:
             continue
         w["measured"] = drop
-        w["tail"] = int(meta[i].get("cw") or 0)
+        w["tail"] = after[2]
         measured += drop
         est_measured += w["saved"]
     calibration = (measured / est_measured) if est_measured > 0 else 1.0
@@ -451,28 +484,50 @@ def anthropic_lane(
     # Scale applied to an unmeasured wave's chars/4 estimate (0 = ignore it).
     fill = 0.0 if measured_only else calibration
     out["waves"] = sum(1 for w in wave_recs if w["window"])
-    out["waves_measured"] = sum(1 for w in wave_recs if w["measured"])
+    out["waves_measured"] = sum(1 for w in wave_recs if w["measured"] and w["window"])
     out["evicted_estimated"] = sum(w["saved"] for w in wave_recs if w["window"])
     out["evicted"] = int(sum(w["measured"] or w["saved"] * fill for w in wave_recs if w["window"]))
     out["headroom_tokens"] = int(sum(w["measured"] or w["saved"] * fill for w in wave_recs))
     denom = int(out["sent"]) + int(out["evicted"])
     out["share_pct"] = round(100.0 * int(out["evicted"]) / denom, 1) if denom else 0.0
-    # Time-aware counterfactual. Adding every wave to the global peak double counts
-    # any wave that fired AFTER that peak (a live session peaked at 488,689 just
-    # before its third wave: 488,689+317,772 overstates by that wave). The honest
-    # comparison is per request: prompt + tokens evicted so far, maximised over the
-    # session — the deepest prompt without ToolRecall.
+    # Per-session time-aware counterfactual peak, resetting carried evictions on
+    # harness compaction drops so independent sessions never stack on each other.
     peak = int(out["peak_prompt"])
     cf_peak = peak
-    if pts:
-        cum = 0
-        wi = 0
-        ordered = sorted(wave_recs, key=lambda w: w["ts"])
-        for ts_row, prompt in pts:
-            while wi < len(ordered) and ordered[wi]["ts"] <= ts_row:
-                cum += ordered[wi]["measured"] or ordered[wi]["saved"] * fill
-                wi += 1
-            cf_peak = max(cf_peak, prompt + int(cum))
+    if pts_by_sess:
+        single_sess = next(iter(pts_by_sess)) if len(pts_by_sess) == 1 else None
+        all_sessions = set(pts_by_sess) | {w["session"] for w in wave_recs}
+        for sess in all_sessions:
+            sess_reqs = pts_by_sess.get(sess) or []
+            sess_waves = sorted(
+                (
+                    w
+                    for w in wave_recs
+                    if w["session"] == sess or (sess == single_sess and w["session"] == "")
+                ),
+                key=lambda item: item["ts"],
+            )
+            cum = 0.0
+            wi = 0
+            prev_p = 0
+            for ts_row, prompt, _cw in sess_reqs:
+                step_evicted = 0.0
+                while wi < len(sess_waves) and sess_waves[wi]["ts"] <= ts_row:
+                    val = float(sess_waves[wi]["measured"] or sess_waves[wi]["saved"] * fill)
+                    cum += val
+                    step_evicted += val
+                    wi += 1
+                if (
+                    step_evicted == 0.0
+                    and prev_p > 0
+                    and prompt > 0
+                    and (prev_p - prompt) >= 4_000
+                    and prompt <= prev_p * 0.65
+                ):
+                    cum = 0.0
+                cf_peak = max(cf_peak, prompt + int(cum))
+                if prompt > 0:
+                    prev_p = prompt
     out["counterfactual_peak"] = int(cf_peak)
     out["headroom_pct"] = round(100.0 * (1.0 - peak / cf_peak), 1) if cf_peak > peak else 0.0
     billed_rates: dict[str, dict[str, float]] = {}
@@ -501,3 +556,181 @@ def anthropic_lane(
     out["priced_turns"] = priced_turns
     out["sessions"] = len(out["sessions"])
     return out
+
+
+def read_access_log_stubs(
+    db_path: str | os.PathLike | None,
+    *,
+    since: float | None = None,
+    categories: tuple[str, ...] = ("mcp_dedup", "mcp_delta", "incremental_reads"),
+) -> list[tuple[float, int, str, str]]:
+    """Return filtered ``(ts, tokens, category, path)`` stub rows from SQLite.
+
+    Excludes ``source='shim'`` (when the column is present) and filters every
+    path through ``provenance.classify(path) == CONTEXT``.
+    """
+    if not db_path:
+        return []
+    db_str = os.path.expanduser(str(db_path))
+    if not os.path.isfile(db_str):
+        return []
+    cats = tuple(str(c) for c in categories if c)
+    if not cats:
+        return []
+    placeholders = ",".join("?" for _ in cats)
+    out: list[tuple[float, int, str, str]] = []
+    try:
+        con = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(access_log)")}
+            clauses = [f"category IN ({placeholders})", "tokens > 0"]
+            params: list = list(cats)
+            if since is not None:
+                clauses.append("cached_at >= ?")
+                params.append(float(since))
+            if "source" in cols:
+                clauses.append("(source IS NULL OR source != 'shim')")
+            sql = "SELECT cached_at, tokens, category, path FROM access_log WHERE " + " AND ".join(
+                clauses
+            )
+            for ts, tok, cat, path in con.execute(sql, params):
+                if provenance.classify(path or "") == provenance.CONTEXT:
+                    out.append((float(ts or 0), int(tok or 0), str(cat or ""), str(path or "")))
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def summarize_mechanisms(
+    days: float = 1.0,
+    *,
+    usage_csv: str | os.PathLike | None = None,
+    decisions_path: str | os.PathLike | None = None,
+    db_path: str | os.PathLike | None = None,
+    rows: list[dict] | None = None,
+    decisions: list[dict] | None = None,
+    measured_only: bool = True,
+) -> dict:
+    """Shared per-mechanism summary across Working-Set, proxy dedup, agent stubs, and replays."""
+    explicit_csv = usage_csv is not None
+    csv_str = str(usage_csv) if usage_csv is not None else default_usage_csv()
+    if decisions is not None:
+        dec_items = decisions
+    elif decisions_path is not None:
+        dec_items = read_decisions(decisions_path)
+    elif explicit_csv:
+        dec_items = read_decisions(Path(csv_str).parent / "working_set_decisions.jsonl")
+    else:
+        dec_items = read_decisions(default_decisions_path())
+
+    if db_path is not None:
+        resolved_db: str | None = str(db_path)
+    elif explicit_csv:
+        cand = Path(csv_str).parent / "cache.db"
+        resolved_db = str(cand) if cand.is_file() else None
+    else:
+        resolved_db = default_cache_db()
+
+    cut = time.time() - days * 86400
+    all_rows = rows if rows is not None else iter_usage_rows_tail(csv_str, days)
+    in_win: list[dict] = []
+    requests = 0
+    sent_tokens = 0
+    billed_usd = 0.0
+    proxy_dedup_tokens = 0
+    replay_hits = 0
+    replay_tokens = 0
+    for r in all_rows:
+        try:
+            ts = float(r.get("timestamp") or 0)
+        except (TypeError, ValueError):
+            continue
+        if ts < cut:
+            continue
+        in_win.append(r)
+        is_hit = (r.get("cache_status") or "").strip().upper() == "HIT"
+        if is_hit:
+            replay_hits += 1
+            try:
+                replay_tokens += int(float(r.get("prompt_tokens") or 0))
+            except (TypeError, ValueError):
+                pass
+            continue
+        requests += 1
+        try:
+            sent_tokens += int(float(r.get("prompt_tokens") or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            proxy_dedup_tokens += int(float(r.get("dedup_tokens") or 0))
+        except (TypeError, ValueError):
+            pass
+        try:
+            billed_usd += float(r.get("cost_usd") or 0.0)
+        except (TypeError, ValueError):
+            pass
+
+    ws_evicted = 0
+    ws_est = 0
+    ws_waves = 0
+    ws_waves_measured = 0
+    ws_usd_total = 0.0
+    has_ws_usd = False
+    hosts_by_prov: dict[str, list[str]] = {}
+    for host, prov in PROVIDER_OF_HOST.items():
+        hosts_by_prov.setdefault(prov, []).append(host)
+    for prov, hosts in hosts_by_prov.items():
+        lane = anthropic_lane(
+            days,
+            usage_csv=csv_str,
+            decisions_path=decisions_path,
+            measured_only=measured_only,
+            hosts=tuple(hosts),
+            provider=prov,
+            rows=in_win,
+            decisions=dec_items,
+        )
+        ws_evicted += int(lane.get("evicted") or 0)
+        ws_est += int(lane.get("evicted_estimated") or 0)
+        ws_waves += int(lane.get("waves") or 0)
+        ws_waves_measured += int(lane.get("waves_measured") or 0)
+        if lane.get("list_price_saved_usd") is not None:
+            ws_usd_total += float(lane["list_price_saved_usd"])
+            has_ws_usd = True
+
+    stub_rows = read_access_log_stubs(resolved_db, since=cut)
+    stub_total = sum(tok for _ts, tok, _cat, _p in stub_rows)
+    mcp_dedup_tokens = sum(tok for _ts, tok, cat, _p in stub_rows if cat == "mcp_dedup")
+    delta_inc_tokens = sum(
+        tok for _ts, tok, cat, _p in stub_rows if cat in ("mcp_delta", "incremental_reads")
+    )
+
+    return {
+        "window_days": days,
+        "requests": requests,
+        "sent_tokens": sent_tokens,
+        "billed_usd": round(billed_usd, 6),
+        "working_set": {
+            "tokens": ws_evicted,
+            "estimated_tokens": ws_est,
+            "waves": ws_waves,
+            "waves_measured": ws_waves_measured,
+            "saved_usd": round(ws_usd_total, 2) if has_ws_usd else None,
+        },
+        "proxy_dedup": {
+            "tokens": proxy_dedup_tokens,
+        },
+        "agent_stubs": {
+            "tokens": stub_total,
+            "events": len(stub_rows),
+            "mcp_dedup_tokens": mcp_dedup_tokens,
+            "delta_incremental_tokens": delta_inc_tokens,
+        },
+        "api_replay": {
+            "hits": replay_hits,
+            "tokens": replay_tokens,
+        },
+    }

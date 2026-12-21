@@ -622,6 +622,12 @@ def cmd_nginx():
 
 def cmd_stop():
     """Stop the ToolRecall daemon and revert agent proxy base-URL wiring."""
+    args = sys.argv[2:]
+    if "--help" in args or "-h" in args:
+        print("Usage: toolrecall stop")
+        print()
+        print("Stop the ToolRecall daemon and revert agent forward-proxy base-URL wiring.")
+        return
     from toolrecall.daemon import stop_daemon
 
     print("=" * 56)

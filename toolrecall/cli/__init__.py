@@ -98,6 +98,7 @@ from toolrecall.cli.setup import (  # noqa: F401
     cmd_setup,
 )
 from toolrecall.cli.shim import cmd_shim  # noqa: F401
+from toolrecall.cli.fit import cmd_fit
 from toolrecall.cli.stats import (  # noqa: F401
     _AGENT_COUNTERS,
     _agent_totals,
@@ -178,11 +179,14 @@ def main():
         print("  replay          Record/replay tool call scenarios (Replay mode)")
         print("  turso           Turso Cloud sync: init, enable, disable, status")
         print("  agent           Per-agent cache stats: ls, show, prune")
-        print("  hook            Agent lifecycle hooks (claude print-config, staleness)")
+        print(
+            "  hook            Agent lifecycle hooks (claude print-config, rc-settings, staleness)"
+        )
         print("  audit           Token audit of agent transcripts (claude-code)")
         print("  doctor          Agent compatibility and environment diagnostics (claude, all)")
         print("  keytrace        Explain proxy replay misses (needs TOOLRECALL_KEY_TRACE_DIR)")
         print("  healthcheck     One-shot daemon/cache health (--json, --clean-stale; exit 0/1/2)")
+        print("  fit             Would ToolRecall pay off on THIS traffic? (savings-fit audit)")
         return
 
     if sys.argv[1] in ("--version", "-V", "-v"):
@@ -222,6 +226,7 @@ def main():
         "stop": cmd_stop,
         "status": cmd_status,
         "stats": cmd_stats,
+        "fit": cmd_fit,
         "trend": cmd_trend,
         "invalidate": cmd_invalidate,
         "reset-stats": cmd_reset_stats,

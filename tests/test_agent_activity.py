@@ -148,7 +148,8 @@ def test_cache_reads_exclude_llm_passthrough_and_cover_agents_without_traffic(lo
         _stat("antigravity:swarm_worker", "file_cache", 600, 1200),
         _stat("antigravity", "file_cache", 10, 0),
         _stat("antigravity", "llm_passthrough", 0, 9999),
-        _stat("hermes-agent", "mcp_dedup", 3, 0),
+        _stat("hermes-agent", "mcp_cache", 3, 0),
+        _stat("stub:shim", "mcp_dedup", 99, 0),
         _stat("toolrecall-probe", "file_cache", 0, 2),
     ]
     got = _collect(logs, [], agent_stats=stats)

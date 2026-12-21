@@ -251,3 +251,30 @@ def test_active_categories_are_untouched():
     assert live["hits"] == SEED["hits"]
     assert live["io_tokens_saved"] == SEED["io_tokens_saved"]
     assert _banked() == {}
+
+
+def test_gc_skips_already_zeroed_idle_rows():
+    """Rows whose clearable columns are already 0 must not be re-banked every day."""
+    from toolrecall import _db, cache
+
+    stale_ts = time.time() - (2 * 86400)
+    with _db._db() as conn:
+        conn.execute(
+            """
+            INSERT INTO cache_stats
+                (category, hits, misses, tokens_read_from_disk,
+                 io_tokens_saved, tokens_saved_to_llm, tokens_not_sent_measured, updated_at)
+            VALUES ('mcp_delta', 0, 0, 0, 0, 0, 420, ?)
+            """,
+            (stale_ts,),
+        )
+
+    cache.garbage_collect()
+
+    assert _banked("mcp_delta") == {}
+    with _db._db() as conn:
+        row = conn.execute(
+            "SELECT tokens_not_sent_measured, updated_at FROM cache_stats WHERE category = 'mcp_delta'"
+        ).fetchone()
+    assert row[0] == 420
+    assert row[1] == stale_ts

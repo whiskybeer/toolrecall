@@ -122,7 +122,7 @@ _ACCESS_LOG_MONEY_KEEP_DAYS = 30  # money-tier rows: time horizon, never the row
 # (daemon_handlers/cache.py). A row cap sized for file reads must not evict
 # savings evidence: these are ~10-200 events/day, while file reads run at
 # thousands/minute on a busy DB (2026-11-29: 51,340 rows = 26 minutes).
-_MONEY_CATEGORIES = ("mcp_dedup", "mcp_delta", "incremental_reads")
+_MONEY_CATEGORIES = ("mcp_dedup", "mcp_delta", "incremental_reads", "spill")
 _MONEY_SQL = ", ".join(f"'{c}'" for c in _MONEY_CATEGORIES)
 # Work the prune may do per call. The prune runs on the caller's thread (a cache
 # read must never stall behind bookkeeping), so the drop is chunked: measured
@@ -214,6 +214,7 @@ def _record(
     tokens_not_sent_measured: int = 0,
     agent_id: str | None = None,
     tokens_saved: int = 0,
+    source: str | None = None,
 ):
     """Track cache statistics + access log.
 
@@ -246,23 +247,27 @@ def _record(
                 # verified — the content was REPLACED by a stub, so these
                 # tokens provably never reached the LLM. Separate category
                 # so the estimate tiers can never contaminate it.
+                spill_inc = 1 if (category == "spill" and not hit) else 0
                 conn.execute(
                     """
                     INSERT INTO cache_stats (category, hits, misses, tokens_not_sent_measured, updated_at)
-                    VALUES (?, 0, 0, ?, ?)
+                    VALUES (?, 0, ?, ?, ?)
                     ON CONFLICT(category) DO UPDATE SET
+                        misses = misses + ?,
                         tokens_not_sent_measured = tokens_not_sent_measured + ?,
                         updated_at = ?
                 """,
                     (
                         category,
+                        spill_inc,
                         tokens_not_sent_measured,
                         time.time(),
+                        spill_inc,
                         tokens_not_sent_measured,
                         time.time(),
                     ),
                 )
-            if hit:
+            elif hit:
                 conn.execute(
                     """
                     INSERT INTO cache_stats (category, hits, misses, tokens_read_from_disk, io_tokens_saved, tokens_saved_to_llm, updated_at)
@@ -312,7 +317,7 @@ def _record(
                 or os.environ.get("TOOLRECALL_AGENT_ID")
                 or os.environ.get("TOOLRECALL_AGENT")
             )
-            if resolved_agent_id:
+            if resolved_agent_id and (not tokens_not_sent_measured or category == "spill"):
                 _upsert_agent_stats(
                     conn,
                     agent_id=resolved_agent_id,
@@ -328,8 +333,8 @@ def _record(
             if path:
                 conn.execute(
                     """
-                    INSERT INTO access_log (category, path, hit, tokens, cached_at, client, agent_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO access_log (category, path, hit, tokens, cached_at, client, agent_id, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
                         category,
@@ -345,6 +350,7 @@ def _record(
                         time.time(),
                         client,
                         resolved_agent_id,
+                        source or None,
                     ),
                 )
                 # Access-log prune: at most once per interval. Banks what it
@@ -471,6 +477,7 @@ def record_local_hits(entries) -> int:
                 context_tokens=tokens if source == "agent_tool" else 0,
                 client=str(entry.get("client") or ""),
                 agent_id=entry.get("agent_id"),
+                source=source or None,
             )
         except Exception:
             # A counter must never fail a read; keep draining the batch so one
@@ -677,8 +684,15 @@ def get_stats() -> dict:
                     stats[row["category"]]["denominator_note"] = (
                         "Non-agent / shim ttl=0 serve-through reads (not LLM-bound)"
                     )
-                if row["category"] in ("mcp_dedup", "mcp_delta", "incremental_reads"):
+                if row["category"] in ("llm_passthrough", "file_cache_internal"):
+                    stats[row["category"]]["savings_scope"] = "non_replayable_passthrough"
+                elif row["category"] in _MONEY_CATEGORIES:
                     stats[row["category"]]["measured_tier"] = True
+                    stats[row["category"]]["savings_scope"] = "llm_wire_verified"
+                elif row["category"] == "api_cache":
+                    stats[row["category"]]["savings_scope"] = "llm_replay_and_io"
+                else:
+                    stats[row["category"]]["savings_scope"] = "local_io"
             for t in [
                 "file_cache",
                 "skill_cache",
@@ -805,6 +819,17 @@ def get_stats() -> dict:
             "banked_days": 0,
         }
 
+    stats["metric_tiers"] = {
+        "local_io": "io_tokens_saved (disk/subprocess I/O avoided; NOT LLM prompt savings)",
+        "llm_estimate": (
+            "tokens_saved_to_llm / tokens_not_sent_to_llm "
+            "(agent_tool cache hits; still enters LLM context unless stubbed or dropped)"
+        ),
+        "llm_wire_verified": (
+            "tokens_not_sent_measured (stubs, deltas, incremental tails, spills) "
+            "and proxy_usage.csv / Working-Set waves"
+        ),
+    }
     return stats
 
 
@@ -971,6 +996,57 @@ def _bank_access_log_range(conn, predicate: str = "1=1", params: tuple = ()) -> 
     return int(cur.rowcount or 0)
 
 
+def record_stub_decline(path: str, reason: str, tokens: int, agent_id: str | None = None) -> None:
+    """Log one repeat read that was served in FULL (funnel loss side).
+
+    Deliberately NOT routed through :func:`_record`: a decline is not a cache
+    hit, a miss, a disk read or a stub, and folding it into ``cache_stats``
+    would inflate exactly the counters the savings claims are built on. The
+    row exists so the funnel can name the rail that withheld a stub —
+    ``stub_declined`` category, ``client`` = ``decline:<reason>``.
+
+    Reasons (stable names, see ``stub_core._fresh_reason``):
+    ``first_send`` (this process had no copy yet — the honest first read),
+    ``stale:ttl`` / ``stale:calls`` / ``stale:tokens`` (harness-horizon rails),
+    ``armor`` (consecutive cap), ``rewrite`` (changed too much to diff),
+    ``floor`` (below the byte floor), ``nokey``, ``disabled``.
+    """
+    if not path or tokens <= 0:
+        return
+    _ensure_db_integrity()
+    try:
+        with _engine_db._db() as conn:
+            conn.execute(
+                """
+                INSERT INTO access_log (category, path, hit, tokens, cached_at, client, agent_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "stub_declined",
+                    path,
+                    0,
+                    int(tokens),
+                    time.time(),
+                    f"decline:{reason}",
+                    agent_id or None,
+                ),
+            )
+    except Exception as e:  # noqa: BLE001 — reporting must never break a read
+        warnings.warn(f"ToolRecall: failed to record stub decline: {e}")
+        return
+    # Pruning is opportunistic and separate: a prune failure must never undo a
+    # row that is already committed (same ordering as _record's own gate).
+    try:
+        global _LAST_ACCESS_PRUNE
+        now = time.time()
+        if now - _LAST_ACCESS_PRUNE >= _ACCESS_PRUNE_INTERVAL:
+            _LAST_ACCESS_PRUNE = now
+            with _engine_db._db() as conn:
+                _prune_access_log(conn)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _prune_access_log(conn) -> None:
     """Count-cap the work window and time-cap the money tier — banking both.
 
@@ -995,32 +1071,37 @@ def _prune_access_log(conn) -> None:
         )
     )
 
-    max_id, min_id, total = conn.execute(
-        "SELECT coalesce(max(id), 0), coalesce(min(id), 0), COUNT(*) FROM access_log"
-    ).fetchone()
-    excess = int(total or 0) - keep
-    if excess > 0:
-        # Keep the newest `keep` work rows, but never do more than
-        # _ACCESS_PRUNE_MAX_ROWS of banking per call: this runs on the caller's
-        # thread, and a cache read must not stall behind bookkeeping.
-        cutoff = int(max_id or 0) - keep
-        cutoff = min(cutoff, int(min_id or 0) + _ACCESS_PRUNE_MAX_ROWS - 1)
-        if cutoff > 0:
-            _bank_access_log_range(conn, f"id <= ? AND category NOT IN ({_MONEY_SQL})", (cutoff,))
-        if excess > _ACCESS_PRUNE_MAX_ROWS:
-            global _LAST_PRUNE_LAG_WARN
-            now = time.time()
-            if now - _LAST_PRUNE_LAG_WARN >= 600.0:
-                _LAST_PRUNE_LAG_WARN = now
-                log.warning(
-                    "access_log prune is behind: %d rows over the %d-row window;"
-                    " dropping at most %d rows per %ss interval (per-day history is"
-                    " still banked, the live window is just longer)",
-                    excess,
-                    keep,
-                    _ACCESS_PRUNE_MAX_ROWS,
-                    _ACCESS_PRUNE_INTERVAL,
+    max_row = conn.execute("SELECT MAX(id) FROM access_log").fetchone()
+    if max_row and max_row[0] is not None and int(max_row[0]) > keep:
+        min_work_row = conn.execute(
+            f"SELECT id FROM access_log WHERE category NOT IN ({_MONEY_SQL}) ORDER BY id ASC LIMIT 1"
+        ).fetchone()
+        max_work_row = conn.execute(
+            f"SELECT id FROM access_log WHERE category NOT IN ({_MONEY_SQL}) ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if min_work_row is not None and max_work_row is not None:
+            min_work_id = int(min_work_row[0])
+            max_work_id = int(max_work_row[0])
+            target_cutoff = max_work_id - keep
+            if target_cutoff >= min_work_id:
+                cutoff = min(target_cutoff, min_work_id + _ACCESS_PRUNE_MAX_ROWS - 1)
+                _bank_access_log_range(
+                    conn, f"id <= ? AND category NOT IN ({_MONEY_SQL})", (cutoff,)
                 )
+                if target_cutoff > cutoff:
+                    global _LAST_PRUNE_LAG_WARN
+                    now = time.time()
+                    if now - _LAST_PRUNE_LAG_WARN >= 600.0:
+                        _LAST_PRUNE_LAG_WARN = now
+                        log.warning(
+                            "access_log prune is behind: %d rows over the %d-row window;"
+                            " dropping at most %d rows per %ss interval (per-day history is"
+                            " still banked, the live window is just longer)",
+                            target_cutoff - min_work_id + 1,
+                            keep,
+                            _ACCESS_PRUNE_MAX_ROWS,
+                            _ACCESS_PRUNE_INTERVAL,
+                        )
 
     horizon = time.time() - money_days * 86400.0
     _bank_access_log_range(conn, f"category IN ({_MONEY_SQL}) AND cached_at < ?", (horizon,))

@@ -34,6 +34,7 @@ import time
 
 from toolrecall.telemetry import agent_activity, light_stats, periods
 from toolrecall.telemetry.summary import summary_lines
+from toolrecall.trend import SHARE_MIN_CALLS
 from typing import Any
 
 try:
@@ -1285,23 +1286,34 @@ def run_curses(scr, snapshot_fn, log_fn, interval: float, period: str = periods.
                 y = put(y + 1, "", 0)  # section gap
                 y = put(
                     y,
-                    "  date          calls          sent      not sent   saved     cost",
+                    "  date          calls          sent      not sent   dedup  replay     cost",
                     A_DIM,
                 )
                 for s in t.get("savings") or []:
-                    pct = "%5.1f%%" % s["saved_pct"] if s["saved_pct"] is not None else "    -"
+                    live = bool(s.get("partial"))
+                    dp = s.get("dedup_pct")
+                    rp = s.get("replay_pct")
+                    # A live day or a 3-call day cannot carry a share; the
+                    # numbers are withheld rather than shown as a claim.
+                    if live or s["calls"] < SHARE_MIN_CALLS:
+                        d_cell = r_cell = "  -"
+                    else:
+                        d_cell = "%4.1f%%" % dp if dp is not None else "    -"
+                        r_cell = "%4.1f%%" % rp if rp is not None else "    -"
                     y = put(
                         y,
-                        "  %s  %6s  %12s  %12s  %s  $%6.2f"
+                        "  %s  %6s  %12s  %12s   %s   %s  $%6.2f%s"
                         % (
                             s["date"],
                             f"{s['calls']:,}",
                             f"{s['sent']:,}",
                             f"{s['not_sent']:,}",
-                            pct,
+                            d_cell,
+                            r_cell,
                             s["cost_usd"],
+                            " *" if live else "",
                         ),
-                        A_HIT if (s["saved_pct"] or 0) >= 1.0 else 0,
+                        A_HIT if not live and (dp or 0) >= 1.0 else 0,
                     )
                 if not (t.get("savings") or []):
                     y = put(

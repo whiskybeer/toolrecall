@@ -15,7 +15,9 @@ def _csv(tmp_path, rows):
     return str(path)
 
 
-def _row(ts, *, host="openrouter.ai", pt=100_000, ct=500, crt=90_000, dedup=0, cost=0.01):
+def _row(
+    ts, *, host="openrouter.ai", pt=100_000, ct=500, crt=90_000, dedup=0, cost=0.01, session="s1"
+):
     return [
         ts,
         "STREAM",
@@ -33,7 +35,7 @@ def _row(ts, *, host="openrouter.ai", pt=100_000, ct=500, crt=90_000, dedup=0, c
         0,
         "hermes",
         "deepseek/deepseek-v4.1-flash-1017",
-        "s1",
+        session,
     ]
 
 
@@ -76,16 +78,34 @@ def test_stub_provenance_markers_are_location_based_not_file_type():
 def test_lane_savings_prices_only_the_paid_lane(tmp_path, monkeypatch):
     now = time.time()
     rows = [_row(now - i * 60) for i in range(20)]
-    # one agent stub, one minute before the newest request: it rides along.
+    # one agent stub, one minute before the newest request: it is priced once.
     monkeypatch.setattr(ls, "agent_stub_events", lambda *a, **k: [(now - 1_200, 50_000)])
     out = ls.lane_savings(1.0, usage_csv=_csv(tmp_path, rows), include_claude=False)
     assert set(out) == {"hermes"}
     lane = out["hermes"]
     assert lane["requests"] == 20
-    assert lane["equal"] >= 50_000  # carried into at least one later request
+    assert lane["equal"] >= 50_000  # counted on the request that would have re-read
     assert lane["avoided_usd"] is not None and lane["avoided_usd"] > 0
     assert 0 < lane["share_pct"] < 100
     assert lane["rate_source"] in {"fitted", "blended"}
+
+
+def test_one_stub_is_priced_once_not_once_per_following_request(tmp_path, monkeypatch):
+    """The N-turns bug: a stub must not be re-priced for every later request.
+
+    Twenty requests inside one 900 s window used to give 20 x 50k of "equal
+    work", so the dollar figure grew with how chatty the session was.
+    """
+    now = time.time()
+    rows = [_row(now - i * 60) for i in range(20)]
+    monkeypatch.setattr(ls, "agent_stub_events", lambda *a, **k: [(now - 1_200, 50_000)])
+    lane = ls.lane_savings(1.0, usage_csv=_csv(tmp_path, rows), include_claude=False)["hermes"]
+    assert lane["stub_tokens"] == 50_000
+    assert lane["equal"] == 50_000
+    # The carried counterfactual stays visible, just never priced.
+    assert lane["equal_ceiling"] == 20 * 50_000
+    assert lane["carry_ratio"] == 20.0
+    assert lane["avoided_usd_ceiling"] > lane["avoided_usd"] * 15
 
 
 def test_lane_savings_never_prices_a_quota_lane(tmp_path, monkeypatch):
@@ -97,3 +117,56 @@ def test_lane_savings_never_prices_a_quota_lane(tmp_path, monkeypatch):
     assert out["claude"]["avoided_usd"] is None
     assert out["claude"]["share_pct"] is None
     assert out["claude"]["rate_source"] == "quota"
+
+
+def test_ceiling_wall_does_not_drop_equal_or_desync_stub_tokens(tmp_path, monkeypatch):
+    """Carried hitting WALL_TOKENS must not drop real dedup/pending from equal."""
+    now = time.time()
+    base = now - 600
+    rows = [
+        _row(base + 60, pt=100_000, dedup=0),
+        _row(base + 120, pt=200_000, dedup=10_000),
+    ]
+    # Turn 0 attaches an 850k stub (fits under 1M wall: 100k + 850k = 950k).
+    # Turn 1 attaches a 50k stub + 10k dedup: floor is 260k (<= 1M),
+    # while carried ceiling is 200k + 10k + 900k = 1.11M (> 1M wall).
+    monkeypatch.setattr(
+        ls,
+        "agent_stub_events",
+        lambda *a, **k: [(base + 30, 850_000), (base + 90, 50_000)],
+    )
+    lane = ls.lane_savings(1.0, usage_csv=_csv(tmp_path, rows), include_claude=False)["hermes"]
+    assert lane["equal"] == 850_000 + 10_000 + 50_000
+    assert lane["stub_tokens"] == 900_000
+    assert lane["capacity"] == 1
+    assert lane["equal_ceiling"] == 850_000
+
+
+def test_ceiling_does_not_bleed_across_sessions(tmp_path, monkeypatch):
+    """Interleaved sessions must keep independent carried counters."""
+    now = time.time()
+    base = now - 1_200
+    rows = []
+    for i in range(5):
+        rows.append(_row(base + (2 * i + 1) * 60, session="s1"))
+        rows.append(_row(base + (2 * i + 2) * 60, session="s2"))
+    # One 50k stub right before s1's first request.
+    monkeypatch.setattr(ls, "agent_stub_events", lambda *a, **k: [(base + 30, 50_000)])
+    lane = ls.lane_savings(1.0, usage_csv=_csv(tmp_path, rows), include_claude=False)["hermes"]
+    assert lane["equal"] == 50_000
+    assert lane["equal_ceiling"] == 5 * 50_000
+    assert lane["carry_ratio"] == 5.0
+
+
+def test_ceiling_resets_on_compaction_prompt_drop(tmp_path, monkeypatch):
+    """A sharp drop in prompt_tokens within a session resets carried ceiling."""
+    now = time.time()
+    base = now - 1_200
+    rows = [
+        _row(base + (i + 1) * 60, pt=120_000 if i < 5 else 30_000, session="s1") for i in range(10)
+    ]
+    monkeypatch.setattr(ls, "agent_stub_events", lambda *a, **k: [(base + 30, 50_000)])
+    lane = ls.lane_savings(1.0, usage_csv=_csv(tmp_path, rows), include_claude=False)["hermes"]
+    assert lane["equal"] == 50_000
+    assert lane["equal_ceiling"] == 5 * 50_000
+    assert lane["carry_ratio"] == 5.0

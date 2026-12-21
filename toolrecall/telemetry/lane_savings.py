@@ -13,43 +13,32 @@ the daily summary render from it rather than re-deriving the arithmetic.
 
 The model, stated plainly:
 
-  eq_work  = Σ over requests of (dedup tokens + carried stub tokens)
+  eq_work  = Σ over requests of (dedup tokens + stub tokens attached to it)
   avoided  = eq_work × rate        (rate fitted on rows the provider billed)
   share    = avoided / (billed + avoided)
 
-Carried stub tokens are the tokens a stub claims the agent already holds: they
-would be re-billed on every later request until a >900 s gap ends the session, so
-the mass is ``tokens × turns-in-context``. Stubs come from the daemon's
+A stub is priced once, on the request that would have re-read the file. It is
+NOT carried into the requests that follow: that counted one read N times for N
+turns (on 2026-12-09, 196,848 real stub tokens became 8.8M "equal work" and
+$0.0777 instead of $0.0017). The carried figure is still computed — bounded by
+session, compaction drops in ``prompt_tokens``, and ``GAP_S`` — and exposed as
+``equal_ceiling``/``avoided_usd_ceiling``/``carry_ratio`` so the counterfactual
+stays visible without ever being priced. Stubs come from the daemon's
 ``access_log`` and are attributed only to non-Claude lanes — a shim stub can
 never have been in a Claude prompt.
 """
 
 from __future__ import annotations
 
-import os
-import sqlite3
 import time
+from pathlib import Path
 
+from toolrecall import provenance
 from toolrecall.telemetry import usage_lane
 
 #: Reads that cannot have been model context — never priced (matching by location,
 #: not by file type, and erring toward understating money claims).
-INFRA_STUB_MARKERS = (
-    "/.hermes/",
-    "/.toolrecall/",
-    "/plugin.yaml",
-    "/site-packages/",
-    "/dist-packages/",
-    "/node_modules/",
-    "/.venv/",
-    "/venv/",
-    "/virtualenvs/",
-    "/__pycache__/",
-    "/.local/bin/",
-    "/.gemini/",
-    "/tr-arms/",
-    "/etc/",
-)
+INFRA_STUB_MARKERS = provenance.INFRA_STUB_MARKERS
 
 LANE_OF_HOST = {
     "api.anthropic.com": "claude",
@@ -59,6 +48,10 @@ LANE_OF_HOST = {
 STUB_LANE = "hermes"
 GAP_S = 900.0
 WALL_TOKENS = 1_000_000
+#: Observable compaction heuristic for ``equal_ceiling``: a sharp drop in
+#: ``prompt_tokens`` within the same session resets carried stub tokens.
+COMPACTION_DROP_RATIO = 0.65
+COMPACTION_DROP_MIN_TOKENS = 4_000
 
 
 def _lane_of(host: str) -> str:
@@ -66,31 +59,21 @@ def _lane_of(host: str) -> str:
 
 
 def _provenance(path: str) -> str:
-    return "infra" if any(m in (path or "") for m in INFRA_STUB_MARKERS) else "agent"
+    return "agent" if provenance.classify(path) == provenance.CONTEXT else "infra"
 
 
 def _default_db() -> str:
-    return os.path.expanduser("~/.toolrecall/cache.db")
+    return usage_lane.default_cache_db()
 
 
-def agent_stub_events(db_path: str | None = None) -> list[tuple[float, int]]:
+def agent_stub_events(
+    db_path: str | None = None, *, since: float | None = None
+) -> list[tuple[float, int]]:
     """(ts, tokens) for stub events that could have been model context."""
-    out: list[tuple[float, int]] = []
-    try:
-        con = sqlite3.connect(f"file:{db_path or _default_db()}?mode=ro", uri=True)
-        try:
-            for ts, tok, path in con.execute(
-                "SELECT cached_at, tokens, path FROM access_log"
-                " WHERE category='mcp_dedup' AND tokens > 0"
-            ):
-                if _provenance(path or "") == "agent":
-                    out.append((float(ts), int(tok or 0)))
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return []
-    out.sort()
-    return out
+    rows = usage_lane.read_access_log_stubs(
+        db_path or _default_db(), since=since, categories=("mcp_dedup",)
+    )
+    return [(ts, tok) for ts, tok, _cat, _path in rows]
 
 
 def fit_rates(reqs: list[tuple[int, int, int, float]]) -> tuple[float, float] | None:
@@ -135,12 +118,25 @@ def fit_rates(reqs: list[tuple[int, int, int, float]]) -> tuple[float, float] | 
 
 
 def lane_savings(
-    days: float = 1.0, usage_csv: str | None = None, include_claude: bool = True
+    days: float = 1.0,
+    usage_csv: str | None = None,
+    include_claude: bool = True,
+    db_path: str | None = None,
 ) -> dict:
     """Per-lane totals for the window, with dollars only where they exist."""
+    explicit_csv = usage_csv is not None
+    csv_path = usage_csv or usage_lane.default_usage_csv()
+    if db_path is not None:
+        resolved_db = db_path
+    elif explicit_csv:
+        cand = Path(csv_path).parent / "cache.db"
+        resolved_db = str(cand) if cand.is_file() else ""
+    else:
+        resolved_db = _default_db()
     cut = time.time() - days * 86400
     rows: list[dict] = []
-    for r in usage_lane.iter_usage_rows_tail(usage_csv or usage_lane.default_usage_csv(), days):
+    replay_by_lane: dict[str, tuple[int, int]] = {}
+    for r in usage_lane.iter_usage_rows_tail(csv_path, days):
         try:
             ts = float(r.get("timestamp") or 0)
         except (TypeError, ValueError):
@@ -160,29 +156,40 @@ def lane_savings(
             except (TypeError, ValueError):
                 return 0.0
 
+        lane_name = _lane_of(r.get("target_host") or "")
+        is_hit = (r.get("cache_status") or "").upper() == "HIT"
+        if is_hit:
+            prev_h, prev_t = replay_by_lane.get(lane_name, (0, 0))
+            replay_by_lane[lane_name] = (prev_h + 1, prev_t + _i("prompt_tokens"))
         rows.append(
             {
                 "ts": ts,
-                "lane": _lane_of(r.get("target_host") or ""),
+                "lane": lane_name,
                 "p": _i("prompt_tokens"),
                 "cr": _i("cache_read_tokens"),
                 "cp": _i("completion_tokens"),
                 "d": _i("dedup_tokens"),
                 "cost": _f("cost_usd"),
-                "hit": (r.get("cache_status") or "").upper() == "HIT",
+                "hit": is_hit,
+                "session": (r.get("session") or "").strip(),
             }
         )
     rows.sort(key=lambda x: x["ts"])
 
     out: dict[str, dict] = {}
-    stubs = agent_stub_events()
+    stubs = agent_stub_events(db_path=resolved_db, since=cut)
     for lane in {r["lane"] for r in rows}:
         lane_rows = [r for r in rows if r["lane"] == lane and not r["hit"]]
         lane_ts = [r["ts"] for r in lane_rows]
-        carried = 0
         equal = 0
+        # Disclosure only: what "every following request in this session until
+        # compaction or GAP_S would have re-sent it" would claim. Kept out of
+        # the priced number — ``equal`` only counts ``pending`` once.
+        ceiling = 0
+        stubs_priced = 0
         capacity = 0
-        since = 0
+        # Per-session ceiling state: session_key -> (carried, last_ts, last_p)
+        sessions: dict[str, tuple[int, float, int]] = {}
         attach = []
         if lane == STUB_LANE and lane_ts:
             import bisect
@@ -193,16 +200,45 @@ def lane_savings(
                     attach.append((lane_ts[i], tok))
             attach.sort()
         for r in lane_rows:
+            sess = r["session"]
+            carried, since, prev_p = sessions.get(sess, (0, 0.0, 0))
             if since and r["ts"] - since > GAP_S:
                 carried = 0
+                prev_p = 0
+            elif (
+                prev_p > 0
+                and r["p"] > 0
+                and (prev_p - r["p"]) >= COMPACTION_DROP_MIN_TOKENS
+                and r["p"] <= prev_p * COMPACTION_DROP_RATIO
+            ):
+                carried = 0
+            pending = 0
             while attach and attach[0][0] <= r["ts"]:
-                carried += attach.pop(0)[1]
+                tok = attach.pop(0)[1]
+                # Priced once, on the request that would have re-read the file.
+                # The old model carried the same read into every request inside
+                # the 900 s gap, which prices a stub N times for N turns: on
+                # 2026-12-09 196,848 real stub tokens became 8.8M "equal work"
+                # (44.7x) and $0.0777 instead of $0.0017.
+                pending += tok
+                carried += tok
             since = r["ts"]
-            naive = r["p"] + r["d"] + carried
-            if naive > WALL_TOKENS:
+            if r["p"] > 0:
+                prev_p = r["p"]
+            sessions[sess] = (carried, since, prev_p)
+
+            # Floor (priced once) and ceiling (carried) are gated independently
+            # against WALL_TOKENS so a large carried counterfactual cannot drop
+            # real dedup or newly attached pending stubs from ``equal``.
+            if r["p"] + r["d"] + pending <= WALL_TOKENS:
+                equal += r["d"] + pending
+                stubs_priced += pending
+
+            naive_ceiling = r["p"] + r["d"] + carried
+            if naive_ceiling > WALL_TOKENS:
                 capacity += 1
-                continue
-            equal += max(0, naive - r["p"])
+            else:
+                ceiling += max(0, naive_ceiling - r["p"])
         paid = [(r["p"], r["cr"], r["cp"], r["cost"]) for r in lane_rows if r["cost"] > 0]
         rate = None
         source = "quota"
@@ -216,27 +252,47 @@ def lane_savings(
                 rate = (cost / mass) if mass else None
                 source = "blended"
         avoided = (equal * rate) if rate else None
+        avoided_ceiling = (ceiling * rate) if rate else None
         billed = sum(r["cost"] for r in lane_rows)
         share = (
             100.0 * avoided / (billed + avoided)
             if avoided is not None and (billed + avoided) > 0
             else None
         )
+        rep_hits, rep_toks = replay_by_lane.get(lane, (0, 0))
+        dedup_sum = sum(r["d"] for r in lane_rows)
         out[lane] = {
             "lane": lane,
             "requests": len(lane_rows),
             "sent": sum(r["p"] for r in lane_rows),
-            "dedup": sum(r["d"] for r in lane_rows),
+            "dedup": dedup_sum,
             "equal": equal,
+            "equal_ceiling": ceiling,
+            "stub_tokens": stubs_priced,
+            "carry_ratio": (ceiling / equal) if equal else None,
             "billed": billed,
             "avoided_usd": avoided,
+            "avoided_usd_ceiling": avoided_ceiling,
             "share_pct": share,
             "rate_source": source,
             "capacity": capacity,
+            "mechanisms": {
+                "working_set": {"tokens": 0, "waves": 0, "waves_measured": 0, "saved_usd": None},
+                "proxy_dedup": {"tokens": dedup_sum},
+                "agent_stubs": {"tokens": stubs_priced},
+                "api_replay": {"hits": rep_hits, "tokens": rep_toks},
+            },
         }
     if include_claude and "claude" in out:
-        out["claude"].update(usage_lane.anthropic_lane(days))
+        alane = usage_lane.anthropic_lane(days, usage_csv=usage_csv)
+        out["claude"].update(alane)
         out["claude"]["avoided_usd"] = None  # subscription: quota, never dollars
         out["claude"]["rate_source"] = "quota"
         out["claude"]["share_pct"] = None
+        out["claude"]["mechanisms"]["working_set"] = {
+            "tokens": int(alane.get("evicted") or 0),
+            "waves": int(alane.get("waves") or 0),
+            "waves_measured": int(alane.get("waves_measured") or 0),
+            "saved_usd": alane.get("list_price_saved_usd"),
+        }
     return out

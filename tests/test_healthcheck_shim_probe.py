@@ -157,5 +157,69 @@ class TestGivenUpShimIsNotReportedAsMissing(unittest.TestCase):
         self.assertIn("shim=unknown", line)
 
 
+class TestValidatedToolrecallBin(unittest.TestCase):
+    """Fallback binary resolution when PATH omits ~/.local/bin (cron / full-path call)."""
+
+    def test_sibling_binary_used_when_not_on_path(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = os.path.join(td, "bin")
+            os.makedirs(bin_dir)
+            fake_py = os.path.join(bin_dir, "python")
+            sibling = os.path.join(bin_dir, "toolrecall")
+            for path in (fake_py, sibling):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\n")
+                os.chmod(path, 0o755)
+            with (
+                patch.object(hc, "TOOLRECALL", "toolrecall"),
+                patch.object(sys, "executable", fake_py),
+                patch.dict(os.environ, {"PATH": ""}, clear=False),
+            ):
+                os.environ.pop("TOOLRECALL_BIN", None)
+                self.assertEqual(hc._validated_toolrecall_bin(), [sibling])
+
+    def test_module_invocation_fallback_when_no_sibling_exists(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = os.path.join(td, "bin")
+            os.makedirs(bin_dir)
+            fake_py = os.path.join(bin_dir, "python")
+            with open(fake_py, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(fake_py, 0o755)
+            with (
+                patch.object(hc, "TOOLRECALL", "toolrecall"),
+                patch.object(sys, "executable", fake_py),
+                patch.dict(os.environ, {"PATH": ""}, clear=False),
+            ):
+                os.environ.pop("TOOLRECALL_BIN", None)
+                self.assertEqual(hc._validated_toolrecall_bin(), [fake_py, "-m", "toolrecall"])
+
+    def test_explicit_invalid_toolrecall_bin_fails_closed(self):
+        bad_path = "/nonexistent/missing-toolrecall-bin"
+        with (
+            patch.object(hc, "TOOLRECALL", "toolrecall"),
+            patch.dict(os.environ, {"PATH": "", "TOOLRECALL_BIN": bad_path}, clear=False),
+        ):
+            self.assertEqual(hc._validated_toolrecall_bin(), [bad_path])
+
+    def test_runtime_toolrecall_bin_override_honored(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            custom = os.path.join(td, "custom-toolrecall")
+            with open(custom, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(custom, 0o755)
+            with (
+                patch.object(hc, "TOOLRECALL", "toolrecall"),
+                patch.dict(os.environ, {"PATH": "", "TOOLRECALL_BIN": custom}, clear=False),
+            ):
+                self.assertEqual(hc._validated_toolrecall_bin(), [custom])
+
+
 if __name__ == "__main__":
     unittest.main()

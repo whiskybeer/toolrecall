@@ -214,3 +214,22 @@ def test_prune_with_banking_at_full_window_is_cheap(hermetic, monkeypatch):
     # that matters is "at most N rows banked+dropped per call"; a full-table
     # rewrite or sort regression still trips the loose ceiling below.
     assert elapsed_ms < 1000, f"one chunk took {elapsed_ms:.0f} ms — pathological, investigate"
+
+
+def test_prune_breaks_money_head_deadlock(hermetic):
+    """Oldest rows belonging to the money tier must not deadlock work-row pruning."""
+    _fill(tstats._ACCESS_PRUNE_MAX_ROWS + 200, category="mcp_dedup", age_s=3600)
+    _fill(25, category="file_cache")
+    _prune()
+    _prune()
+    assert _count("category = 'file_cache'") == hermetic.keep
+    assert _count("category = 'mcp_dedup'") == tstats._ACCESS_PRUNE_MAX_ROWS + 200
+
+
+def test_spill_survives_row_cap(hermetic):
+    """Spill rows belong to the money tier and are retained across row-cap prunes."""
+    _fill(5, category="spill", age_s=3600)
+    _fill(30, category="file_cache")
+    _prune()
+    assert _count("category = 'spill'") == 5
+    assert _count("category = 'file_cache'") == hermetic.keep

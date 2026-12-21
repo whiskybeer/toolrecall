@@ -27,6 +27,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from toolrecall import trend
 
@@ -133,6 +134,110 @@ class TestSavingsTrend(unittest.TestCase):
 
     def test_missing_csv_is_empty_not_error(self) -> None:
         self.assertEqual(trend.savings_trend(usage_csv=os.path.join(self.tmp.name, "nope.csv")), [])
+
+
+class TestShareSplitAndPartialDay(unittest.TestCase):
+    """`saved_pct` adds two different claims; a live day has no settled share.
+
+    Measured 2026-12-09: a share of 49.9 % from 3 requests, and (2026-09-02)
+    77.7 % from 6,794 identical retries. Both are in the shipped series unless
+    the split and the partial flag are exposed.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.csv = os.path.join(self.tmp.name, "usage.csv")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_replay_and_dedup_shares_are_separate_and_add_up(self) -> None:
+        _write(
+            self.csv,
+            [
+                (_ts(1), "STREAM", "/v1/chat/completions", 300, 100, 0.01),
+                (_ts(1), "HIT", "/v1/chat/completions", 60_000, 0, 0.0),
+            ],
+        )
+        row = trend.savings_trend(days=None, usage_csv=self.csv)[0]
+        base = 300 + 100 + 60_000
+        self.assertEqual(row["dedup_pct"], round(100.0 * 100 / base, 1))
+        self.assertEqual(row["replay_pct"], round(100.0 * 60_000 / base, 1))
+        self.assertEqual(row["saved_pct"], round(100.0 * (100 + 60_000) / base, 1))
+        self.assertAlmostEqual(row["dedup_pct"] + row["replay_pct"], row["saved_pct"], places=1)
+
+    def test_live_day_is_flagged_partial_old_days_are_not(self) -> None:
+        _write(
+            self.csv,
+            [
+                (_ts(2), "STREAM", "/v1/chat/completions", 10_000, 500, 0.10),
+                (_ts(0), "STREAM", "/v1/chat/completions", 30_000, 100, 0.30),
+            ],
+        )
+        rows = trend.savings_trend(days=None, usage_csv=self.csv)
+        self.assertFalse(rows[0]["partial"])
+        self.assertTrue(rows[-1]["partial"])
+
+    def test_report_withholds_live_and_thin_days_but_prints_settled_ones(self) -> None:
+        def row(date, calls, dedup_pct, replay_pct, partial=False):
+            return {
+                "date": date,
+                "calls": calls,
+                "sent": 10_000,
+                "not_sent": 1_000,
+                "dedup": 1_000,
+                "replay_calls": 0,
+                "replay_tokens": 0,
+                "cost_usd": 0.01,
+                "saved_pct": round(dedup_pct + replay_pct, 1),
+                "dedup_pct": dedup_pct,
+                "replay_pct": replay_pct,
+                "partial": partial,
+            }
+
+        rows = [
+            row("2026-12-07", 120, 4.2, 0.0),
+            row("2026-12-08", 3, 49.5, 0.0),
+            row("2026-12-09", 59, 28.4, 0.0, partial=True),
+        ]
+        with (
+            mock.patch.object(trend, "savings_trend", return_value=rows),
+            mock.patch.object(trend, "daily_trend", return_value=[]),
+        ):
+            text = trend.trend_report(7)
+        self.assertIn("2026-12-07", text)
+        settled = [ln for ln in text.splitlines() if ln.startswith("  2026-12-07")]
+        self.assertIn("4.2%", settled[0])
+        # The 3-call day and the live day carry no share at all.
+        for day in ("2026-12-08", "2026-12-09"):
+            line = [ln for ln in text.splitlines() if ln.startswith(f"  {day}")][0]
+            self.assertNotIn("%", line, f"{day} must not print a share: {line}")
+        self.assertIn("* today — partial day", text)
+        self.assertIn(f"- under {trend.SHARE_MIN_CALLS} calls", text)
+
+    def test_replay_dominated_day_is_annotated(self) -> None:
+        rows = [
+            {
+                "date": "2026-09-02",
+                "calls": 8_709,
+                "sent": 100_000,
+                "not_sent": 34_000_000,
+                "dedup": 0,
+                "replay_calls": 6_794,
+                "replay_tokens": 34_000_000,
+                "cost_usd": 6.0,
+                "saved_pct": 99.7,
+                "dedup_pct": 0.0,
+                "replay_pct": 99.7,
+                "partial": False,
+            }
+        ]
+        with (
+            mock.patch.object(trend, "savings_trend", return_value=rows),
+            mock.patch.object(trend, "daily_trend", return_value=[]),
+        ):
+            text = trend.trend_report(7)
+        self.assertIn("identical requests answered from cache", text)
 
 
 class TestInfraExclusion(unittest.TestCase):

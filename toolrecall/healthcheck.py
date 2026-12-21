@@ -120,7 +120,8 @@ class HealthInfo(TypedDict):
 
 
 # Honor the same env override the cron wrapper uses.
-TOOLRECALL = os.environ.get("TOOLRECALL_BIN", "toolrecall")
+_DEFAULT_TOOLRECALL_BIN = "toolrecall"
+TOOLRECALL = os.environ.get("TOOLRECALL_BIN", _DEFAULT_TOOLRECALL_BIN)
 
 
 def _validated_toolrecall_bin() -> list[str]:
@@ -128,15 +129,18 @@ def _validated_toolrecall_bin() -> list[str]:
     not inherit ~/.local/bin PATH. It is env-tainted input reaching
     subprocess, so validate it strictly before use: allow absolute/relative
     paths to an existing executable file, or a bare name that resolves on
-    PATH and points to a regular file. Fail closed otherwise."""
-    raw = TOOLRECALL
+    PATH and points to a regular file. When unconfigured and not on PATH,
+    fall back to the sibling binary next to ``sys.executable`` or
+    ``[sys.executable, "-m", "toolrecall"]``. Fail closed otherwise."""
+    env_bin = os.environ.get("TOOLRECALL_BIN")
+    raw = TOOLRECALL if TOOLRECALL != _DEFAULT_TOOLRECALL_BIN else (env_bin or TOOLRECALL)
     if not raw or any(c in raw for c in ("\x00", "\n")):
-        return [TOOLRECALL]  # fall through; FileNotFoundError handler catches it
+        return [raw]  # fall through; FileNotFoundError handler catches it
     if os.path.sep in raw:
         # Path form: must exist, be a regular file, and be executable by us.
         if os.path.isfile(raw) and os.access(raw, os.X_OK):
             return [raw]
-        return [TOOLRECALL]
+        return [raw]
     # Bare name: must resolve on PATH to a regular executable file.
     for dir_ in os.environ.get("PATH", "").split(os.pathsep):
         if not dir_:
@@ -144,7 +148,13 @@ def _validated_toolrecall_bin() -> list[str]:
         candidate = os.path.join(dir_, raw)
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return [raw]
-    return [TOOLRECALL]
+    if raw == _DEFAULT_TOOLRECALL_BIN and sys.executable:
+        sibling = os.path.join(os.path.dirname(sys.executable), _DEFAULT_TOOLRECALL_BIN)
+        if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+            return [sibling]
+        if os.path.isfile(sys.executable) and os.access(sys.executable, os.X_OK):
+            return [sys.executable, "-m", "toolrecall"]
+    return [raw]
 
 
 def _default_socket_path() -> str:
@@ -619,6 +629,7 @@ def gather() -> HealthInfo:
                 "mcp_dedup",
                 "mcp_delta",
                 "incremental_reads",
+                "spill",
                 "egress_guard",
                 "post_compaction",
             }
@@ -629,6 +640,7 @@ def gather() -> HealthInfo:
                 and "hits" in v
                 and "misses" in v
                 and not v.get("non_replayable_by_design")
+                and not v.get("measured_tier")
                 and k not in _excluded
             }
             h = sum(c.get("hits", 0) for c in cats.values())

@@ -436,6 +436,14 @@ def cmd_setup():
     """One-shot setup: init config → install autostart service → ensure daemon + shim."""
     import os
 
+    args = sys.argv[2:]
+    if "--help" in args or "-h" in args:
+        print("Usage: toolrecall setup")
+        print()
+        print("One-shot setup: create config, install autostart service, configure agents,")
+        print("install the Python shim, and start the daemon.")
+        return
+
     print("=" * 56)
     print("  ToolRecall Setup — one-time installation")
     print("=" * 56)

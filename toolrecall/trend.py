@@ -89,6 +89,12 @@ def _day_expr() -> str:
     return "date(cached_at, 'unixepoch')"
 
 
+# A share of two token counts needs volume behind it. Measured: 2026-12-09 read
+# 49.9 % from 3 requests early in the day, and 2026-09-02 read 77.7 % from 6,794
+# identical retries. Below this floor the % is one or two calls, not a saving.
+SHARE_MIN_CALLS = 30
+
+
 def savings_trend(days: int | None = 30, usage_csv: str | None = None) -> list[dict]:
     """Per-day LLM savings from the proxy usage CSV, oldest first.
 
@@ -100,10 +106,16 @@ def savings_trend(days: int | None = 30, usage_csv: str | None = None) -> list[d
     is append-only and already holds 50 days of per-request truth.
 
     Returns [{date, calls, sent, not_sent, dedup, replay_calls,
-    replay_tokens, cost_usd}, ...] where:
+    replay_tokens, cost_usd, saved_pct, dedup_pct, replay_pct, partial}, ...]
+    where:
       sent          prompt tokens the model actually received
       not_sent      dedup + replay_tokens (what ToolRecall withheld)
       replay_tokens prompt tokens of calls answered wholly from cache
+      dedup_pct     share of the naive prompt that was repeated content removed
+      replay_pct    share that was a whole request answered from cache — a
+                    different phenomenon (client retries), same denominator, so
+                    the two shares add up to saved_pct
+      partial       True for the live UTC day: still growing, never a settled %
       cost_usd      provider-billed dollars (HIT rows excluded: their cost
                     column is the cached body's replayed price)
     """
@@ -121,10 +133,9 @@ def savings_trend(days: int | None = 30, usage_csv: str | None = None) -> list[d
                     ts = float(row.get("timestamp") or 0)
                 except (TypeError, ValueError):
                     continue
-                target = (row.get("target_path") or "").strip()
-                # Model calls only — /models, /props are metadata traffic and
-                # would dilute a savings series with rows that cost nothing.
-                if "/chat/completions" not in target and "/messages" not in target:
+                target = (row.get("target_path") or "").strip().split("?", 1)[0]
+                # Model calls only — /models, /props, /count_tokens are not model generations.
+                if not target.endswith(("/chat/completions", "/messages")):
                     continue
                 day = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
                 slot = agg.setdefault(
@@ -161,11 +172,21 @@ def savings_trend(days: int | None = 30, usage_csv: str | None = None) -> list[d
     except OSError:
         return []
     out = []
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     for day in sorted(agg):
         slot = agg[day]
         slot["not_sent"] = slot["dedup"] + slot["replay_tokens"]
         base = slot["sent"] + slot["not_sent"]
         slot["saved_pct"] = round(100.0 * slot["not_sent"] / base, 1) if base else None
+        # Split the headline into the two different things it adds up. Same
+        # denominator, so dedup_pct + replay_pct == saved_pct; but "we withheld
+        # text it already had" and "the client re-sent an identical request"
+        # are not the same claim and must not share one number.
+        slot["dedup_pct"] = round(100.0 * slot["dedup"] / base, 1) if base else None
+        slot["replay_pct"] = round(100.0 * slot["replay_tokens"] / base, 1) if base else None
+        # The live UTC day is still growing: denominator, replay count and
+        # therefore the share all move until midnight.
+        slot["partial"] = day == today
         out.append(slot)
     return out[-days:] if days else out
 
@@ -215,7 +236,12 @@ def _infra_filter_sql(column: str = "path") -> str:
     return (
         f"({column} NOT LIKE '%/.hermes/%' "
         f"AND {column} NOT LIKE '%/plugin.yaml' "
-        f"AND {column} NOT LIKE '%/.toolrecall/%')"
+        f"AND {column} NOT LIKE '%/.toolrecall/%' "
+        f"AND {column} NOT LIKE '%/.claude/%' "
+        f"AND {column} NOT LIKE '%/.codex/%' "
+        f"AND {column} NOT LIKE '%/.cursor/%' "
+        f"AND {column} NOT LIKE '%/.gemini/%' "
+        f"AND {column} NOT LIKE '%/tr-arms/%')"
     )
 
 
@@ -394,12 +420,27 @@ def coverage() -> dict:
     }
 
 
-def trend_report(days: int | None = 7, as_json: bool = False) -> str:
-    """Human or JSON report combining trend + miss classes + coverage."""
+def trend_report(
+    days: int | None = 7,
+    as_json: bool = False,
+    *,
+    usage_csv: str | None = None,
+    db_path: str | None = None,
+) -> str:
+    """Human or JSON report combining trend + miss classes + coverage + mechanisms."""
     trend = daily_trend(days)
     classes = miss_classes()
     cov = coverage()
-    savings = savings_trend(days if days else 30)
+    savings = savings_trend(days if days else 30, usage_csv=usage_csv)
+
+    from toolrecall.telemetry.usage_lane import summarize_mechanisms
+
+    mechanisms = summarize_mechanisms(
+        float(days if days else 30),
+        usage_csv=usage_csv,
+        db_path=db_path,
+        measured_only=True,
+    )
     if as_json:
         return json.dumps(
             {
@@ -407,6 +448,7 @@ def trend_report(days: int | None = 7, as_json: bool = False) -> str:
                 "trend": trend,
                 "miss_classes": classes,
                 "coverage": cov,
+                "mechanisms": mechanisms,
             },
             indent=2,
         )
@@ -416,13 +458,31 @@ def trend_report(days: int | None = 7, as_json: bool = False) -> str:
     lines.append("  Tokens NOT sent to the model (daily, from the usage log)")
     lines.append("  " + "=" * 54)
     if savings:
-        lines.append("  date          calls          sent      not sent   saved     cost")
-        lines.append("  " + "-" * 66)
+        lines.append(
+            f"  {'date':<10}  {'calls':>7}  {'sent':>12}  {'not sent':>12}"
+            f"  {'dedup':>6}  {'replay':>6}  {'cost':>8}"
+        )
+        lines.append("  " + "-" * 74)
+        live = thin = replay_dom = False
         for s in savings:
-            pct = f"{s['saved_pct']:.1f}%" if s["saved_pct"] is not None else "    -"
+            mark = ""
+            if s.get("partial"):
+                # A day that has not finished cannot be a settled share.
+                d_cell = r_cell = "-"
+                mark = " *"
+                live = True
+            elif s["calls"] < SHARE_MIN_CALLS:
+                d_cell = r_cell = "-"
+                thin = True
+            else:
+                d_cell = f"{s['dedup_pct']:.1f}%" if s["dedup_pct"] is not None else "-"
+                r_cell = f"{s['replay_pct']:.1f}%" if s["replay_pct"] is not None else "-"
+                if (s["replay_pct"] or 0.0) >= 50.0:
+                    replay_dom = True
             lines.append(
-                f"  {s['date']}  {s['calls']:>7,}  {s['sent']:>12,}  {s['not_sent']:>12,}"
-                f"  {pct:>6}  ${s['cost_usd']:>7.2f}"
+                f"  {s['date']:<10}  {s['calls']:>7,}  {s['sent']:>12,}"
+                f"  {s['not_sent']:>12,}  {d_cell:>6}  {r_cell:>6}"
+                f"  ${s['cost_usd']:>7.2f}{mark}"
             )
         _ns = sum(s["not_sent"] for s in savings)
         _rc = sum(s["replay_calls"] for s in savings)
@@ -431,8 +491,44 @@ def trend_report(days: int | None = 7, as_json: bool = False) -> str:
             f"  {_ns:,} tok withheld over {len(savings)} days"
             f" — {_rc:,} calls answered from cache, the rest repeated text removed."
         )
+        if live:
+            lines.append("  * today — partial day, % withheld until it closes.")
+        if thin:
+            lines.append(f"  - under {SHARE_MIN_CALLS} calls: too thin to carry a share.")
+        if replay_dom:
+            lines.append(
+                "  replay = identical requests answered from cache (client retries),"
+                " not text withheld from a request."
+            )
     else:
         lines.append("  No model calls logged yet — this fills in as your agent works.")
+    ws_m = mechanisms.get("working_set") or {}
+    pd_m = mechanisms.get("proxy_dedup") or {}
+    st_m = mechanisms.get("agent_stubs") or {}
+    rp_m = mechanisms.get("api_replay") or {}
+    if any(
+        int(x or 0) > 0
+        for x in (
+            ws_m.get("tokens"),
+            pd_m.get("tokens"),
+            st_m.get("tokens"),
+            rp_m.get("tokens"),
+        )
+    ):
+        lines.append("")
+        lines.append("  Mechanism breakdown (separate non-additive counts):")
+        lines.append(
+            f"    Working-Set eviction : {ws_m.get('tokens', 0):,} tok"
+            f" ({ws_m.get('waves_measured', 0)}/{ws_m.get('waves', 0)} waves measured)"
+        )
+        lines.append(f"    Proxy inline dedup   : {pd_m.get('tokens', 0):,} tok")
+        lines.append(
+            f"    Agent read stubs     : {st_m.get('tokens', 0):,} tok"
+            f" ({st_m.get('events', 0)} events)"
+        )
+        lines.append(
+            f"    API response replays : {rp_m.get('tokens', 0):,} tok ({rp_m.get('hits', 0)} HITs)"
+        )
     lines.append("")
 
     # ── Disk I/O hit rate (access_log: rolling window, short history) ──

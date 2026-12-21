@@ -125,7 +125,8 @@ def test_record_measured_tokens_accumulates_under_category_and_logs(isolated_db)
     row = con.execute("SELECT * FROM cache_stats WHERE category = 'mcp_delta'").fetchone()
     assert row is not None
     assert row["tokens_not_sent_measured"] == 500
-    assert row["hits"] == 1
+    assert row["hits"] == 0
+    assert row["misses"] == 0
 
     # Check that mcp_dedup was NOT modified
     row_dedup = con.execute("SELECT * FROM cache_stats WHERE category = 'mcp_dedup'").fetchone()

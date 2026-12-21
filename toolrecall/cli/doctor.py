@@ -15,6 +15,7 @@ Commands defined here:
 Flags and output: ``docs/CLI.md``.
 """
 
+import json
 import logging
 import os
 import sys
@@ -304,6 +305,39 @@ def _scan_headless_hint(repo_root):
     return None
 
 
+def _settings_env_base_url(path):
+    """Return ``env.ANTHROPIC_BASE_URL`` from a Claude Code settings file, or ""."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    env = data.get("env")
+    if not isinstance(env, dict):
+        return ""
+    value = env.get("ANTHROPIC_BASE_URL")
+    return value if isinstance(value, str) else ""
+
+
+def _claude_settings_base_url(repo_root):
+    """Find an ANTHROPIC_BASE_URL override in Claude Code settings files.
+
+    Unlike a per-shell ``export``, a settings-file override applies to every
+    Claude Code invocation -- including features that insist on the official
+    endpoint (``claude remote-control``). Returns ``(scope, base_url)``, scope
+    ``""`` when unset.
+    """
+    candidates = [("user", os.path.expanduser("~/.claude/settings.json"))]
+    for root in (repo_root, os.getcwd()):
+        if root:
+            candidates.append(("project", os.path.join(root, ".claude", "settings.json")))
+    for scope, path in candidates:
+        value = _settings_env_base_url(path)
+        if value:
+            return scope, value
+    return "", ""
+
+
 def _diagnose_claude_code(workflow=None):
     """Diagnostic check for Claude Code integration and compatibility.
 
@@ -403,9 +437,11 @@ def _diagnose_claude_code(workflow=None):
 
     # 3. Proxy configuration
     anthropic_base = os.environ.get("ANTHROPIC_BASE_URL", "")
-    proxy_routed = ":8569" in anthropic_base
+    settings_scope, settings_base = _claude_settings_base_url(repo_root)
+    proxy_routed = ":8569" in anthropic_base or ":8569" in settings_base
     if proxy_routed:
-        print(f"  ├─ Proxy Routing:    Active ({anthropic_base})")
+        where = anthropic_base or f"{settings_base} via {settings_scope} settings"
+        print(f"  ├─ Proxy Routing:    Active ({where})")
     else:
         print("  ├─ Proxy Routing:    Inactive (ANTHROPIC_BASE_URL not set to :8569)")
 
@@ -414,6 +450,18 @@ def _diagnose_claude_code(workflow=None):
 
     # 4. Verdict: one line per finding, not a single branch
     print("  └─ Verdict:")
+    if settings_scope:
+        print(f"     ⚠️  ANTHROPIC_BASE_URL is overridden in {settings_scope} Claude settings:")
+        print(f"        {settings_base}")
+        print("        A settings-file override is global -- it applies to every Claude Code")
+        print("        invocation and disables features that require the official endpoint:")
+        print("        `claude remote-control` exits immediately with 'Remote Control is")
+        print("        only available when using Claude via api.anthropic.com'.")
+        print("        Keep proxy routing per-shell (export), or give the verb an overlay:")
+        print(
+            "        toolrecall hook claude rc-settings --out ~/.config/toolrecall/claude-rc.settings.json"
+        )
+        print("        claude remote-control --settings <file> --spawn=same-dir --name <name>")
     if tr_registered and not tr_multiplexer_only:
         print("     ⚠️  ToolRecall is registered as the full MCP bridge: file caching through")
         print("        MCP measured 2.4× more expensive on Claude Code. Re-register with:")

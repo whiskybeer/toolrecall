@@ -20,6 +20,7 @@ Nothing here uses the chars/4 estimator. Reads only the local log files and
 
 from __future__ import annotations
 
+import os
 import time
 from collections import defaultdict
 
@@ -28,7 +29,7 @@ from toolrecall.telemetry import usage_lane
 # Tool-read caches. ``llm_passthrough`` rows are proxied LLM calls (a miss by
 # definition) and ``api_cache`` is LLM-response replay — counting either would
 # drown every agent's real read hit rate.
-READ_CATEGORIES = ("file_cache", "terminal_cache", "mcp_cache", "mcp_dedup", "skill_cache")
+READ_CATEGORIES = ("file_cache", "terminal_cache", "mcp_cache", "skill_cache")
 
 # Internal callers that are not agents a person runs.
 HIDDEN_AGENTS = {"toolrecall-probe"}
@@ -67,7 +68,7 @@ def _cache_by_agent(agent_stats: list[dict], cut: float) -> dict[str, dict]:
 
 
 def _traffic_by_agent(rows: list[dict], cut: float) -> dict[str, dict]:
-    """agent -> host -> {requests, replayed, billed, sessions} for the window."""
+    """agent -> host -> {requests, replayed, replay_tokens, dedup, billed, sessions} for window."""
     out: dict[str, dict[str, dict]] = defaultdict(dict)
     for r in rows:
         try:
@@ -79,12 +80,28 @@ def _traffic_by_agent(rows: list[dict], cut: float) -> dict[str, dict]:
         if not host:
             continue
         slot = out[usage_lane.agent_key(r.get("agent_id"))].setdefault(
-            host, {"requests": 0, "replayed": 0, "billed": 0.0, "sessions": set()}
+            host,
+            {
+                "requests": 0,
+                "replayed": 0,
+                "replay_tokens": 0,
+                "dedup": 0,
+                "billed": 0.0,
+                "sessions": set(),
+            },
         )
         if (r.get("cache_status") or "").upper() == "HIT":
             slot["replayed"] += 1  # answered from api_cache: never reached the provider
+            try:
+                slot["replay_tokens"] += int(float(r.get("prompt_tokens") or 0))
+            except (TypeError, ValueError):
+                pass
             continue
         slot["requests"] += 1
+        try:
+            slot["dedup"] += int(float(r.get("dedup_tokens") or 0))
+        except (TypeError, ValueError):
+            pass
         try:
             slot["billed"] += float(r.get("cost_usd") or 0)
         except (TypeError, ValueError):
@@ -122,6 +139,7 @@ def collect(
                         "counterfactual_peak": 0, "list_price_saved_usd": None}],
          "reads": {"hits": 2, "misses": 13}}
     """
+    explicit_usage_csv = usage_csv is not None
     usage_csv = usage_csv or usage_lane.default_usage_csv()
     cut = time.time() - days * 86400
     try:
@@ -152,7 +170,13 @@ def collect(
         prov_of_row = usage_lane.PROVIDER_OF_HOST.get((r.get("target_host") or "").lower())
         if prov_of_row:
             lane_rows[(usage_lane.agent_key(r.get("agent_id")), prov_of_row)].append(r)
-    decisions = usage_lane.read_decisions(decisions_path)
+    if decisions_path is not None:
+        dec_source: str | os.PathLike | None = decisions_path
+    elif explicit_usage_csv:
+        dec_source = os.path.join(os.path.dirname(usage_csv), "working_set_decisions.jsonl")
+    else:
+        dec_source = None
+    decisions = usage_lane.read_decisions(dec_source)
     # Prompt removal exists only where an allowed clean-up was logged. A lane with
     # none (e.g. 60k "unattributed" rows) cannot have any, and nothing but removal
     # is read from the lane accounting, so skip its per-row pass entirely.
@@ -177,6 +201,8 @@ def collect(
                     "hosts": [],
                     "requests": 0,
                     "replayed": 0,
+                    "replay_tokens": 0,
+                    "dedup": 0,
                     "billed": 0.0,
                     "sessions": set(),
                 },
@@ -184,6 +210,8 @@ def collect(
             p["hosts"].append(host)
             p["requests"] += t["requests"]
             p["replayed"] += t["replayed"]
+            p["replay_tokens"] += t["replay_tokens"]
+            p["dedup"] += t["dedup"]
             p["billed"] += t["billed"]
             p["sessions"] |= t["sessions"]
         plist = []
@@ -220,6 +248,15 @@ def collect(
                     list_price_saved_usd=lane.get("list_price_saved_usd"),
                     price_basis=lane.get("price_basis") or "list",
                 )
+            p["mechanisms"] = {
+                "working_set": {
+                    "tokens": int(p["removed"]),
+                    "waves_measured": int(p["waves_measured"]),
+                    "saved_usd": p["list_price_saved_usd"],
+                },
+                "proxy_dedup": {"tokens": int(p["dedup"])},
+                "api_replay": {"hits": int(p["replayed"]), "tokens": int(p["replay_tokens"])},
+            }
             plist.append(p)
         entries.append({"agent": agent, "providers": plist, "reads": reads.get(agent)})
 
